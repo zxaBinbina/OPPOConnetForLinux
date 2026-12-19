@@ -610,16 +610,46 @@ ApplicationWindow {
         Column {
             anchors.centerIn: parent
             width: Math.min(parent.width, 540)
-            spacing: 26
-            visible: ["notes", "remote", "mirror", "extend", "assistant"].includes(window.section)
+            spacing: 22
+            visible: window.section === "notes"
             Image {
                 anchors.horizontalCenter: parent.horizontalCenter
-                source: officialAssets + (window.section === "notes" ? "sidebar_sticky_notes.svg" : window.section === "remote" ? "sidebar_remote_control.svg" : window.section === "extend" ? "sidebar_screen_extension.svg" : window.section === "assistant" ? "xiaobu.png" : "sidebar_screen_mirroring.svg")
+                source: officialAssets + "sidebar_sticky_notes.svg"
                 width: 76; height: 76; sourceSize.width: 128; sourceSize.height: 128
             }
-            OText { anchors.horizontalCenter: parent.horizontalCenter; text: window.section === "notes" ? "便签" : window.section === "remote" ? "远程控制电脑" : window.section === "extend" ? "屏幕扩展" : window.section === "assistant" ? "小布助手" : "屏幕镜像"; font.pixelSize: 24; font.weight: Font.DemiBold }
-            OText { width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; font.pixelSize: 14; color: "#929292"; text: window.section === "notes" ? "账号登录与便签云同步正在移植中。\n你可以先打开官方便签网页。" : "此功能正在移植中，暂未开放。"; lineHeight: 1.8 }
-            OButton { visible: window.section === "notes"; anchors.horizontalCenter: parent.horizontalCenter; text: "打开官方便签"; primary: true; implicitWidth: 170; onClicked: backend.openNotes() }
+            OText { anchors.horizontalCenter: parent.horizontalCenter; text: "便签云同步"; font.pixelSize: 24; font.weight: Font.DemiBold }
+            OText {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                font.pixelSize: 14
+                color: "#6b6b6b"
+                text: backend.accountLoggedIn
+                    ? ("已登录 OPPO 账号：" + backend.accountName + "\n在独立按需窗口中打开云便签，关闭窗口即释放浏览器内存。")
+                    : "使用欢太 / OPPO 账号登录后即可与手机便签云同步。\n为控制主程序内存占用，云便签将在按需独立窗口中运行。"
+                lineHeight: 1.75
+            }
+            Row {
+                anchors.horizontalCenter: parent.horizontalCenter
+                spacing: 12
+                OButton { text: backend.accountLoggedIn ? "打开云便签" : "登录并打开云便签"; primary: true; implicitWidth: 168; onClicked: backend.openNotes() }
+                OButton { text: backend.accountLoggedIn ? "切换账号" : "仅登录 OPPO 账号"; onClicked: backend.openNotesLogin() }
+                OButton { text: "浏览器打开"; quiet: true; onClicked: backend.openNotesBrowser() }
+            }
+        }
+
+        Column {
+            anchors.centerIn: parent
+            width: Math.min(parent.width, 540)
+            spacing: 26
+            visible: ["remote", "mirror", "extend", "assistant"].includes(window.section)
+            Image {
+                anchors.horizontalCenter: parent.horizontalCenter
+                source: officialAssets + (window.section === "remote" ? "sidebar_remote_control.svg" : window.section === "extend" ? "sidebar_screen_extension.svg" : window.section === "assistant" ? "xiaobu.png" : "sidebar_screen_mirroring.svg")
+                width: 76; height: 76; sourceSize.width: 128; sourceSize.height: 128
+            }
+            OText { anchors.horizontalCenter: parent.horizontalCenter; text: window.section === "remote" ? "远程控制电脑" : window.section === "extend" ? "屏幕扩展" : window.section === "assistant" ? "小布助手" : "屏幕镜像"; font.pixelSize: 24; font.weight: Font.DemiBold }
+            OText { width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; font.pixelSize: 14; color: "#929292"; text: "此功能正在移植中，暂未开放。"; lineHeight: 1.8 }
         }
 
         ScrollView {

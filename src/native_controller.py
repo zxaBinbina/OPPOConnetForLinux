@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import socket
+import subprocess
+import sys
 import time
 
 from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QTimer, QUrl, Signal, Slot
@@ -12,6 +14,7 @@ from PySide6.QtNetwork import QLocalSocket
 
 from native_backend import (
     NativePaths,
+    PROJECT_ROOT,
     PHONE_ROOT,
     PHONE_INBOX,
     detect_interfaces,
@@ -21,6 +24,7 @@ from native_backend import (
     normalize_file_response,
     send_control,
 )
+from oppo_account import AccountSessionStore, DOMESTIC_NOTES_URL
 
 
 def value_property(name, kind, signal):
@@ -33,6 +37,7 @@ class NativeController(QObject):
     editsChanged = Signal()
     notificationsChanged = Signal()
     preferencesChanged = Signal()
+    accountChanged = Signal()
     logsChanged = Signal()
     toast = Signal(str)
     navigate = Signal(str)
@@ -61,19 +66,24 @@ class NativeController(QObject):
     notificationsOn = value_property("notificationsOn", bool, preferencesChanged)
     hideDetails = value_property("hideDetails", bool, preferencesChanged)
     autoConnect = value_property("autoConnect", bool, preferencesChanged)
+    accountLoggedIn = value_property("accountLoggedIn", bool, accountChanged)
+    accountName = value_property("accountName", str, accountChanged)
     logs = value_property("logs", str, logsChanged)
 
     def __init__(self, paths: NativePaths, *, attach=False, parent=None):
         super().__init__(parent)
         self.paths = paths
         self.attach = attach
+        self.account_store = AccountSessionStore(paths.config)
         self.interfaces = detect_interfaces()
         interface = self.interfaces[0] if self.interfaces else None
+        account_session = self.account_store.load_session()
         self.data = dict(connected=False, hasPaired=False, running=False, fileReady=False, deviceName="手机",
                          peer="", computerName=socket.gethostname(), networkName=(interface.ssid or interface.name) if interface else "未连接网络",
                          qrUrl="", status="正在启动连接服务", files=[], remotePath=PHONE_ROOT, loading=False,
                          pageNumber=1, hasNextPage=False, fileHint="连接手机后，查看和管理手机文件",
                          watchedEditCount=0, watchedEditLabel="",
+                         accountLoggedIn=bool(account_session), accountName=self.account_store.display_name(account_session),
                          notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True, logs="")
         try:
             config = json.loads((paths.config / "config.json").read_text())
@@ -209,6 +219,9 @@ class NativeController(QObject):
                 self.oshare.connectToServer(str(socket_path))
         self.maybe_list_files()
         self.check_edit_watches()
+        account_session = self.account_store.load_session()
+        self.update(self.accountChanged, accountLoggedIn=bool(account_session),
+                    accountName=self.account_store.display_name(account_session))
         notices = self.paths.read_json("oplus-connectd-notifs.json", []) if connected else []
         self.update(self.notificationsChanged, notifications=notices)
         if self.data["loading"] and time.monotonic() > self.request_deadline:
@@ -523,7 +536,25 @@ class NativeController(QObject):
 
     @Slot()
     def openNotes(self):
-        QDesktopServices.openUrl(QUrl("https://owork-api-cn.oppo.com/desknote/index.html"))
+        script = PROJECT_ROOT / "src/notes_client.py"
+        try:
+            subprocess.Popen([sys.executable, str(script)], start_new_session=True)
+            self.toast.emit("正在打开独立云便签窗口")
+        except OSError as error:
+            self.toast.emit(f"无法打开云便签窗口：{error}")
+
+    @Slot()
+    def openNotesLogin(self):
+        script = PROJECT_ROOT / "src/notes_client.py"
+        try:
+            subprocess.Popen([sys.executable, str(script), "--login"], start_new_session=True)
+            self.toast.emit("正在打开 OPPO 账号登录窗口")
+        except OSError as error:
+            self.toast.emit(f"无法打开账号登录窗口：{error}")
+
+    @Slot()
+    def openNotesBrowser(self):
+        QDesktopServices.openUrl(QUrl(DOMESTIC_NOTES_URL))
 
     @Slot()
     def showLogs(self):
