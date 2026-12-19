@@ -157,7 +157,7 @@ def main():
         if connection.canReadLine():
             read()
     server.newConnection.connect(new_connection)
-    session_file = paths.runtime / "ui-session.json"
+    session_file = paths.runtime / (f"ui-preview-session-{os.getpid()}.json" if args.attach else "ui-session.json")
     session_file.write_text(json.dumps({"pid": os.getpid(), "socket": str(server_path), "attached": args.attach}))
     session_file.chmod(0o600)
 
@@ -189,6 +189,8 @@ def main():
     controller.shutdown()
     server.close()
     QLocalServer.removeServer(str(server_path))
+    if paths.read_json(session_file.name, {}).get("pid") == os.getpid():
+        session_file.unlink(missing_ok=True)
     if args.smoke_test and not result["success"]:
         code = 1
     raise SystemExit(code)

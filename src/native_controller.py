@@ -27,6 +27,7 @@ class NativeController(QObject):
     showWindow = Signal()
 
     connected = value_property("connected", bool, connectionChanged)
+    hasPaired = value_property("hasPaired", bool, connectionChanged)
     running = value_property("running", bool, connectionChanged)
     fileReady = value_property("fileReady", bool, connectionChanged)
     deviceName = value_property("deviceName", str, connectionChanged)
@@ -45,6 +46,7 @@ class NativeController(QObject):
     clipboardOn = value_property("clipboardOn", bool, preferencesChanged)
     notificationsOn = value_property("notificationsOn", bool, preferencesChanged)
     hideDetails = value_property("hideDetails", bool, preferencesChanged)
+    autoConnect = value_property("autoConnect", bool, preferencesChanged)
     logs = value_property("logs", str, logsChanged)
 
     def __init__(self, paths: NativePaths, *, attach=False, parent=None):
@@ -53,15 +55,21 @@ class NativeController(QObject):
         self.attach = attach
         self.interfaces = detect_interfaces()
         interface = self.interfaces[0] if self.interfaces else None
-        self.data = dict(connected=False, running=False, fileReady=False, deviceName="手机",
+        self.data = dict(connected=False, hasPaired=False, running=False, fileReady=False, deviceName="手机",
                          peer="", computerName=socket.gethostname(), networkName=(interface.ssid or interface.name) if interface else "未连接网络",
                          qrUrl="", status="正在启动连接服务", files=[], remotePath=PHONE_ROOT, loading=False,
                          pageNumber=1, hasNextPage=False, fileHint="连接手机后，查看和管理手机文件",
-                         notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, logs="")
+                         notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True, logs="")
         try:
-            preferences = json.loads((paths.config / "config.json").read_text()).get("castScreenSettingMap", {}).get("linux", {})
+            config = json.loads((paths.config / "config.json").read_text())
+            preferences = config.get("castScreenSettingMap", {}).get("linux", {})
             self.data.update(clipboardOn=preferences.get("peerClipboardOn", True), notificationsOn=preferences.get("peerNoticeOn", True),
-                             hideDetails=preferences.get("isHideNotifications", False))
+                             hideDetails=preferences.get("isHideNotifications", False), autoConnect=config.get("Automaticdeviceconnection", True))
+        except (OSError, ValueError):
+            pass
+        try:
+            paired = json.loads((paths.config / "paired_devices.json").read_text()).get("devices", {})
+            self.data.update(hasPaired=bool(paired), deviceName=next(iter(paired.values()), {}).get("device_name", "手机"))
         except (OSError, ValueError):
             pass
         self.process = QProcess(self)
@@ -79,6 +87,7 @@ class NativeController(QObject):
         self.initial_listing_requested = False
         self.log_handle = None
         self.restart_pending = False
+        self.startup_reconnect_attempted = False
         self.timer = QTimer(self)
         self.timer.setInterval(800)
         self.timer.timeout.connect(self.poll)
@@ -106,6 +115,7 @@ class NativeController(QObject):
         if self.process.state() != QProcess.ProcessState.NotRunning:
             return
         self.restart_pending = False
+        self.startup_reconnect_attempted = False
         self.initial_listing_requested = False
         self.oshare.abort()
         self.requests.clear()
@@ -152,13 +162,14 @@ class NativeController(QObject):
 
     @Slot()
     def poll(self):
-        running = (self.paths.runtime / "oplus-connectd.sock").exists() if self.attach else self.process.state() == QProcess.ProcessState.Running
+        running = self.paths.backend_available() if self.attach else self.process.state() == QProcess.ProcessState.Running
         state = self.paths.read_json("oplus-connectd-state.json", {}) if running else {}
         capability = self.paths.read_json("oplus-connectd-capabilities.json", {}) if running else {}
         connected = bool(state.get("connected"))
         if not connected:
             self.initial_listing_requested = False
         name = self.data["deviceName"]
+        paired = {}
         try:
             paired = json.loads((self.paths.config / "paired_devices.json").read_text()).get("devices", {})
             device = paired.get(state.get("device_id"), next(iter(paired.values()), {}))
@@ -172,8 +183,9 @@ class NativeController(QObject):
         except OSError:
             pass
         self.update(self.connectionChanged, running=running, connected=connected, fileReady=connected and bool(capability.get("file_ready")),
-                    deviceName=name, peer=state.get("peer", ""), qrUrl=qr,
+                    hasPaired=bool(paired), deviceName=name, peer=state.get("peer", ""), qrUrl=qr,
                     status="已连接" if connected else "等待手机连接" if running else "连接服务未运行")
+        self.maybe_reconnect()
         if running and self.oshare.state() == QLocalSocket.LocalSocketState.UnconnectedState:
             socket_path = self.paths.runtime / "oplus-connectd-oshare.sock"
             if socket_path.exists():
@@ -194,6 +206,14 @@ class NativeController(QObject):
                 path.chmod(0o600)
         except OSError:
             pass
+
+    def maybe_reconnect(self):
+        if (not self.attach and self.data["autoConnect"] and self.data["running"]
+                and self.data["hasPaired"] and not self.data["connected"]
+                and not self.startup_reconnect_attempted
+                and (self.paths.runtime / "oplus-connectd.sock").exists()):
+            self.startup_reconnect_attempted = True
+            self.command("connect")
 
     @Slot()
     def maybe_list_files(self):
@@ -355,7 +375,13 @@ class NativeController(QObject):
         self.save_preferences()
 
     def save_preferences(self):
-        self.paths.save_preferences(clipboard=self.data["clipboardOn"], notifications=self.data["notificationsOn"], hide_details=self.data["hideDetails"])
+        self.paths.save_preferences(clipboard=self.data["clipboardOn"], notifications=self.data["notificationsOn"],
+                                    hide_details=self.data["hideDetails"], auto_connect=self.data["autoConnect"])
+
+    @Slot(bool)
+    def setAutoConnect(self, enabled):
+        self.update(self.preferencesChanged, autoConnect=enabled)
+        self.save_preferences()
 
     @Slot()
     def openNotes(self):

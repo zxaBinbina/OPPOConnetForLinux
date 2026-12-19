@@ -88,6 +88,19 @@ class NativeBackendTests(unittest.TestCase):
             "filePath": path, "fileType": "other", "fileSize": 81}]}}
         self.assertEqual(normalize_file_response(response, "/")[0]["name"], "测试.txt")
 
+    def test_stale_socket_and_connected_json_are_not_a_live_backend(self):
+        with tempfile.TemporaryDirectory(prefix="oppo-live-") as temporary:
+            root = Path(temporary)
+            paths = NativePaths(root / "config", root / "run", root / "downloads", root / "binary", root / "log")
+            paths.prepare()
+            (paths.runtime / "oplus-connectd-state.json").write_text('{"connected":true}')
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(paths.runtime / "oplus-connectd.sock"))
+                self.assertFalse(paths.connection_state()["connected"])
+                listener.listen()
+                self.assertTrue(paths.connection_state()["connected"])
+            self.assertFalse(paths.connection_state()["connected"])
+
 
 if __name__ == "__main__":
     unittest.main()

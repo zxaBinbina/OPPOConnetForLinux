@@ -123,10 +123,39 @@ class NativePaths:
         except (OSError, ValueError):
             return fallback
 
-    def save_preferences(self, *, clipboard: bool, notifications: bool, hide_details: bool = False) -> None:
-        data = {"Automaticdeviceconnection": True, "castScreenSettingMap": {"linux": {
-            "peerClipboardOn": clipboard, "peerNoticeOn": notifications, "isHideNotifications": hide_details}}}
+    def backend_available(self) -> bool:
+        """A socket file left by an exited daemon is not a live connection."""
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(.2)
+                connection.connect(str(self.runtime / "oplus-connectd.sock"))
+            return True
+        except OSError:
+            return False
+
+    def connection_state(self) -> dict:
+        if not self.backend_available():
+            return {"connected": False, "backend_running": False}
+        return {**self.read_json("oplus-connectd-state.json", {}), "backend_running": True}
+
+    def client_alive(self) -> bool:
+        session = self.read_json("ui-session.json", {})
+        try:
+            arguments = Path(f"/proc/{int(session['pid'])}/cmdline").read_bytes().split(b"\0")
+            return os.fsencode(PROJECT_ROOT / "src/quick_client.py") in arguments
+        except (OSError, KeyError, ValueError, TypeError):
+            return False
+
+    def save_preferences(self, *, clipboard: bool, notifications: bool, hide_details: bool = False,
+                         auto_connect: bool | None = None) -> None:
         path = self.config / "config.json"
+        if auto_connect is None:
+            try:
+                auto_connect = bool(json.loads(path.read_text()).get("Automaticdeviceconnection", True))
+            except (OSError, ValueError):
+                auto_connect = True
+        data = {"Automaticdeviceconnection": auto_connect, "castScreenSettingMap": {"linux": {
+            "peerClipboardOn": clipboard, "peerNoticeOn": notifications, "isHideNotifications": hide_details}}}
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(data, ensure_ascii=False))
         temporary.chmod(0o600)

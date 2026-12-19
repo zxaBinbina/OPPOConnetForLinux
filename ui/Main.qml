@@ -279,7 +279,7 @@ ApplicationWindow {
             visible: window.section === "devices"
             Item {
                 anchors.fill: parent
-                visible: !backend.connected
+                visible: !backend.connected && !backend.hasPaired
                 Column {
                     width: Math.min(570, parent.width)
                     anchors.horizontalCenter: parent.horizontalCenter
@@ -312,12 +312,12 @@ ApplicationWindow {
             Column {
                 anchors.fill: parent
                 spacing: 20
-                visible: backend.connected
+                visible: backend.connected || backend.hasPaired
                 RowLayout {
                     width: parent.width
                     height: 40
                     OText { text: "我的设备"; font.pixelSize: 20; font.weight: Font.DemiBold; Layout.fillWidth: true }
-                    OButton { text: "连接其他设备"; quiet: true; onClicked: connectDialog.open() }
+                    OButton { text: "手动连接"; quiet: true; onClicked: connectDialog.open() }
                 }
                 Rectangle {
                     width: parent.width
@@ -346,17 +346,18 @@ ApplicationWindow {
                         OText { text: backend.deviceName; width: parent.width; font.pixelSize: 22; font.weight: Font.DemiBold }
                         Row {
                             spacing: 9
-                            Rectangle { width: 64; height: 24; radius: 6; color: "#eaf7ef"; OText { anchors.centerIn: parent; text: "已连接"; color: "#21945c"; font.pixelSize: 12 } }
+                            Rectangle { width: 64; height: 24; radius: 6; color: backend.connected ? "#eaf7ef" : "#eeeeee"; OText { anchors.centerIn: parent; text: backend.connected ? "已连接" : "未连接"; color: backend.connected ? "#21945c" : "#999999"; font.pixelSize: 12 } }
                             OText { text: "无线连接"; color: "#888888"; anchors.verticalCenter: parent.verticalCenter }
                         }
                         Item { width: 1; height: 8 }
                         Row {
                             spacing: 12
-                            OButton { text: "文件管理"; artwork: officialAssets + "sidebar_file_management.svg"; onClicked: backend.openFiles() }
-                            OButton { text: "手机投屏"; artwork: officialAssets + "sidebar_screen_mirroring.svg"; onClicked: window.setSection("mirror") }
-                            OButton { text: "屏幕扩展"; artwork: officialAssets + "sidebar_screen_extension.svg"; onClicked: window.setSection("extend") }
+                            OButton { visible: !backend.connected; text: "重新连接"; primary: true; onClicked: backend.reconnect() }
+                            OButton { visible: backend.connected; enabled: backend.fileReady; text: "文件管理"; artwork: officialAssets + "sidebar_file_management.svg"; onClicked: backend.openFiles() }
+                            OButton { visible: backend.connected; text: "手机投屏"; artwork: officialAssets + "sidebar_screen_mirroring.svg"; onClicked: window.setSection("mirror") }
+                            OButton { visible: backend.connected; text: "屏幕扩展"; artwork: officialAssets + "sidebar_screen_extension.svg"; onClicked: window.setSection("extend") }
                         }
-                        OText { text: backend.fileReady ? "在电脑上查看和管理手机文件" : "正在准备手机文件服务"; color: "#8d8d8d"; font.pixelSize: 12 }
+                        OText { text: !backend.connected ? "连接后即可继续使用手机文件与同步功能" : backend.fileReady ? "在电脑上查看和管理手机文件" : "正在准备手机文件服务"; color: "#8d8d8d"; font.pixelSize: 12 }
                     }
                     OButton { anchors.right: parent.right; anchors.rightMargin: 15; y: 12; quiet: true; text: "···"; implicitWidth: 34; onClicked: deviceMenu.popup() }
                 }
@@ -536,18 +537,24 @@ ApplicationWindow {
             OButton { text: "复制到剪贴板"; primary: true; onClicked: backend.copy(clipboardInput.text) }
         }
 
-        ColumnLayout {
+        ScrollView {
+            id: settingsScroll
             anchors.fill: parent
             visible: window.section === "settings"
+            clip: true
+            contentWidth: availableWidth
+            ColumnLayout {
+            width: settingsScroll.availableWidth
             spacing: 18
             OText { text: "设置"; font.pixelSize: 20; font.weight: Font.DemiBold }
             OText { text: "连接与协同"; color: "#898989"; font.pixelSize: 12 }
             Rectangle {
-                Layout.fillWidth: true; Layout.preferredHeight: 228; radius: 12; color: "white"
+                Layout.fillWidth: true; Layout.preferredHeight: 304; radius: 12; color: "white"
                 Column {
                     anchors.fill: parent
                     Repeater {
-                        model: [{label: "剪贴板同步", description: "跨设备复制和粘贴", key: "clipboard"},
+                        model: [{label: "自动连接", description: "启动时尝试连接已配对的手机", key: "auto"},
+                                {label: "剪贴板同步", description: "跨设备复制和粘贴", key: "clipboard"},
                                 {label: "通知同步", description: "在电脑上查看手机通知", key: "notifications"},
                                 {label: "隐藏通知详细内容", description: "通知中只显示应用名称", key: "hide"}]
                         delegate: Item {
@@ -557,8 +564,11 @@ ApplicationWindow {
                                 anchors.fill: parent; anchors.margins: 20
                                 Column { Layout.fillWidth: true; spacing: 7; OText { text: modelData.label; font.weight: Font.Medium } OText { text: modelData.description; color: "#9b9b9b"; font.pixelSize: 12 } }
                                 OSwitch {
-                                    checked: modelData.key === "clipboard" ? backend.clipboardOn : modelData.key === "notifications" ? backend.notificationsOn : backend.hideDetails
-                                    onToggled: backend.setPreferences(modelData.key === "clipboard" ? checked : backend.clipboardOn, modelData.key === "notifications" ? checked : backend.notificationsOn, modelData.key === "hide" ? checked : backend.hideDetails)
+                                    checked: modelData.key === "auto" ? backend.autoConnect : modelData.key === "clipboard" ? backend.clipboardOn : modelData.key === "notifications" ? backend.notificationsOn : backend.hideDetails
+                                    onToggled: {
+                                        if (modelData.key === "auto") backend.setAutoConnect(checked)
+                                        else backend.setPreferences(modelData.key === "clipboard" ? checked : backend.clipboardOn, modelData.key === "notifications" ? checked : backend.notificationsOn, modelData.key === "hide" ? checked : backend.hideDetails)
+                                    }
                                 }
                             }
                             Rectangle { anchors.bottom: parent.bottom; x: 20; width: parent.width - 40; height: 1; color: "#f0f0f0"; visible: modelData.key !== "hide" }
@@ -578,6 +588,7 @@ ApplicationWindow {
             }
             OButton { text: "重启连接服务"; quiet: true; onClicked: backend.restart() }
             Item { Layout.fillHeight: true }
+            }
         }
 
         Column {

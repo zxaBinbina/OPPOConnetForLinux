@@ -325,10 +325,13 @@ impl DataBusMsg {
         let local_hex = hex::encode(local_dev_id).to_uppercase();
         let pub_entries: Vec<serde_json::Value> = topics
             .iter()
+            // Notification events and controls have separate publishing devices.
+            .filter(|topic| **topic != "Oplus_HeySynergy_PcConnect_SyncNotification_Publisher")
             .map(|t| serde_json::json!({ "dbs_topic_name": t, "dbs_topic_tag": 0 }))
             .collect();
         let sub_entries: Vec<serde_json::Value> = topics
             .iter()
+            .filter(|topic| **topic != "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber")
             .map(|t| {
                 serde_json::json!({
                     "dbs_topic_name": t,
@@ -451,33 +454,63 @@ impl DataBusMsg {
         "every"
     }
 
-    /// Build a `pcAbility` message on `Oplus_MacConnect` matching `MacSceneManager.dealwithPcAbility`.
-    /// Required by ColorOS 17 to activate bidirectional clipboard sync, notifications, file flow,
-    /// cross-device Screen Share (`ScreenShareAbility=1000`), and Game Cast (`GameCastAbility=1000`).
+    /// Read `(clipboard_enabled, notification_enabled)` from the project's `config.json`.
+    pub fn read_sync_switches() -> (bool, bool) {
+        let path = crate::paths::preferences_path();
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return (true, true);
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return (true, true);
+        };
+        let mut clip_on = true;
+        let mut notif_on = true;
+        if let Some(map) = v.get("castScreenSettingMap").and_then(|x| x.as_object()) {
+            for (_dev, cfg) in map {
+                if let Some(b) = cfg.get("peerClipboardOn").and_then(|x| x.as_bool()) {
+                    clip_on = b;
+                }
+                if let Some(b) = cfg.get("peerNoticeOn").and_then(|x| x.as_bool()) {
+                    notif_on = b;
+                }
+            }
+        }
+        (clip_on, notif_on)
+    }
+
+    /// Build a `pcAbility` message on `Oplus_MacConnect` matching official O+ Connect 17.100.15
+    /// `pushPCAbility`: `Notice_*` uses `0` for enabled and `1` for disabled, and `value` is a
+    /// structured JSON object.
     pub fn build_pc_ability(
         local_dev_id: [u8; 6],
         peer_dev_id: [u8; 6],
         seq: u64,
     ) -> Self {
         let unlock_mode = Self::read_cast_unlock_mode();
+        let (clip_on, notif_on) = Self::read_sync_switches();
         let ability = serde_json::json!({
             "PCVersion": "17.100.15",
-            "CastAbility": "1000",
-            "GameCastAbility": "1000",
-            "Synergy_CastUnlock_Version": "2000",
-            "crossdeviceClipboardVersion": "1200",
-            "Notice_ClipBoard": "1",
-            "Notice_CrossDevice": "1",
-            "Notice_MaterialFlow": "1",
-            "Notice_AppRelay": "1",
+            "CastAbility": 1000,
+            "GameCastAbility": 1000,
+            "Synergy_CastUnlock_Version": 2000,
+            "crossdeviceClipboardVersion": 1200,
+            "ScreenShareAbility": 1000,
+            "Notice_ClipBoard": if clip_on { 0 } else { 1 },
+            "Notice_CrossDevice": if notif_on { 0 } else { 1 },
+            "Notice_MaterialFlow": 0,
+            "ScreenShareArrange": 0,
             "Synergy_CastUnlock_Mode": unlock_mode,
-            "ScreenShareAbility": "1000",
-            "ScreenShareArrange": "0",
-            "OSType": "macOS",
+            "OSType": "macos",
             "OSVersion": "15.0"
-        })
-        .to_string();
-        Self::build_mac_topic_data(local_dev_id, peer_dev_id, "pcAbility", &ability, seq)
+        });
+        Self::build_topic_data_json(
+            local_dev_id,
+            peer_dev_id,
+            "Oplus_MacConnect",
+            "pcAbility",
+            ability,
+            seq,
+        )
     }
 
     /// Build a `pcSsid` message on `Oplus_MacConnect` so ColorOS knows PC and phone share the same Wi-Fi.
@@ -689,6 +722,41 @@ pub fn extract_phone_notification(dbs_json: &str) -> Option<PhoneNotification> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_topics_have_complementary_phone_and_pc_roles() {
+        let publisher = "Oplus_HeySynergy_PcConnect_SyncNotification_Publisher";
+        let subscriber = "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber";
+        let message = DataBusMsg::build_topic_sync([1; 6], [2; 6],
+            &["Oplus_MacConnect", publisher, subscriber], 1);
+        let payload: serde_json::Value = serde_json::from_str(&message.payload_text()).unwrap();
+        let names = |role: &str| -> Vec<&str> {
+            payload["dbs_msg_payload"][role].as_array().unwrap().iter()
+                .map(|entry| entry["dbs_topic_name"].as_str().unwrap()).collect()
+        };
+        assert!(names("sub").contains(&publisher));
+        assert!(!names("pub").contains(&publisher));
+        assert!(names("pub").contains(&subscriber));
+        assert!(!names("sub").contains(&subscriber));
+        assert!(names("pub").contains(&"Oplus_MacConnect"));
+        assert!(names("sub").contains(&"Oplus_MacConnect"));
+    }
+
+    #[test]
+    fn pc_ability_uses_official_object_and_zero_for_enabled() {
+        let message = DataBusMsg::build_pc_ability([1; 6], [2; 6], 42);
+        let outer: serde_json::Value = serde_json::from_str(&message.payload_text()).unwrap();
+        let inner: serde_json::Value =
+            serde_json::from_str(outer["dbs_msg_payload"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["key"], "pcAbility");
+        let val = inner["value"].as_object().expect("pcAbility value should be an object");
+        assert_eq!(val["PCVersion"], "17.100.15");
+        assert_eq!(val["CastAbility"], 1000);
+        assert_eq!(val["Notice_CrossDevice"], 0);
+        assert_eq!(val["Notice_ClipBoard"], 0);
+        assert_eq!(val["Notice_MaterialFlow"], 0);
+        assert_eq!(val["OSType"], "macos");
+    }
 
     #[test]
     fn app_cipher_encrypt_decrypt_roundtrip_and_live_key_derivation() {

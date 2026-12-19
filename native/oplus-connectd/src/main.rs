@@ -1764,7 +1764,7 @@ async fn run_datatrans_server(
                                                                                             "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber",
                                                                                             "HeySynergy_Notification_Add",
                                                                                             "",
-                                                                                            now_ms + 3,
+                                                                                            now_ms + 4,
                                                                                         ),
                                                                                     ),
                                                                                     (
@@ -1775,7 +1775,7 @@ async fn run_datatrans_server(
                                                                                             "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber",
                                                                                             "HeySynergy_Notification_Delete",
                                                                                             "",
-                                                                                            now_ms + 4,
+                                                                                            now_ms + 5,
                                                                                         ),
                                                                                     ),
                                                                                     (
@@ -1786,7 +1786,7 @@ async fn run_datatrans_server(
                                                                                             "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber",
                                                                                             "HeySynergy_Notification_Error",
                                                                                             "",
-                                                                                            now_ms + 5,
+                                                                                            now_ms + 6,
                                                                                         ),
                                                                                     ),
                                                                                 ] {
