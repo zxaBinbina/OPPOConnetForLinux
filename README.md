@@ -1,10 +1,30 @@
 # OPPO Connect for Linux — 移植研究
 
-这是针对目录中 O+ Connect 17.100.15 Windows 安装包的分析和兼容性实验，目前尚未实现可用的 Linux 版本。
+这是针对目录中 O+ Connect 17.100.15 Windows 安装包的移植项目。当前主路线为 Rust 原生连接后端和中文 Qt 桌面界面；原 Wine 实验保留供研究和回滚。手机配对和数据同步仍需端到端验证。
 
 完整功能清单、依赖与验证结果见 [移植分析](reports/移植分析.md)。
 
 当前按用户确定的优先级推进：设备连接、文件管理与传输编辑、剪贴板、通知、便签云同步和桌面集成为高优先级；远控及屏幕镜像扩展为中优先级；其余功能后置。
+
+## Linux 原生实验版
+
+```bash
+./scripts/build-native.sh
+./scripts/run-native.sh
+```
+
+连接后端是 Linux ELF 程序，界面使用 PySide6 / Qt，不通过 Wine。后端来自 MIT 开源项目 [RuriMeiko/oplus-connect-linux](https://github.com/RuriMeiko/oplus-connect-linux)，固定到 `4114491019c040ac26dd5c3af23160ae68055a10`，保留在 `native/oplus-connectd` 中并附许可证和来源记录。
+
+需要系统 Rust / Cargo、PySide6、GStreamer 运行库，以及 `wl-clipboard` 和 KDE 通知服务。当前 Fedora 缺失的 GStreamer app 开发文件由构建脚本下载并解包到项目 `work/native-sysroot`，不需要管理员权限。Cargo 依赖使用仓库中的锁文件。
+
+界面提供扫码配对、文件列表与分页、收发文件、通知、剪贴板设置及托盘。实验配对数据位于 `work/native-config`；IPC 位于用户运行目录下按项目区分的私有目录。接收文件使用系统下载目录中的 `O+Connect` 子目录。文件编辑回写和便签账号同步尚未完成。
+
+```bash
+python3 -m unittest discover -s tests -p 'test_native*.py' -v
+./scripts/run-native.sh --smoke-test --screenshot logs/native-smoke.png
+```
+
+自动运行检查已确认原生服务、二维码生成、Qt 界面、本地控制及 OShare 通道可用，后端协议测试 22 项通过、1 项上游忽略。以上不代表手机配对和文件传输已经验证。详情见 [原生实现](reports/原生实现.md)。
 
 ## 准备与分析
 
@@ -70,7 +90,7 @@ python3 tools/build_gui_runtime.py
 
 目前已在真实桌面环境确认原界面能保持显示，“手动连接”可打开连接窗口。Windows Toast/Mono 曾造成主线程阻塞，最新构建将这些通知 API 接入 Linux 父进程的 `notify-send` / KDE D-Bus 服务，并通过文件通道通信。当前 18 项适配测试通过。服务已收到目标一加手机的连接请求，但客户端随后发生 Mono 原生崩溃，配对及数据同步尚未完成。
 
-后续优先推进 Linux 原生界面和桌面 / 文件处理层，暂保留原连接协议后端作为过渡。详细状态见 [当前进展](reports/当前进展.md)。
+后续主路线已切换为 Linux 原生后端和 Qt 界面。Wine 构建供研究使用。详细状态见 [当前进展](reports/当前进展.md)。
 
 旧版窗口仍卡住时，使用 `./scripts/run-client.sh --restart`。该选项只重启项目专用 Wine prefix。普通启动通过文件锁避免重复启动器退出时误停现有客户端。
 

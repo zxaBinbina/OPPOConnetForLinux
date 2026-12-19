@@ -1,0 +1,87 @@
+from pathlib import Path
+import json
+import socket
+import sys
+import tempfile
+import threading
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from native_backend import (
+    LanInterface, NativePaths, file_command, file_list_request, normalize_file_response,
+    physical_interfaces, send_control,
+)
+
+
+class NativeBackendTests(unittest.TestCase):
+    def test_physical_lan_wins_over_vpn_and_loopback(self):
+        def interface(name, address, flags=None):
+            return {"ifname": name, "flags": flags or ["UP"], "addr_info": [
+                {"family": "inet", "local": address, "prefixlen": 24, "scope": "global"}]}
+        addresses = [interface("Meta", "198.18.0.1", ["UP", "POINTOPOINT"]),
+                     interface("lo", "127.0.0.1"), interface("eno1", "192.168.1.142"),
+                     interface("wlp3s0", "192.168.1.141"), interface("mystery", "198.19.0.1"),
+                     interface("docker0", "172.17.0.1")]
+        self.assertEqual([item.name for item in physical_interfaces(addresses)], ["wlp3s0", "eno1"])
+
+    def test_control_transmits_exact_utf8_paths_through_real_unix_socket(self):
+        with tempfile.TemporaryDirectory(prefix="oppo-test-") as temporary:
+            root = Path(temporary)
+            paths = NativePaths(root / "config", root / "run", root / "downloads", root / "binary", root / "log")
+            paths.prepare()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(paths.runtime / "oplus-connectd.sock"))
+                listener.listen()
+                received = []
+                def accept():
+                    with listener.accept()[0] as connection:
+                        received.append(connection.recv(65536))
+                thread = threading.Thread(target=accept)
+                thread.start()
+                command = file_command("put", ["/tmp/中文 a'b.txt", "/tmp/next.txt"])
+                send_control(paths, command)
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(received, [(command + "\n").encode()])
+            self.assertEqual(paths.config.stat().st_mode & 0o777, 0o700)
+
+    def test_control_rejects_embedded_commands(self):
+        for path in ("a\nput /tmp/other", "a\rdisconnect", "a\0b"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                file_command("get", [path])
+
+    def test_file_list_keeps_pagination_and_request_identity(self):
+        first = file_list_request("ABCDEF123456", "/storage/emulated/0/中文 目录", 2)
+        second = file_list_request("ABCDEF123456", "/storage/emulated/0/中文 目录", 2)
+        self.assertEqual(first["body"]["pageNo"], 2)
+        self.assertEqual(first["body"]["pageSize"], 200)
+        self.assertEqual(first["body"]["filePath"], "/storage/emulated/0/中文 目录")
+        self.assertNotEqual(first["sessionId"], second["sessionId"])
+
+    def test_phone_list_formats_and_permission_errors(self):
+        response = {"statusCode": 200, "result": {"data": {"result": [
+            {"fileName": "中文.txt", "fileSize": 3},
+            {"name": "照片", "folder": True, "path": "/storage/emulated/0/DCIM"}]}}}
+        items = normalize_file_response(response, "/storage/emulated/0")
+        self.assertEqual(items[0]["path"], "/storage/emulated/0/中文.txt")
+        self.assertTrue(items[1]["is_dir"])
+        self.assertEqual(items[0]["size"], 3)
+        with self.assertRaisesRegex(ValueError, "403"):
+            normalize_file_response({"statusCode": 403, "msg": "denied"}, "/")
+
+    def test_native_settings_do_not_write_electron_or_default_wine_config(self):
+        with tempfile.TemporaryDirectory(prefix="oppo-test-") as temporary:
+            root = Path(temporary)
+            paths = NativePaths(root / "config", root / "run", root / "downloads", root / "binary", root / "log")
+            paths.prepare()
+            paths.save_preferences(clipboard=False, notifications=True, hide_details=True)
+            config = json.loads((paths.config / "config.json").read_text())
+            prefs = config["castScreenSettingMap"]["linux"]
+            self.assertFalse(prefs["peerClipboardOn"])
+            self.assertTrue(prefs["peerNoticeOn"])
+            self.assertEqual((paths.config / "config.json").stat().st_mode & 0o777, 0o600)
+            self.assertEqual(paths.arguments(LanInterface("wl0", "192.168.1.2", 24, ssid="中文 Wi-Fi"), "Linux")[1], "192.168.1.2")
+
+
+if __name__ == "__main__":
+    unittest.main()

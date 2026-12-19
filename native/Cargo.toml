@@ -1,0 +1,7 @@
+[workspace]
+members = ["oplus-connectd"]
+resolver = "2"
+
+[profile.release]
+debug = 0
+strip = "debuginfo"
