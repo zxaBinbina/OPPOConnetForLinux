@@ -1,5 +1,9 @@
 /work/
 /logs/
+/dist/
+/reports/source-map-index.json
+/reports/main-modules-index.json
+/reports/zh-CN-strings.tsv
 *.exe
 __pycache__/
 *.pyc

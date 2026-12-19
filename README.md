@@ -4,12 +4,15 @@
 
 完整功能清单、依赖与验证结果见 [移植分析](reports/移植分析.md)。
 
+当前按用户确定的优先级推进：设备连接、文件管理与传输编辑、剪贴板、通知、便签云同步和桌面集成为高优先级；远控及屏幕镜像扩展为中优先级；其余功能后置。
+
 ## 准备与分析
 
 ```bash
 python3 tools/inspect_package.py prepare
 python3 tools/inspect_package.py analyze
 python3 tools/inspect_package.py doctor
+node tools/extract_main.cjs
 ```
 
 需要 Python 3、7-Zip 和 binutils。`prepare` 会覆盖 `work/windows` 和 `work/asar` 的解包内容，请将后续修改保存在其他目录。原安装包不修改。
@@ -32,5 +35,52 @@ python3 tools/inspect_package.py doctor
 ```
 
 如遇 `wineserver: bind: Operation not permitted`，需先解决执行环境禁止本地套接字的问题；该结果不能证明软件不兼容 Wine。
+
+## Linux 适配层与桌面探测
+
+`src/bridge-client.cjs` / `rpc-worker.cjs` 使用标准输入输出跨 Linux 与 Wine 转发原生接口和事件；`dsp-client.cjs` 实现原有 DSP 管道协议；`linux-desktop.cjs` 使用 `wl-clipboard` 与 `notify-send` 接入 Linux 剪贴板和通知。这些是适配基础，尚未整合成可用的完整客户端。
+
+本地协议测试：
+
+```bash
+npm test
+```
+
+实际桌面探测已确认 Windows Node 能通过 Wine 加载原 `index.node`，共 122 个导出接口。连接服务也能启动，但会拒绝普通 `node.exe` 调用者，因此后续诊断使用未修改的原版 Electron 可执行文件以及独立诊断应用；原安装包和主程序均不修改。
+
+构建必要的兼容文件和诊断环境：
+
+```bash
+python3 tools/build_compat.py
+python3 tools/build_probe_runtime.py
+./scripts/probe-backend.sh
+```
+
+`build_compat.py` 需要 MinGW x86_64 GCC；生成的 API-set DLL 将 `MiniDumpWriteDump` 转发至 Wine 的 `dbghelp`，不以空实现替代。诊断脚本临时启动连接服务并在结束后停止本次测试进程，结果保存到 `logs/host-backend.json`。助手执行沙箱不能完成该运行验证时，应在 KDE 桌面终端执行。
+
+## 当前实验客户端
+
+```bash
+python3 tools/build_compat.py
+python3 tools/build_gui_runtime.py
+./scripts/run-client.sh
+```
+
+`build_compat.py` 也会复制系统提供的 Windows `iconv.dll`，补齐当前 Fedora Wine Mono 的依赖。GUI 构建在独立的 `work/gui-runtime` 中，保留原主程序签名，修复 DSP 初始化成功返回值以及早期日志初始化竞态。
+
+目前已在真实桌面环境确认原界面能保持显示，“手动连接”可打开连接窗口。Windows Toast/Mono 曾造成主线程阻塞，最新构建将这些通知 API 接入 Linux 父进程的 `notify-send` / KDE D-Bus 服务，并通过文件通道通信。当前 18 项适配测试通过。服务已收到目标一加手机的连接请求，但客户端随后发生 Mono 原生崩溃，配对及数据同步尚未完成。
+
+后续优先推进 Linux 原生界面和桌面 / 文件处理层，暂保留原连接协议后端作为过渡。详细状态见 [当前进展](reports/当前进展.md)。
+
+旧版窗口仍卡住时，使用 `./scripts/run-client.sh --restart`。该选项只重启项目专用 Wine prefix。普通启动通过文件锁避免重复启动器退出时误停现有客户端。
+
+桌面入口构建与安装：
+
+```bash
+python3 tools/build_desktop_entry.py
+./scripts/install-desktop.sh
+```
+
+桌面入口生成器只写项目 `dist` 目录；安装脚本需在用户桌面环境执行，将入口写入当前用户的应用目录。
 
 安装包和解包产物仅用于本地研究，不纳入本仓库的代码提交。
