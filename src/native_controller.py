@@ -95,7 +95,7 @@ class NativeController(QObject):
                          watchedEditCount=0, watchedEditLabel="",
                          accountLoggedIn=bool(account_session), accountName=self.account_store.display_name(account_session),
                          castActive=False, expandActive=False, expandMode=0, audioMode="pc", qualityMode="standard",
-                         krdpActive=False, rdpAddress=f"{interface.ip}:3389" if interface else "本机局域网IP:3389",
+                         krdpActive=False, rdpAddress=f"{interface.address}:3389" if interface else "本机局域网IP:3389",
                          notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True, logs="")
         try:
             config = json.loads((paths.config / "config.json").read_text())
@@ -628,7 +628,7 @@ class NativeController(QObject):
     @Slot()
     def refreshRemoteStatus(self):
         self.last_remote_check = time.monotonic()
-        local_ip = self.interfaces[0].ip if self.interfaces else ""
+        local_ip = self.interfaces[0].address if self.interfaces else ""
         info = detect_remote_control_status(local_ip)
         self.update(self.remoteChanged, krdpActive=bool(info["krdp_active"]), rdpAddress=info["rdp_address"])
 

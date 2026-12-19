@@ -119,6 +119,7 @@ class MirrorCoordinateTests(unittest.TestCase):
         self.assertEqual(map_widget_to_phone(50, 0, 200, 200, 100, 200), (0, 0))
 
     def test_remote_control_status_detector_reports_krdp_and_address(self):
+        from native_backend import LanInterface
         from remote_control import detect_remote_control_status
         info = detect_remote_control_status(
             "192.168.3.137",
@@ -127,6 +128,18 @@ class MirrorCoordinateTests(unittest.TestCase):
         )
         self.assertEqual(info["rdp_address"], "192.168.3.137:3389")
         self.assertTrue(info["rdp_port_open"])
+        iface = LanInterface(name="wlp3s0", address="192.168.3.137", prefix=24, kind="wifi", ssid="Home")
+        with tempfile.TemporaryDirectory(prefix="oppo-iface-") as tmp:
+            root = Path(tmp)
+            paths = NativePaths(root / "config", root / "run", root / "downloads", root / "binary", root / "log")
+            paths.prepare()
+            with patch("native_controller.detect_interfaces", return_value=[iface]):
+                ctrl = NativeController(paths)
+            try:
+                self.assertEqual(ctrl.rdpAddress, "192.168.3.137:3389")
+            finally:
+                ctrl.shutdown()
+                ctrl.deleteLater()
 
 
 if __name__ == "__main__":
