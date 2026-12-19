@@ -118,6 +118,16 @@ class MirrorCoordinateTests(unittest.TestCase):
         self.assertEqual(map_widget_to_phone(100, 100, 200, 200, 100, 200), (50, 100))
         self.assertEqual(map_widget_to_phone(50, 0, 200, 200, 100, 200), (0, 0))
 
+    def test_remote_control_status_detector_reports_krdp_and_address(self):
+        from remote_control import detect_remote_control_status
+        info = detect_remote_control_status(
+            "192.168.3.137",
+            unit_checker=lambda _unit: True,
+            port_checker=lambda _host, _port: True,
+        )
+        self.assertEqual(info["rdp_address"], "192.168.3.137:3389")
+        self.assertTrue(info["rdp_port_open"])
+
 
 if __name__ == "__main__":
     unittest.main()

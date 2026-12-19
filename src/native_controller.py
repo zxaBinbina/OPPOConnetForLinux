@@ -25,6 +25,7 @@ from native_backend import (
     send_control,
 )
 from oppo_account import AccountSessionStore, DOMESTIC_NOTES_URL
+from remote_control import detect_remote_control_status, open_krdp_settings, set_krdp_running
 
 
 def value_property(name, kind, signal):
@@ -39,6 +40,7 @@ class NativeController(QObject):
     preferencesChanged = Signal()
     accountChanged = Signal()
     screenChanged = Signal()
+    remoteChanged = Signal()
     logsChanged = Signal()
     toast = Signal(str)
     navigate = Signal(str)
@@ -74,6 +76,8 @@ class NativeController(QObject):
     expandMode = value_property("expandMode", int, screenChanged)
     audioMode = value_property("audioMode", str, screenChanged)
     qualityMode = value_property("qualityMode", str, screenChanged)
+    krdpActive = value_property("krdpActive", bool, remoteChanged)
+    rdpAddress = value_property("rdpAddress", str, remoteChanged)
     logs = value_property("logs", str, logsChanged)
 
     def __init__(self, paths: NativePaths, *, attach=False, parent=None):
@@ -91,6 +95,7 @@ class NativeController(QObject):
                          watchedEditCount=0, watchedEditLabel="",
                          accountLoggedIn=bool(account_session), accountName=self.account_store.display_name(account_session),
                          castActive=False, expandActive=False, expandMode=0, audioMode="pc", qualityMode="standard",
+                         krdpActive=False, rdpAddress=f"{interface.ip}:3389" if interface else "本机局域网IP:3389",
                          notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True, logs="")
         try:
             config = json.loads((paths.config / "config.json").read_text())
@@ -122,6 +127,7 @@ class NativeController(QObject):
         self.startup_reconnect_attempted = False
         self.pending_edits = {}
         self.watched_edits = {}
+        self.last_remote_check = 0.0
         self.timer = QTimer(self)
         self.timer.setInterval(800)
         self.timer.timeout.connect(self.poll)
@@ -233,6 +239,8 @@ class NativeController(QObject):
         account_session = self.account_store.load_session()
         self.update(self.accountChanged, accountLoggedIn=bool(account_session),
                     accountName=self.account_store.display_name(account_session))
+        if time.monotonic() - self.last_remote_check >= 5.0:
+            self.refreshRemoteStatus()
         notices = self.paths.read_json("oplus-connectd-notifs.json", []) if connected else []
         self.update(self.notificationsChanged, notifications=notices)
         if self.data["loading"] and time.monotonic() > self.request_deadline:
@@ -616,6 +624,24 @@ class NativeController(QObject):
     def stopExpand(self):
         if self.command("expand stop"):
             self.toast.emit("已停止屏幕镜像 / 扩展")
+
+    @Slot()
+    def refreshRemoteStatus(self):
+        self.last_remote_check = time.monotonic()
+        local_ip = self.interfaces[0].ip if self.interfaces else ""
+        info = detect_remote_control_status(local_ip)
+        self.update(self.remoteChanged, krdpActive=bool(info["krdp_active"]), rdpAddress=info["rdp_address"])
+
+    @Slot(bool)
+    def toggleKrdp(self, enable):
+        ok, message = set_krdp_running(bool(enable))
+        self.refreshRemoteStatus()
+        self.toast.emit(message if ok else message)
+
+    @Slot()
+    def openKrdpSettings(self):
+        _ok, message = open_krdp_settings()
+        self.toast.emit(message)
 
     @Slot()
     def showLogs(self):

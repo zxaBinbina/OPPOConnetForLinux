@@ -734,18 +734,78 @@ ApplicationWindow {
             Item { Layout.fillHeight: true }
         }
 
+        ColumnLayout {
+            anchors.fill: parent
+            visible: window.section === "remote"
+            spacing: 18
+            OText { text: "远程控制电脑"; font.pixelSize: 20; font.weight: Font.DemiBold }
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 206
+                radius: 12
+                color: "white"
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.margins: 24
+                    spacing: 24
+                    Image { source: officialAssets + "sidebar_remote_control.svg"; Layout.preferredWidth: 68; Layout.preferredHeight: 68; sourceSize.width: 128; sourceSize.height: 128 }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        OText { text: backend.expandActive ? "OPPO 原生局域网远程桌面控制中" : "通过手机触控远程控制此电脑（OPPO 原生通道）"; font.pixelSize: 16; font.weight: Font.Medium }
+                        OText {
+                            text: "复用 Oplus_ExpandCast + KDE Wayland RemoteDesktop Portal，在手机屏幕直接显示并触控操作电脑桌面与音频，无需第三方闭源服务。"
+                            color: "#7f7f7f"; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true; lineHeight: 1.55
+                        }
+                        Row {
+                            spacing: 12
+                            OButton { text: "启动手机远控电脑"; primary: true; enabled: backend.connected; onClicked: backend.startExpand(2) }
+                            OButton { text: "停止远控"; visible: backend.expandActive; onClicked: backend.stopExpand() }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 190
+                radius: 12
+                color: "white"
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 22
+                    spacing: 10
+                    RowLayout {
+                        Layout.fillWidth: true
+                        OText { text: "标准 RDP 远程桌面（KDE KRdp）"; font.weight: Font.Medium; Layout.fillWidth: true }
+                        OText { text: backend.krdpActive ? "运行中" : "已停止"; color: backend.krdpActive ? "#1ca34d" : "#999999"; font.pixelSize: 12 }
+                    }
+                    OText {
+                        text: "连接地址：" + backend.rdpAddress + "（适用于局域网或 VPN 远程连接；官方公网云远控依赖闭源 Windows 商业 SDK `slsdk.dll`，Linux 端推荐使用原生通道或 RDP）"
+                        color: "#7f7f7f"; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true; lineHeight: 1.55
+                    }
+                    Row {
+                        spacing: 10
+                        OButton { text: backend.krdpActive ? "停止 KRdp 服务" : "启动 KRdp 服务"; onClicked: backend.toggleKrdp(!backend.krdpActive) }
+                        OButton { text: "复制连接地址"; onClicked: backend.copy(backend.rdpAddress) }
+                        OButton { text: "打开 KDE 远控设置"; quiet: true; onClicked: backend.openKrdpSettings() }
+                    }
+                }
+            }
+            Item { Layout.fillHeight: true }
+        }
+
         Column {
             anchors.centerIn: parent
             width: Math.min(parent.width, 540)
             spacing: 26
-            visible: ["remote", "assistant"].includes(window.section)
+            visible: window.section === "assistant"
             Image {
                 anchors.horizontalCenter: parent.horizontalCenter
-                source: officialAssets + (window.section === "remote" ? "sidebar_remote_control.svg" : "xiaobu.png")
+                source: officialAssets + "xiaobu.png"
                 width: 76; height: 76; sourceSize.width: 128; sourceSize.height: 128
             }
-            OText { anchors.horizontalCenter: parent.horizontalCenter; text: window.section === "remote" ? "远程控制电脑" : "小布助手"; font.pixelSize: 24; font.weight: Font.DemiBold }
-            OText { width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; font.pixelSize: 14; color: "#929292"; text: "此功能正在移植中，暂未开放。"; lineHeight: 1.8 }
+            OText { anchors.horizontalCenter: parent.horizontalCenter; text: "小布助手"; font.pixelSize: 24; font.weight: Font.DemiBold }
+            OText { width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; font.pixelSize: 14; color: "#929292"; text: "此功能属于低优先级后置项，暂未开放。"; lineHeight: 1.8 }
         }
 
         ScrollView {
