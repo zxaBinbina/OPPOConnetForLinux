@@ -429,6 +429,7 @@ async fn run_datatrans_server(
             let mut usb_casts: std::collections::HashMap<u32, usb_cast::UsbCastSession> =
                 std::collections::HashMap::new();
             let mut expand_session: Option<expand_cast::ExpandCastSession> = None;
+            write_screen_state(&cast_servers, &usb_casts, &expand_session);
             let mut pending_unlock_screen_off = false;
             let mut clip_watcher_started = false;
             let mut reassembler = oaf::TlReassembler::default();
@@ -462,6 +463,7 @@ async fn run_datatrans_server(
                                 if let Some(mut exp) = expand_session.take() {
                                     exp.stop();
                                 }
+                                write_screen_state(&cast_servers, &usb_casts, &expand_session);
                                 let _ = stream.shutdown().await;
                                 break;
                             }
@@ -511,6 +513,7 @@ async fn run_datatrans_server(
                                             }
                                         }
                                     }
+                                    write_screen_state(&cast_servers, &usb_casts, &expand_session);
                                 } else if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
                                     // Parse optional `--cid <N>` prefix: `cast [--cid N] [component]`
                                     let (client_id_u32, component) = if let Some(rest) = arg.strip_prefix("--cid ") {
@@ -535,8 +538,9 @@ async fn run_datatrans_server(
                                     if local_ip == "127.0.0.1" {
                                         match usb_cast::start_usb_cast(client_id_u32, &component).await {
                                             Ok(sess) => {
-                                                info!("  *** USB cast started via scrcpy-server -> /tmp/oplus-cast-video-{client_id_u32}.sock ***");
+                                                info!("  *** USB cast started via scrcpy-server -> {} ***", cast_webrtc::video_stream_sock(client_id_u32));
                                                 usb_casts.insert(client_id_u32, sess);
+                                                write_screen_state(&cast_servers, &usb_casts, &expand_session);
                                             }
                                             Err(e) => warn!("Failed to start USB scrcpy-server cast: {e}"),
                                         }
@@ -598,6 +602,7 @@ async fn run_datatrans_server(
                                                 }
                                             }
                                             cast_servers.insert(client_id_u32, srv);
+                                            write_screen_state(&cast_servers, &usb_casts, &expand_session);
                                         }
                                         Err(e) => warn!("Failed to start OdmfSignalingServer: {e}"),
                                     }
@@ -722,6 +727,7 @@ async fn run_datatrans_server(
                                                         expand_cast::EXPAND_CAST_PORT
                                                     );
                                                     expand_session = Some(sess);
+                                                    write_screen_state(&cast_servers, &usb_casts, &expand_session);
                                                 }
                                                 Err(e) => {
                                                     warn!("Failed to start ExpandCast: {e}");
@@ -762,6 +768,7 @@ async fn run_datatrans_server(
                                                     );
                                                 }
                                             }
+                                            write_screen_state(&cast_servers, &usb_casts, &expand_session);
                                         } else {
                                             info!("No active ExpandCast session");
                                         }
@@ -3151,6 +3158,31 @@ fn update_qr_account_digest(ad: &str) {
             let _ = std::fs::write(crate::paths::runtime_file("oplus-connectd-qr.json"), json);
         }
     }
+}
+
+fn write_screen_state(
+    cast_servers: &std::collections::HashMap<u32, cast::OdmfSignalingServer>,
+    usb_casts: &std::collections::HashMap<u32, usb_cast::UsbCastSession>,
+    expand_session: &Option<expand_cast::ExpandCastSession>,
+) {
+    let mut cast_cids: Vec<u32> = cast_servers.keys().copied().collect();
+    for cid in usb_casts.keys() {
+        if !cast_cids.contains(cid) {
+            cast_cids.push(*cid);
+        }
+    }
+    cast_cids.sort_unstable();
+    let payload = serde_json::json!({
+        "cast_active": !cast_cids.is_empty(),
+        "cast_cids": cast_cids,
+        "expand_active": expand_session.is_some(),
+        "expand_mode": expand_session.as_ref().map(|s| s.mode()).unwrap_or(0),
+        "video_socket": cast_webrtc::video_stream_sock(0),
+    });
+    let _ = std::fs::write(
+        paths::runtime_file("oplus-connectd-screen.json"),
+        payload.to_string(),
+    );
 }
 
 #[tokio::main]

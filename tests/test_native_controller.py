@@ -94,6 +94,30 @@ class StartupReconnectTests(unittest.TestCase):
         with self.listener.accept()[0] as connection:
             self.assertEqual(connection.recv(1024), b"push_ability\n")
 
+    def test_screen_expand_and_audio_quality_send_control_commands(self):
+        self.controller.data.update(connected=True)
+        self.controller.startExpand(1)
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"expand start 1\n")
+        self.controller.stopExpand()
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"expand stop\n")
+        self.controller.setAudioMode("both")
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"audio both\n")
+        self.controller.setQualityMode("hd")
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"quality hd\n")
+
+
+class MirrorCoordinateTests(unittest.TestCase):
+    def test_map_widget_to_phone_handles_letterboxing(self):
+        from mirror_viewer import map_widget_to_phone
+        # 100x200 frame inside 200x200 widget -> draw rect x in [50, 150], y in [0, 200]
+        self.assertIsNone(map_widget_to_phone(10, 100, 200, 200, 100, 200))
+        self.assertEqual(map_widget_to_phone(100, 100, 200, 200, 100, 200), (50, 100))
+        self.assertEqual(map_widget_to_phone(50, 0, 200, 200, 100, 200), (0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

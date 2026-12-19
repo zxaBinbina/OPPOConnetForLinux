@@ -35,11 +35,12 @@ use webrtc::util::Marshal;
 
 /// Unix domain socket streaming raw H.264 Annex-B NAL units for a specific `client_id`.
 pub fn video_stream_sock(client_id: u32) -> String {
-    if client_id == 0 {
-        "/tmp/oplus-connectd-video.sock".to_string()
+    let name = if client_id == 0 {
+        "oplus-connectd-video.sock".to_string()
     } else {
-        format!("/tmp/oplus-connectd-video-{client_id}.sock")
-    }
+        format!("oplus-connectd-video-{client_id}.sock")
+    };
+    crate::paths::runtime_file(&name).to_string_lossy().into_owned()
 }
 
 /// Shared counter of native WebRTC Opus audio packets received during the current cast session.

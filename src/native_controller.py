@@ -38,6 +38,7 @@ class NativeController(QObject):
     notificationsChanged = Signal()
     preferencesChanged = Signal()
     accountChanged = Signal()
+    screenChanged = Signal()
     logsChanged = Signal()
     toast = Signal(str)
     navigate = Signal(str)
@@ -68,6 +69,11 @@ class NativeController(QObject):
     autoConnect = value_property("autoConnect", bool, preferencesChanged)
     accountLoggedIn = value_property("accountLoggedIn", bool, accountChanged)
     accountName = value_property("accountName", str, accountChanged)
+    castActive = value_property("castActive", bool, screenChanged)
+    expandActive = value_property("expandActive", bool, screenChanged)
+    expandMode = value_property("expandMode", int, screenChanged)
+    audioMode = value_property("audioMode", str, screenChanged)
+    qualityMode = value_property("qualityMode", str, screenChanged)
     logs = value_property("logs", str, logsChanged)
 
     def __init__(self, paths: NativePaths, *, attach=False, parent=None):
@@ -84,6 +90,7 @@ class NativeController(QObject):
                          pageNumber=1, hasNextPage=False, fileHint="连接手机后，查看和管理手机文件",
                          watchedEditCount=0, watchedEditLabel="",
                          accountLoggedIn=bool(account_session), accountName=self.account_store.display_name(account_session),
+                         castActive=False, expandActive=False, expandMode=0, audioMode="pc", qualityMode="standard",
                          notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True, logs="")
         try:
             config = json.loads((paths.config / "config.json").read_text())
@@ -146,7 +153,7 @@ class NativeController(QObject):
         self.initial_listing_requested = False
         self.oshare.abort()
         self.requests.clear()
-        for name in ["state", "files", "capabilities", "notifs"]:
+        for name in ["state", "files", "capabilities", "notifs", "screen"]:
             (self.paths.runtime / f"oplus-connectd-{name}.json").unlink(missing_ok=True)
         if self.log_handle:
             self.log_handle.close()
@@ -219,6 +226,10 @@ class NativeController(QObject):
                 self.oshare.connectToServer(str(socket_path))
         self.maybe_list_files()
         self.check_edit_watches()
+        screen_state = self.paths.read_json("oplus-connectd-screen.json", {}) if connected else {}
+        self.update(self.screenChanged, castActive=bool(screen_state.get("cast_active")),
+                    expandActive=bool(screen_state.get("expand_active")),
+                    expandMode=int(screen_state.get("expand_mode", 0) or 0))
         account_session = self.account_store.load_session()
         self.update(self.accountChanged, accountLoggedIn=bool(account_session),
                     accountName=self.account_store.display_name(account_session))
@@ -555,6 +566,56 @@ class NativeController(QObject):
     @Slot()
     def openNotesBrowser(self):
         QDesktopServices.openUrl(QUrl(DOMESTIC_NOTES_URL))
+
+    @Slot()
+    def startMirror(self):
+        if not self.data["connected"]:
+            self.toast.emit("请先连接手机后再启动投屏")
+            return
+        if self.command("cast"):
+            viewer = PROJECT_ROOT / "src/mirror_viewer.py"
+            try:
+                subprocess.Popen([sys.executable, str(viewer)], start_new_session=True)
+            except OSError as error:
+                self.toast.emit(f"投屏查看窗口启动失败：{error}")
+                return
+            self.toast.emit("已发起手机投屏，请在手机端确认")
+
+    @Slot()
+    def stopMirror(self):
+        if self.command("cast stop"):
+            self.toast.emit("已停止手机投屏")
+
+    @Slot(str)
+    def setAudioMode(self, mode):
+        if mode not in ("pc", "phone", "both"):
+            return
+        self.update(self.screenChanged, audioMode=mode)
+        if self.data["connected"]:
+            self.command(f"audio {mode}")
+
+    @Slot(str)
+    def setQualityMode(self, mode):
+        if mode not in ("smooth", "standard", "hd"):
+            return
+        self.update(self.screenChanged, qualityMode=mode)
+        if self.data["connected"]:
+            self.command(f"quality {mode}")
+
+    @Slot(int)
+    def startExpand(self, mode):
+        if not self.data["connected"]:
+            self.toast.emit("请先连接手机后再启动屏幕镜像或扩展")
+            return
+        target = 1 if int(mode) == 1 else 2
+        if self.command(f"expand start {target}"):
+            label = "屏幕扩展（虚拟副屏）" if target == 1 else "屏幕镜像（共享桌面）"
+            self.toast.emit(f"已启动{label}，请在 KDE 屏幕共享弹窗中确认")
+
+    @Slot()
+    def stopExpand(self):
+        if self.command("expand stop"):
+            self.toast.emit("已停止屏幕镜像 / 扩展")
 
     @Slot()
     def showLogs(self):

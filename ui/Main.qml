@@ -638,17 +638,113 @@ ApplicationWindow {
             }
         }
 
+        ColumnLayout {
+            anchors.fill: parent
+            visible: window.section === "mirror"
+            spacing: 18
+            OText { text: "手机投屏与屏幕镜像"; font.pixelSize: 20; font.weight: Font.DemiBold }
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 200
+                radius: 12
+                color: "white"
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.margins: 24
+                    spacing: 24
+                    Image { source: officialAssets + "sidebar_screen_mirroring.svg"; Layout.preferredWidth: 68; Layout.preferredHeight: 68; sourceSize.width: 128; sourceSize.height: 128 }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        OText { text: backend.castActive ? "手机投屏进行中" : "将手机画面投屏到电脑操作"; font.pixelSize: 16; font.weight: Font.Medium }
+                        OText { text: backend.connected ? "基于 ODMF + WebRTC H.264 接收手机画面，支持键鼠反控与返回/主页/熄屏控制。" : "请先在“我的设备”中连接手机。"; color: "#7f7f7f"; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        Row {
+                            spacing: 12
+                            OButton { text: backend.castActive ? "重新打开投屏窗口" : "开始手机投屏"; primary: true; enabled: backend.connected; onClicked: backend.startMirror() }
+                            OButton { text: "停止投屏"; visible: backend.castActive; onClicked: backend.stopMirror() }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 166
+                radius: 12
+                color: "white"
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 22
+                    spacing: 14
+                    OText { text: "投屏声音与画质"; font.weight: Font.Medium }
+                    Row {
+                        spacing: 10
+                        OText { text: "音频输出："; color: "#666666"; anchors.verticalCenter: parent.verticalCenter }
+                        OButton { text: "电脑播放"; primary: backend.audioMode === "pc"; onClicked: backend.setAudioMode("pc") }
+                        OButton { text: "手机播放"; primary: backend.audioMode === "phone"; onClicked: backend.setAudioMode("phone") }
+                        OButton { text: "双端播放"; primary: backend.audioMode === "both"; onClicked: backend.setAudioMode("both") }
+                    }
+                    Row {
+                        spacing: 10
+                        OText { text: "清晰度："; color: "#666666"; anchors.verticalCenter: parent.verticalCenter }
+                        OButton { text: "流畅"; primary: backend.qualityMode === "smooth"; onClicked: backend.setQualityMode("smooth") }
+                        OButton { text: "标准"; primary: backend.qualityMode === "standard"; onClicked: backend.setQualityMode("standard") }
+                        OButton { text: "高清"; primary: backend.qualityMode === "hd"; onClicked: backend.setQualityMode("hd") }
+                    }
+                }
+            }
+            Item { Layout.fillHeight: true }
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            visible: window.section === "extend"
+            spacing: 18
+            OText { text: "屏幕镜像与扩展"; font.pixelSize: 20; font.weight: Font.DemiBold }
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 224
+                radius: 12
+                color: "white"
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.margins: 24
+                    spacing: 24
+                    Image { source: officialAssets + "sidebar_screen_extension.svg"; Layout.preferredWidth: 68; Layout.preferredHeight: 68; sourceSize.width: 128; sourceSize.height: 128 }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        OText {
+                            text: !backend.expandActive ? "将电脑屏幕镜像或扩展到手机 / 平板"
+                                : (backend.expandMode === 1 ? "正在运行：屏幕扩展（虚拟副屏）" : "正在运行：电脑屏幕镜像")
+                            font.pixelSize: 16; font.weight: Font.Medium
+                        }
+                        OText {
+                            text: "通过 KDE Wayland ScreenCast Portal + PipeWire + H.264 编码推送电脑桌面至 OPPO 设备，并支持触控回传。\n首次启动时请在系统弹窗中选择共享显示器或虚拟输出。"
+                            color: "#7f7f7f"; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true; lineHeight: 1.6
+                        }
+                        Row {
+                            spacing: 12
+                            OButton { text: "电脑镜像到手机"; primary: !backend.expandActive || backend.expandMode === 2; enabled: backend.connected; onClicked: backend.startExpand(2) }
+                            OButton { text: "扩展为虚拟副屏"; primary: backend.expandActive && backend.expandMode === 1; enabled: backend.connected; onClicked: backend.startExpand(1) }
+                            OButton { text: "停止镜像 / 扩展"; visible: backend.expandActive; onClicked: backend.stopExpand() }
+                        }
+                    }
+                }
+            }
+            Item { Layout.fillHeight: true }
+        }
+
         Column {
             anchors.centerIn: parent
             width: Math.min(parent.width, 540)
             spacing: 26
-            visible: ["remote", "mirror", "extend", "assistant"].includes(window.section)
+            visible: ["remote", "assistant"].includes(window.section)
             Image {
                 anchors.horizontalCenter: parent.horizontalCenter
-                source: officialAssets + (window.section === "remote" ? "sidebar_remote_control.svg" : window.section === "extend" ? "sidebar_screen_extension.svg" : window.section === "assistant" ? "xiaobu.png" : "sidebar_screen_mirroring.svg")
+                source: officialAssets + (window.section === "remote" ? "sidebar_remote_control.svg" : "xiaobu.png")
                 width: 76; height: 76; sourceSize.width: 128; sourceSize.height: 128
             }
-            OText { anchors.horizontalCenter: parent.horizontalCenter; text: window.section === "remote" ? "远程控制电脑" : window.section === "extend" ? "屏幕扩展" : window.section === "assistant" ? "小布助手" : "屏幕镜像"; font.pixelSize: 24; font.weight: Font.DemiBold }
+            OText { anchors.horizontalCenter: parent.horizontalCenter; text: window.section === "remote" ? "远程控制电脑" : "小布助手"; font.pixelSize: 24; font.weight: Font.DemiBold }
             OText { width: parent.width; horizontalAlignment: Text.AlignHCenter; wrapMode: Text.WordWrap; font.pixelSize: 14; color: "#929292"; text: "此功能正在移植中，暂未开放。"; lineHeight: 1.8 }
         }
 
