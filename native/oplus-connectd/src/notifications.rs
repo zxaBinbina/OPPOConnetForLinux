@@ -241,7 +241,7 @@ impl NotificationManager {
 
 /// Read `(sync_notifications_enabled, hide_notification_details)` live from Electron's `config.json`.
 fn read_electron_notif_prefs() -> (bool, bool) {
-    let home = match std::env::var("HOME") {
+    let _home = match std::env::var("HOME") {
         Ok(h) => h,
         Err(_) => return (true, false),
     };

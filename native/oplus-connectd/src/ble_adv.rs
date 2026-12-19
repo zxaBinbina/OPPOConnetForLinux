@@ -49,7 +49,7 @@ pub fn build_cross_wakeup_payload(local_pdid: [u8; 6], account_digest_hex: &str)
 
 /// Read the user's "Auto connect" (`Automaticdeviceconnection`) toggle from Electron's `config.json`.
 pub fn is_auto_connect_enabled() -> bool {
-    let home = match std::env::var("HOME") {
+    let _home = match std::env::var("HOME") {
         Ok(h) => h,
         Err(_) => return true,
     };

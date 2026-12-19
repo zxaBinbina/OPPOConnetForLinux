@@ -356,6 +356,11 @@ impl OShareRouter {
                         info_obj.default_path,
                     );
                     save_oshare_certs(&info_obj);
+                    let _ = fs::write(
+                        crate::paths::runtime_file("oplus-connectd-capabilities.json"),
+                        serde_json::json!({"file_ready":true,"default_path":info_obj.default_path,
+                            "permissions":info_obj.permissions,"version":info_obj.file_mgr_version}).to_string(),
+                    );
                     self.init_info = Some(info_obj);
                     self.ctrl_sid = Some(sid);
                     info!("  Interactive CLI ready! Type: root | ls [path] | recent | get <phone_path> | put <local_path> | help");
@@ -488,7 +493,7 @@ impl OShareRouter {
 }
 
 fn save_oshare_certs(info_obj: &OShareInitInfo) {
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(_home) = std::env::var("HOME") {
         let dir = crate::paths::config_dir().join("oshare_certs");
         if fs::create_dir_all(&dir).is_ok() {
             let _ = fs::write(dir.join("ca.pem"), &info_obj.ca_cert);

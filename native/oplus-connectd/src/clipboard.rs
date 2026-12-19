@@ -33,7 +33,7 @@ fn is_wayland() -> bool {
 
 /// Read the user's "Sync clipboards" toggle live from Electron's persisted `config.json`.
 fn is_clipboard_sync_enabled() -> bool {
-    let home = match std::env::var("HOME") {
+    let _home = match std::env::var("HOME") {
         Ok(h) => h,
         Err(_) => return true,
     };

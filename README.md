@@ -11,6 +11,7 @@
 ```bash
 ./scripts/build-native.sh
 ./scripts/run-native.sh
+./scripts/install-desktop.sh
 ```
 
 连接后端是 Linux ELF 程序，界面使用 PySide6 / Qt，不通过 Wine。后端来自 MIT 开源项目 [RuriMeiko/oplus-connect-linux](https://github.com/RuriMeiko/oplus-connect-linux)，固定到 `4114491019c040ac26dd5c3af23160ae68055a10`，保留在 `native/oplus-connectd` 中并附许可证和来源记录。
@@ -25,6 +26,8 @@ python3 -m unittest discover -s tests -p 'test_native*.py' -v
 ```
 
 自动运行检查已确认原生服务、二维码生成、Qt 界面、本地控制及 OShare 通道可用，后端协议测试 22 项通过、1 项上游忽略。以上不代表手机配对和文件传输已经验证。详情见 [原生实现](reports/原生实现.md)。
+
+桌面安装脚本将原生入口和 Dolphin 的“通过 OPPO 互联发送到手机”菜单写入当前用户目录；`./scripts/uninstall-desktop.sh` 可移除这些入口。菜单发送需要原生客户端已连接手机。`python3 tools/probe_native.py` 使用合成设备检查 OAF 认证与断开状态，不代表真实手机配对。
 
 ## 准备与分析
 
@@ -97,8 +100,8 @@ python3 tools/build_gui_runtime.py
 桌面入口构建与安装：
 
 ```bash
-python3 tools/build_desktop_entry.py
-./scripts/install-desktop.sh
+python3 tools/build_desktop_entry.py --compat
+./scripts/install-desktop.sh --compat
 ```
 
 桌面入口生成器只写项目 `dist` 目录；安装脚本需在用户桌面环境执行，将入口写入当前用户的应用目录。

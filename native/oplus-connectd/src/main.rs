@@ -387,15 +387,18 @@ async fn run_datatrans_server(
         let cmd_tx_c = cmd_tx.clone();
         let conn_flag = is_connected.clone();
         tokio::spawn(async move {
-            struct ConnGuard(Arc<AtomicBool>);
+            struct ConnGuard { flag: Arc<AtomicBool>, authenticated: bool }
             impl Drop for ConnGuard {
                 fn drop(&mut self) {
-                    self.0.store(false, Ordering::SeqCst);
-                    let _ = std::fs::write(crate::paths::runtime_file("oplus-connectd-state.json"), r#"{"connected":false}"#);
-                    info!("OAF DataTrans connection closed (peer disconnected)");
+                    if self.authenticated {
+                        self.flag.store(false, Ordering::SeqCst);
+                        let _ = std::fs::write(crate::paths::runtime_file("oplus-connectd-state.json"), r#"{"connected":false}"#);
+                        let _ = std::fs::write(crate::paths::runtime_file("oplus-connectd-capabilities.json"), r#"{"file_ready":false}"#);
+                    }
+                    info!("OAF DataTrans connection closed (authenticated={})", self.authenticated);
                 }
             }
-            let _conn_guard = ConnGuard(conn_flag.clone());
+            let mut conn_guard = ConnGuard { flag: conn_flag.clone(), authenticated: false };
             let epi_offer = oaf::build_epi_offer(
                 &paths::epi_uuid(),
                 &friendly_name,
@@ -409,6 +412,7 @@ async fn run_datatrans_server(
 
             let mut state = OafConnState::PreAuth;
             let mut app_cipher: Option<databus::AppCipher> = None;
+            let mut pending_auth: Option<(Vec<u8>, [u8; 8], i64)> = None;
             let mut peer_dev_id: Option<[u8; 6]> = None;
             let mut oshare_provider_agent_id: Option<u16> = None;
             let mut oshare_router = oshare::OShareRouter::default();
@@ -1229,8 +1233,13 @@ async fn run_datatrans_server(
                                                 .find_ksc_by_device_id(&dev_id_hex),
                                         };
                                         if let Some(ksc) = ksc_opt {
+                                            if !oaf::verify_ksc_nonce(&ksc, &req.qc, req.tc, &req.rc) {
+                                                warn!("KSC AuthRequest proof invalid for {dev_id_hex}; closing connection");
+                                                return;
+                                            }
                                             let (resp, qs, ts, rs) =
                                                 oaf::build_ksc_auth_response(&req, &ksc);
+                                            pending_auth = Some((ksc.clone(), qs, req.tc));
                                             peer_dev_id = Some(req.device_id);
                                             app_cipher = Some(databus::AppCipher::new(
                                                 ksc.clone(),
@@ -1250,13 +1259,20 @@ async fn run_datatrans_server(
                                         }
                                     } else if let Ok(cfm) = oaf::KscAuthConfirm::parse(&payload) {
                                         info!(
-                                            "  -> *** KSC AuthConfirm *** status={} Rc_2={} -> OAF CONNECTED!",
+                                            "  -> KSC AuthConfirm status={} Rc_2={}",
                                             cfm.status,
                                             hex::encode(cfm.rc2)
                                         );
-                                        if cfm.status == 0 && app_cipher.is_some() {
+                                        let proof_valid = pending_auth.take().map(|(ksc, qs, tc)|
+                                            oaf::verify_ksc_nonce(&ksc, &qs, tc, &cfm.rc2)).unwrap_or(false);
+                                        if cfm.status == 0 && app_cipher.is_some() && proof_valid {
+                                            if conn_flag.swap(true, Ordering::SeqCst) {
+                                                warn!("Another authenticated OAF connection is already active");
+                                                return;
+                                            }
+                                            conn_guard.authenticated = true;
                                             state = OafConnState::Connected;
-                                            conn_flag.store(true, Ordering::SeqCst);
+                                            info!("KSC proofs verified -> OAF CONNECTED");
                                             let _ = std::fs::write(
                                                 paths::runtime_file("oplus-connectd-state.json"),
                                                 serde_json::json!({"connected":true,"peer":peer.ip().to_string(),"device_id":oshare_router.peer_device_id}).to_string(),
@@ -3021,7 +3037,6 @@ fn detect_local_lan_ip() -> Option<String> {
 }
 
 fn read_saved_account_json() -> Option<serde_json::Value> {
-    let home = std::env::var("HOME").ok()?;
     let raw = std::fs::read_to_string(
         paths::config_dir().join("account.json"),
     )

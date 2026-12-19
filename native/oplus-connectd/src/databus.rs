@@ -432,7 +432,7 @@ impl DataBusMsg {
     /// Read the user's `phoneLock` preference (`"auto"` or `"every"`) from Electron's `config.json`.
     /// Matches official macOS `O+Connect.app` `background.js@434803`.
     pub fn read_cast_unlock_mode() -> &'static str {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Ok(_home) = std::env::var("HOME") {
             let path = crate::paths::preferences_path();
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {

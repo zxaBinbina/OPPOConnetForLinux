@@ -1,23 +1,51 @@
 #!/usr/bin/env python3
-"""Generate a KDE/Linux desktop entry for the local compatibility build."""
+"""Generate KDE application and Dolphin entries for the local native client."""
 from pathlib import Path
+import argparse
 
 root = Path(__file__).resolve().parents[1]
-destination = root / 'dist/oppo-connect-linux.desktop'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--compat', action='store_true', help='生成独立的 Wine 兼容实验入口')
+args = parser.parse_args()
+destination = root / ('dist/oppo-connect-wine.desktop' if args.compat else 'dist/oppo-connect-linux.desktop')
 destination.parent.mkdir(exist_ok=True)
-launcher = str(root / 'scripts/run-client.sh').replace('\\', '\\\\').replace('"', '\\"')
-icon = root / 'work/gui-runtime/resources/icon.png'
+launcher_path = root / ('scripts/run-client.sh' if args.compat else 'scripts/run-native.sh')
+launcher = str(launcher_path).replace('\\', '\\\\').replace('"', '\\"')
+icon = root / 'work/gui-runtime/resources/icon.png' if args.compat else 'smartphone'
+name = 'OPPO 互联（Wine 兼容实验）' if args.compat else 'OPPO 互联（Linux 原生实验版）'
+comment = 'O+ Connect 的 Wine 兼容实验构建' if args.compat else '连接手机、收发文件并同步剪贴板和通知'
 destination.write_text(f'''[Desktop Entry]
 Type=Application
-Name=OPPO Connect for Linux (Experimental)
-Name[zh_CN]=OPPO 互联（Linux 实验版）
-Comment=Experimental Linux compatibility build of O+ Connect
-Comment[zh_CN]=O+ Connect 的 Linux 兼容实验构建
+Name=OPPO Connect for Linux ({'Wine' if args.compat else 'Native'})
+Name[zh_CN]={name}
+Comment={'Wine compatibility experiment' if args.compat else 'Native Linux O+ Connect client'}
+Comment[zh_CN]={comment}
 Exec="{launcher}"
 Icon={icon}
 Terminal=false
 StartupNotify=true
+StartupWMClass=oppo-connect-linux
 Categories=Network;FileTransfer;
 ''')
 destination.chmod(0o755)
 print(destination)
+if not args.compat:
+    menu = root / 'dist/oppo-connect-send.desktop'
+    menu.write_text(f'''[Desktop Entry]
+Type=Service
+Name=OPPO Connect
+Name[zh_CN]=OPPO 互联
+MimeType=application/octet-stream;inode/directory;
+X-KDE-ServiceTypes=KonqPopupMenu/Plugin
+X-KDE-Protocols=file
+X-KDE-Priority=TopLevel
+Actions=SendToPhone;
+
+[Desktop Action SendToPhone]
+Name=Send with OPPO Connect
+Name[zh_CN]=通过 OPPO 互联发送到手机
+Icon=smartphone
+Exec="{launcher}" --send %F
+''')
+    menu.chmod(0o755)
+    print(menu)

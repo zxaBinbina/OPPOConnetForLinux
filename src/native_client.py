@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from native_backend import (
-    NativePaths, PHONE_INBOX, PHONE_ROOT, detect_interfaces, file_command,
+    NativePaths, PHONE_INBOX, PHONE_ROOT, command_output, detect_interfaces, file_command,
     file_list_request, normalize_file_response, send_control,
 )
 
@@ -341,6 +341,7 @@ class NativeWindow(QMainWindow):
             return
         state = self.paths.read_json("oplus-connectd-state.json", {})
         previous = self.connected
+        previous_ready = self.file_ready
         self.connected = bool(state.get("connected"))
         self.peer_id = state.get("device_id", "") or self.peer_id
         capabilities = self.paths.read_json("oplus-connectd-capabilities.json", {})
@@ -379,6 +380,8 @@ class NativeWindow(QMainWindow):
         self.update_controls()
         if self.connected and not previous:
             self.statusBar().showMessage("连接认证已完成，等待手机文件服务就绪。", 8000)
+        if self.file_ready and (not previous_ready or not previous):
+            QTimer.singleShot(200, self.refresh_files)
 
     def update_controls(self):
         available = self.connected and self.file_ready and not self.list_pending
@@ -408,9 +411,10 @@ class NativeWindow(QMainWindow):
                 message = json.loads(raw)
             except ValueError:
                 continue
+            if not isinstance(message, dict):
+                continue
             if message.get("api") == "init.connected":
-                self.file_ready = True
-                QTimer.singleShot(200, self.refresh_files)
+                self.file_ready = bool(message.get("result"))
             request = self.file_requests.pop(message.get("sessionId"), None)
             if not request:
                 continue
@@ -570,7 +574,9 @@ def main():
             filenames = [str(Path(filename).expanduser().resolve(strict=True)) for filename in arguments.send]
             send_control(paths, file_command("put", filenames))
         except (OSError, ValueError) as error:
+            command_output(["notify-send", "-a", "OPPO 互联", "文件发送请求失败", str(error)])
             raise SystemExit(f"发送请求失败：{error}")
+        command_output(["notify-send", "-a", "OPPO 互联", "文件发送请求已提交", "请等待手机完成接收。"])
         print("文件发送请求已提交。")
         return
     lock = (paths.runtime / "client.lock").open("a")
@@ -581,6 +587,7 @@ def main():
     app = QApplication([sys.argv[0]])
     app.setApplicationName("oppo-connect-linux")
     app.setApplicationDisplayName("OPPO 互联")
+    app.setDesktopFileName("oppo-connect-linux")
     window = NativeWindow(paths, smoke_test=arguments.smoke_test)
     window.show()
     result = {"success": False}

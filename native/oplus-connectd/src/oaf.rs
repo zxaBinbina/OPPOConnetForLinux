@@ -284,6 +284,15 @@ pub fn compute_ksc_rs(ksc: &[u8], qc: &[u8; 8], qs: &[u8; 8], ts: i64) -> [u8; 8
     rs
 }
 
+/// Client request/confirm proof: HMAC-SHA512(KSC, nonce || tc_le64)[0..8].
+/// AuthRequest uses qc; AuthConfirm uses the server's fresh qs and original tc.
+pub fn verify_ksc_nonce(ksc: &[u8], nonce: &[u8; 8], tc: i64, proof: &[u8; 8]) -> bool {
+    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(ksc).expect("HMAC accepts any key size");
+    mac.update(nonce);
+    mac.update(&tc.to_le_bytes());
+    mac.verify_truncated_left(proof).is_ok()
+}
+
 #[derive(Debug, Clone)]
 pub struct KscAuthConfirm {
     pub version: u8,
@@ -794,6 +803,7 @@ mod tests {
         assert_eq!(req.tc, 9833);
         assert_eq!(hex::encode(req.device_id), "04810748fdff");
         assert_eq!(hex::encode(req.ksc_alias), "5867a39fd729");
+        assert!(verify_ksc_nonce(&ksc, &req.qc, req.tc, &req.rc));
 
         let qs: [u8; 8] = hex::decode("3b26d3d4acc35752").unwrap().try_into().unwrap();
         let rs = compute_ksc_rs(&ksc, &req.qc, &qs, 9834);
@@ -803,6 +813,11 @@ mod tests {
         let confirm = KscAuthConfirm::parse(&confirm_raw).unwrap();
         assert_eq!(confirm.status, 0);
         assert_eq!(hex::encode(confirm.rc2), "0a8b7b387c5e0aed");
+        assert!(verify_ksc_nonce(&ksc, &qs, req.tc, &confirm.rc2));
+        let mut forged = confirm.rc2;
+        forged[0] ^= 1;
+        assert!(!verify_ksc_nonce(&ksc, &qs, req.tc, &forged));
+        assert!(!verify_ksc_nonce(&ksc, &qs, req.tc + 1, &confirm.rc2));
     }
 
     #[test]

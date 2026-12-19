@@ -128,7 +128,7 @@ async fn find_paired_bt_audio_source() -> Option<(String, String)> {
         return None;
     }
     // Prefer a candidate whose name matches a paired O+ Connect device
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(_home) = std::env::var("HOME") {
         let path = crate::paths::config_dir().join("paired_devices.json");
         if let Ok(raw) = std::fs::read_to_string(&path) {
             let raw_lc = raw.to_lowercase();
