@@ -1124,6 +1124,85 @@ async fn run_datatrans_server(
                                     warn!("OShare not ready yet (wait for '*** OSHARE READY! ***')");
                                 }
                             }
+                            "put_edit" => {
+                                let raw_paths = split_cli_paths(arg);
+                                if raw_paths.len() != 2 {
+                                    warn!("Usage: put_edit <local_file_path> <remote_phone_path>");
+                                } else if let (Some(sid), Some(ref mut cipher), Some(init_info)) = (
+                                    oshare_router.ctrl_sid,
+                                    app_cipher.as_mut(),
+                                    oshare_router.init_info.clone(),
+                                ) {
+                                    let local_path = if let Some(rest) = raw_paths[0].strip_prefix("~/") {
+                                        std::env::var("HOME")
+                                            .map(|home| std::path::PathBuf::from(home).join(rest))
+                                            .unwrap_or_else(|_| std::path::PathBuf::from(&raw_paths[0]))
+                                    } else {
+                                        std::path::PathBuf::from(&raw_paths[0])
+                                    };
+                                    let remote_path = raw_paths[1].clone();
+                                    if oshare_router.upload_server.is_none() {
+                                        match oshare_transfer::OShareUploadServer::start(&init_info).await {
+                                            Ok(srv) => oshare_router.upload_server = Some(srv),
+                                            Err(e) => {
+                                                warn!("Failed to start OShare Upload Server: {e}");
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref srv) = oshare_router.upload_server {
+                                        match srv.queue_edit_file(local_path, remote_path.clone(), &friendly_name).await {
+                                            Ok(task) => {
+                                                let local_ip = stream
+                                                    .local_addr()
+                                                    .map(|a| a.ip().to_string())
+                                                    .unwrap_or_else(|_| "192.168.1.138".to_string());
+                                                maybe_adb_reverse_usb_port(&local_ip, srv.port).await;
+                                                cmd_seq += 1;
+                                                let req_json = oshare_router.build_ws_serverstart_req(
+                                                    &local_ip,
+                                                    srv.port,
+                                                    &format!("oplus-linux-put-edit-{cmd_seq}"),
+                                                );
+                                                if let Ok(enc) = cipher.encrypt_frame_compact(&req_json) {
+                                                    let frame = oaf::frame_tl_data(sid, &enc);
+                                                    info!(
+                                                        "  <- TX OShare serverstart ({local_ip}:{}) for `put_edit {}` -> {} ({}B) on sid={sid}",
+                                                        srv.port,
+                                                        task.summary_name(),
+                                                        remote_path,
+                                                        task.total_size()
+                                                    );
+                                                    let _ = stream.write_all(&frame).await;
+                                                }
+                                            }
+                                            Err(e) => warn!("`put_edit` failed: {e}"),
+                                        }
+                                    }
+                                } else {
+                                    warn!("OShare not ready yet (wait for '*** OSHARE READY! ***')");
+                                }
+                            }
+                            "push_ability" => {
+                                if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64)
+                                        .unwrap_or(1);
+                                    let msg = databus::DataBusMsg::build_pc_ability(
+                                        paths::device_id_bytes(),
+                                        peer_id,
+                                        now_ms,
+                                    );
+                                    if let Ok(enc) = cipher.encrypt_frame(&msg.encode()) {
+                                        let frame = oaf::frame_tl_data(oaf::session_id::DATABUS_8, &enc);
+                                        let _ = stream.write_all(&frame).await;
+                                        info!("  <- TX Encrypted pcAbility update ({}B)", frame.len());
+                                    }
+                                } else {
+                                    warn!("DataBus not ready yet — cannot push pcAbility");
+                                }
+                            }
                             _ => {
                                 info!("Unknown command {:?}. Type `help` for commands.", verb);
                             }

@@ -1,5 +1,6 @@
 """Qt Quick controller for the original-style Linux desktop interface."""
 from pathlib import Path, PurePosixPath
+import hashlib
 import json
 import os
 import socket
@@ -9,7 +10,17 @@ from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QTi
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtNetwork import QLocalSocket
 
-from native_backend import NativePaths, PHONE_ROOT, PHONE_INBOX, detect_interfaces, file_command, file_list_request, normalize_file_response, send_control
+from native_backend import (
+    NativePaths,
+    PHONE_ROOT,
+    PHONE_INBOX,
+    detect_interfaces,
+    edit_upload_command,
+    file_command,
+    file_list_request,
+    normalize_file_response,
+    send_control,
+)
 
 
 def value_property(name, kind, signal):
@@ -19,6 +30,7 @@ def value_property(name, kind, signal):
 class NativeController(QObject):
     connectionChanged = Signal()
     filesChanged = Signal()
+    editsChanged = Signal()
     notificationsChanged = Signal()
     preferencesChanged = Signal()
     logsChanged = Signal()
@@ -42,6 +54,8 @@ class NativeController(QObject):
     pageNumber = value_property("pageNumber", int, filesChanged)
     hasNextPage = value_property("hasNextPage", bool, filesChanged)
     fileHint = value_property("fileHint", str, filesChanged)
+    watchedEditCount = value_property("watchedEditCount", int, editsChanged)
+    watchedEditLabel = value_property("watchedEditLabel", str, editsChanged)
     notifications = value_property("notifications", "QVariantList", notificationsChanged)
     clipboardOn = value_property("clipboardOn", bool, preferencesChanged)
     notificationsOn = value_property("notificationsOn", bool, preferencesChanged)
@@ -59,6 +73,7 @@ class NativeController(QObject):
                          peer="", computerName=socket.gethostname(), networkName=(interface.ssid or interface.name) if interface else "未连接网络",
                          qrUrl="", status="正在启动连接服务", files=[], remotePath=PHONE_ROOT, loading=False,
                          pageNumber=1, hasNextPage=False, fileHint="连接手机后，查看和管理手机文件",
+                         watchedEditCount=0, watchedEditLabel="",
                          notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True, logs="")
         try:
             config = json.loads((paths.config / "config.json").read_text())
@@ -88,6 +103,8 @@ class NativeController(QObject):
         self.log_handle = None
         self.restart_pending = False
         self.startup_reconnect_attempted = False
+        self.pending_edits = {}
+        self.watched_edits = {}
         self.timer = QTimer(self)
         self.timer.setInterval(800)
         self.timer.timeout.connect(self.poll)
@@ -191,6 +208,7 @@ class NativeController(QObject):
             if socket_path.exists():
                 self.oshare.connectToServer(str(socket_path))
         self.maybe_list_files()
+        self.check_edit_watches()
         notices = self.paths.read_json("oplus-connectd-notifs.json", []) if connected else []
         self.update(self.notificationsChanged, notifications=notices)
         if self.data["loading"] and time.monotonic() > self.request_deadline:
@@ -346,6 +364,124 @@ class NativeController(QObject):
         self.paths.downloads.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.paths.downloads)))
 
+    @staticmethod
+    def file_digest(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _refresh_edit_summary(self):
+        count = len(self.watched_edits)
+        names = [entry["name"] for entry in self.watched_edits.values()]
+        label = ""
+        if count == 1:
+            label = f"正在监听编辑回写：{names[0]}（保存后自动同步回手机）"
+        elif count > 1:
+            label = f"正在监听 {count} 个文件的编辑回写：{names[0]} 等"
+        elif self.pending_edits:
+            first = next(iter(self.pending_edits.values()))["name"]
+            label = f"正在下载待编辑文件：{first}"
+        self.update(self.editsChanged, watchedEditCount=count, watchedEditLabel=label)
+
+    def watch_local_edit(self, local_path: Path, remote_path: str, name: str | None = None) -> bool:
+        if not local_path.is_file():
+            return False
+        stat = local_path.stat()
+        self.watched_edits[str(local_path)] = {
+            "remote_path": remote_path,
+            "name": name or PurePosixPath(remote_path).name or local_path.name,
+            "mtime_ns": stat.st_mtime_ns,
+            "size": stat.st_size,
+            "sha256": self.file_digest(local_path),
+        }
+        self._refresh_edit_summary()
+        return True
+
+    def check_edit_watches(self):
+        now = time.monotonic()
+        for remote_path, pending in list(self.pending_edits.items()):
+            local_path = pending["local_path"]
+            if local_path.is_file():
+                try:
+                    stat = local_path.stat()
+                except OSError:
+                    continue
+                is_fresh = pending["prev_mtime_ns"] is None or stat.st_mtime_ns != pending["prev_mtime_ns"]
+                if is_fresh and stat.st_size > 0:
+                    del self.pending_edits[remote_path]
+                    self.watch_local_edit(local_path, remote_path, pending["name"])
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(str(local_path)))
+                    self.toast.emit(f"已打开 {pending['name']}，保存修改后将自动回写到手机")
+            elif now - pending["requested_at"] > 45:
+                del self.pending_edits[remote_path]
+                self._refresh_edit_summary()
+                self.toast.emit(f"等待下载 {pending['name']} 超时，请重试")
+
+        if not self.data["fileReady"]:
+            return
+        for key, entry in list(self.watched_edits.items()):
+            local_path = Path(key)
+            if not local_path.is_file():
+                continue
+            try:
+                stat = local_path.stat()
+            except OSError:
+                continue
+            if stat.st_size == 0:
+                continue
+            if stat.st_mtime_ns == entry["mtime_ns"] and stat.st_size == entry["size"]:
+                continue
+            try:
+                new_hash = self.file_digest(local_path)
+            except OSError:
+                continue
+            entry["mtime_ns"] = stat.st_mtime_ns
+            entry["size"] = stat.st_size
+            if new_hash == entry["sha256"]:
+                continue
+            entry["sha256"] = new_hash
+            if self.command(edit_upload_command(str(local_path), entry["remote_path"])):
+                self.toast.emit(f"检测到保存，已将修改回写到手机：{entry['name']}")
+
+    @Slot(int)
+    def editFile(self, index):
+        if not 0 <= index < len(self.data["files"]):
+            return
+        item = self.data["files"][index]
+        if item["is_dir"]:
+            self.toast.emit("请选择单个文件进行编辑回写")
+            return
+        remote_path = item["path"]
+        name = PurePosixPath(remote_path).name or item["name"]
+        local_path = self.paths.downloads / name
+        if local_path.is_file():
+            self.watch_local_edit(local_path, remote_path, name)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(local_path)))
+            self.toast.emit(f"已打开 {name}，保存修改后将自动回写到手机")
+            return
+        if not self.data["fileReady"]:
+            self.toast.emit("请先连接手机并授予文件访问权限")
+            return
+        prev_mtime = local_path.stat().st_mtime_ns if local_path.is_file() else None
+        if self.command(file_command("get", [remote_path])):
+            self.pending_edits[remote_path] = {
+                "local_path": local_path,
+                "name": name,
+                "requested_at": time.monotonic(),
+                "prev_mtime_ns": prev_mtime,
+            }
+            self._refresh_edit_summary()
+            self.toast.emit(f"正在下载 {name}，下载完成后将自动打开并监听保存回写")
+
+    @Slot()
+    def stopEditWatches(self):
+        self.pending_edits.clear()
+        self.watched_edits.clear()
+        self._refresh_edit_summary()
+        self.toast.emit("已停止文件编辑回写监听")
+
     @Slot(int)
     def openCopy(self, index):
         if 0 <= index < len(self.data["files"]):
@@ -373,6 +509,8 @@ class NativeController(QObject):
     def setPreferences(self, clipboard, notifications, hide):
         self.update(self.preferencesChanged, clipboardOn=clipboard, notificationsOn=notifications, hideDetails=hide)
         self.save_preferences()
+        if self.data["connected"]:
+            self.command("push_ability")
 
     def save_preferences(self):
         self.paths.save_preferences(clipboard=self.data["clipboardOn"], notifications=self.data["notificationsOn"],

@@ -116,6 +116,9 @@ pub struct UploadFileItem {
     pub local_path: PathBuf,
     pub size: u64,
     pub mime_type: String,
+    pub target_path: Option<String>,
+    pub op_file_path: Option<String>,
+    pub upt_stamp: Option<u64>,
 }
 
 /// Outbound PC -> Phone file task (single or batch) stored by `OShareUploadServer`.
@@ -147,7 +150,10 @@ impl UploadTask {
         let first = &self.files[0];
         let dest_dir = "/storage/emulated/0/Download/OPPO Connect";
         let top_target = if self.files.len() == 1 {
-            format!("{dest_dir}/{}", first.file_name)
+            first
+                .target_path
+                .clone()
+                .unwrap_or_else(|| format!("{dest_dir}/{}", first.file_name))
         } else {
             dest_dir.to_string()
         };
@@ -155,16 +161,26 @@ impl UploadTask {
             .files
             .iter()
             .map(|f| {
-                serde_json::json!({
+                let target = f
+                    .target_path
+                    .clone()
+                    .unwrap_or_else(|| format!("{dest_dir}/{}", f.file_name));
+                let mut entry = serde_json::json!({
                     "name": f.file_name,
                     "size": f.size,
                     "mimeType": f.mime_type,
                     "fileId": f.file_id,
                     "filePath": f.local_path.to_string_lossy(),
-                    "targetPath": format!("{dest_dir}/{}", f.file_name),
+                    "targetPath": target,
                     "createTime": now_ms,
                     "isFolder": false
-                })
+                });
+                if let Some(ref op_path) = f.op_file_path {
+                    entry["opFilePath"] = serde_json::json!(op_path);
+                    entry["macFilePath"] = serde_json::json!(f.local_path.to_string_lossy());
+                    entry["uptStamp"] = serde_json::json!(f.upt_stamp.unwrap_or(now_ms));
+                }
+                entry
             })
             .collect();
         serde_json::json!({
@@ -276,12 +292,67 @@ impl OShareUploadServer {
                 file_name,
                 local_path,
                 size: meta.len(),
+                target_path: None,
+                op_file_path: None,
+                upt_stamp: None,
             });
         }
         let task = UploadTask {
             task_id: format!("{}", now_ns),
             sender_name: sender_name.to_string(),
             files,
+        };
+        self.tasks
+            .lock()
+            .await
+            .insert(task.task_id.clone(), task.clone());
+        let _ = self.pending_ws_tx.send(task.clone());
+        Ok(task)
+    }
+
+    /// Queue an edited local copy to write back to its original phone path (`opFilePath` + `targetPath`).
+    pub async fn queue_edit_file(
+        &self,
+        local_path: PathBuf,
+        remote_path: String,
+        sender_name: &str,
+    ) -> Result<UploadTask> {
+        let meta = fs::metadata(&local_path)?;
+        if !meta.is_file() {
+            bail!("Not a regular file: {:?}", local_path);
+        }
+        if !remote_path.starts_with('/') {
+            bail!("Remote phone path must be absolute: {:?}", remote_path);
+        }
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        let upt_stamp = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(now_ns / 1_000_000);
+        let file_name = std::path::Path::new(&remote_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .or_else(|| local_path.file_name().and_then(|n| n.to_str()))
+            .ok_or_else(|| anyhow!("Invalid filename"))?
+            .to_string();
+        let task = UploadTask {
+            task_id: format!("{}", now_ns),
+            sender_name: sender_name.to_string(),
+            files: vec![UploadFileItem {
+                file_id: format!("{}", now_ns.wrapping_add(1)),
+                mime_type: guess_mime(&file_name).to_string(),
+                file_name,
+                local_path,
+                size: meta.len(),
+                target_path: Some(remote_path.clone()),
+                op_file_path: Some(remote_path),
+                upt_stamp: Some(upt_stamp),
+            }],
         };
         self.tasks
             .lock()
@@ -399,10 +470,29 @@ async fn handle_upload_server_conn(
                                         let st = v.get("type").and_then(|t| t.as_i64()).unwrap_or(-1);
                                         let ack = format!(r#"ack:{seq}:status?{{"taskId":"{tid}"}}"#);
                                         let _ = ws.send(Message::Text(ack)).await;
+                                        if st == 1 || st == 101 {
+                                            let saved_path = v
+                                                .get("filePath")
+                                                .and_then(|p| p.as_str())
+                                                .unwrap_or("");
+                                            let status_record = serde_json::json!({
+                                                "task_id": tid,
+                                                "status_type": st,
+                                                "file_path": saved_path,
+                                                "updated_at": std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .map(|d| d.as_secs())
+                                                    .unwrap_or(0),
+                                            });
+                                            let _ = std::fs::write(
+                                                crate::paths::runtime_file("oplus-connectd-upload-status.json"),
+                                                status_record.to_string(),
+                                            );
+                                        }
                                         if st == 1 {
                                             info!("  *** PHONE CONFIRMED FILE RECEIVED! *** taskId={tid}");
                                             let _ = std::process::Command::new("notify-send")
-                                                .args(["-a", "O+ Connect", "File Sent to Phone", "Saved to /storage/emulated/0/Download/OPPO Connect/"])
+                                                .args(["-a", "OPPO 互联", "文件已同步到手机", "手机端已完成接收。"])
                                                 .spawn();
                                         }
                                     }
@@ -1334,15 +1424,40 @@ fn notify_file_received(file_name: &str, bytes: u64) {
     } else {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     };
-    let body = format!("Saved {file_name} ({size_str}) to ~/Downloads/O+Connect/");
+    let body = format!("已保存 {file_name}（{size_str}）到 ~/Downloads/O+Connect/");
     let _ = std::process::Command::new("notify-send")
-        .args(["-a", "O+ Connect", "File Received", &body])
+        .args(["-a", "OPPO 互联", "已接收手机文件", &body])
         .spawn();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_edit_upload_manifest_includes_op_file_path_and_target_path() {
+        let task = UploadTask {
+            task_id: "12345".to_string(),
+            sender_name: "LinuxPC".to_string(),
+            files: vec![UploadFileItem {
+                file_id: "12346".to_string(),
+                file_name: "笔记.txt".to_string(),
+                local_path: PathBuf::from("/tmp/笔记.txt"),
+                size: 42,
+                mime_type: "application/octet-stream".to_string(),
+                target_path: Some("/storage/emulated/0/Documents/笔记.txt".to_string()),
+                op_file_path: Some("/storage/emulated/0/Documents/笔记.txt".to_string()),
+                upt_stamp: Some(1797695800000),
+            }],
+        };
+        let manifest: serde_json::Value = serde_json::from_str(&task.manifest_json()).unwrap();
+        assert_eq!(manifest["targetPath"], "/storage/emulated/0/Documents/笔记.txt");
+        let entry = &manifest["file"][0];
+        assert_eq!(entry["targetPath"], "/storage/emulated/0/Documents/笔记.txt");
+        assert_eq!(entry["opFilePath"], "/storage/emulated/0/Documents/笔记.txt");
+        assert_eq!(entry["macFilePath"], "/tmp/笔记.txt");
+        assert_eq!(entry["uptStamp"], 1797695800000u64);
+    }
 
     #[tokio::test]
     async fn test_streaming_chunked_decoder() {

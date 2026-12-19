@@ -44,9 +44,16 @@ def main():
     paths.prepare()
     if args.send:
         try:
+            state = paths.connection_state()
+            capability = paths.read_json("oplus-connectd-capabilities.json", {}) if state.get("backend_running") else {}
+            if not state.get("connected"):
+                raise OSError("未连接到手机，请先打开 OPPO 互联并完成连接。")
+            if not capability.get("file_ready"):
+                raise OSError("手机文件服务尚未就绪，请确认手机端已授予文件访问权限。")
             files = [str(Path(name).expanduser().resolve(strict=True)) for name in args.send]
             send_control(paths, file_command("put", files))
-            command_output(["notify-send", "-a", "OPPO 互联", "文件发送请求已提交", "请等待手机完成接收。"])
+            command_output(["notify-send", "-a", "OPPO 互联", "文件发送请求已提交",
+                            f"已向手机发送 {len(files)} 个项目，请等待接收完成。"])
         except (OSError, ValueError) as error:
             command_output(["notify-send", "-a", "OPPO 互联", "文件发送请求失败", str(error)])
             raise SystemExit(str(error))

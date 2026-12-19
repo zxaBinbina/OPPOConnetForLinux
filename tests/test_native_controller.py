@@ -65,6 +65,35 @@ class StartupReconnectTests(unittest.TestCase):
         preferences = json.loads((self.paths.config / "config.json").read_text())
         self.assertFalse(preferences["Automaticdeviceconnection"])
 
+    def test_edit_watch_detects_local_modification_and_sends_put_edit(self):
+        self.controller.data.update(connected=True, fileReady=True)
+        self.paths.downloads.mkdir(parents=True, exist_ok=True)
+        local_file = self.paths.downloads / "测试笔记.txt"
+        local_file.write_text("初始内容 v1\n", encoding="utf-8")
+        remote_path = "/storage/emulated/0/Documents/测试笔记.txt"
+        self.assertTrue(self.controller.watch_local_edit(local_file, remote_path))
+        self.assertEqual(self.controller.watchedEditCount, 1)
+
+        # 未修改时不应触发回写
+        self.controller.check_edit_watches()
+        with self.assertRaises(TimeoutError):
+            self.listener.accept()
+
+        # 修改内容并推进时间戳后，应自动通过控制套接字发送 put_edit
+        local_file.write_text("修改后的内容 v2\n", encoding="utf-8")
+        self.controller.check_edit_watches()
+        with self.listener.accept()[0] as connection:
+            payload = connection.recv(2048).decode("utf-8")
+        self.assertTrue(payload.startswith("put_edit "))
+        self.assertIn("测试笔记.txt", payload)
+        self.assertIn(remote_path, payload)
+
+    def test_set_preferences_pushes_ability_when_connected(self):
+        self.controller.data.update(connected=True)
+        self.controller.setPreferences(True, False, True)
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"push_ability\n")
+
 
 if __name__ == "__main__":
     unittest.main()

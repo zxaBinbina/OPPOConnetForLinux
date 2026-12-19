@@ -174,6 +174,14 @@ def file_command(verb: str, paths: list[str]) -> str:
     return f"{verb} " + " ".join(shlex.quote(validate_line(str(path))) for path in paths)
 
 
+def edit_upload_command(local_path: str, remote_path: str) -> str:
+    local = validate_line(str(local_path))
+    remote = validate_line(str(remote_path))
+    if not remote.startswith("/"):
+        raise ValueError("手机目标路径必须为绝对路径。")
+    return f"put_edit {shlex.quote(local)} {shlex.quote(remote)}"
+
+
 def send_control(paths: NativePaths, command: str) -> None:
     data = (validate_line(command) + "\n").encode()
     if len(data) > 64 * 1024:

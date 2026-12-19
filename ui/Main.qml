@@ -408,9 +408,25 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 OButton { text: "发送文件"; primary: true; artwork: officialAssets + "file_entry.svg"; enabled: backend.fileReady; onClicked: uploadDialog.open() }
                 OButton { text: "下载"; enabled: fileList.currentIndex >= 0 && backend.fileReady; onClicked: backend.download(fileList.currentIndex) }
-                OButton { text: "打开下载副本"; enabled: fileList.currentIndex >= 0 && backend.files[fileList.currentIndex] && !backend.files[fileList.currentIndex].is_dir; onClicked: backend.openCopy(fileList.currentIndex) }
+                OButton { text: "编辑并回写"; enabled: fileList.currentIndex >= 0 && backend.fileReady && backend.files[fileList.currentIndex] && !backend.files[fileList.currentIndex].is_dir; onClicked: backend.editFile(fileList.currentIndex) }
+                OButton { text: "打开下载副本"; quiet: true; enabled: fileList.currentIndex >= 0 && backend.files[fileList.currentIndex] && !backend.files[fileList.currentIndex].is_dir; onClicked: backend.openCopy(fileList.currentIndex) }
                 Item { Layout.fillWidth: true }
                 OText { text: backend.deviceName; color: "#898989"; Layout.maximumWidth: 230 }
+            }
+            Rectangle {
+                visible: backend.watchedEditLabel.length > 0
+                Layout.fillWidth: true
+                Layout.preferredHeight: 38
+                radius: 8
+                color: "#eef6ff"
+                border.color: "#cfe4ff"
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 14
+                    anchors.rightMargin: 10
+                    OText { text: backend.watchedEditLabel; color: "#1565c0"; font.pixelSize: 12; Layout.fillWidth: true }
+                    OButton { visible: backend.watchedEditCount > 0; text: "停止监听"; quiet: true; implicitHeight: 28; onClicked: backend.stopEditWatches() }
+                }
             }
             Rectangle {
                 Layout.fillWidth: true
