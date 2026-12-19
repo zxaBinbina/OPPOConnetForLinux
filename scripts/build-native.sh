@@ -15,3 +15,4 @@ mkdir -p logs dist/native
 cargo build --manifest-path native/Cargo.toml --locked --release -p oplus-connectd -j "${OPPO_BUILD_JOBS:-4}" "$@" 2>&1 | tee logs/native-build.log
 install -m 755 "$CARGO_TARGET_DIR/release/oplus-connectd" dist/native/oplus-connectd
 cp native/oplus-connectd/LICENSE dist/native/LICENSE-backend
+python3 tools/build_native_assets.py
