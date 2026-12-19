@@ -82,6 +82,12 @@ class NativeBackendTests(unittest.TestCase):
             self.assertEqual((paths.config / "config.json").stat().st_mode & 0o777, 0o600)
             self.assertEqual(paths.arguments(LanInterface("wl0", "192.168.1.2", 24, ssid="中文 Wi-Fi"), "Linux")[1], "192.168.1.2")
 
+    def test_coloros_full_path_file_name_displays_basename(self):
+        path = "/storage/emulated/0/Download/OPPO 互联/测试.txt"
+        response = {"statusCode": 0, "result": {"data": [{"fileName": path,
+            "filePath": path, "fileType": "other", "fileSize": 81}]}}
+        self.assertEqual(normalize_file_response(response, "/")[0]["name"], "测试.txt")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -182,6 +182,8 @@ def normalize_file_response(message: dict, path: str) -> list[dict]:
         remote = str(item.get("filePath", item.get("path", ""))) or str(PurePosixPath(path) / name)
         is_dir = bool(item.get("isDir", item.get("isFolder", item.get("folder", False))))
         is_dir |= str(item.get("fileType", "")).lower() in ("files", "folder", "dir", "directory")
+        if not is_dir:
+            name = PurePosixPath(remote).name or name
         normalized.append({"name": name or PurePosixPath(remote).name, "path": remote, "is_dir": is_dir,
                            "size": int(item.get("fileSize", item.get("size", 0)) or 0)})
     return normalized
