@@ -36,8 +36,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_backend import NativePaths, PROJECT_ROOT
 from oppo_account import (
     AccountSessionStore,
-    DOMESTIC_LOGIN_URL,
     DOMESTIC_NOTES_URL,
+    build_login_host_html,
     exchange_code,
     logout_token,
     parse_logon_callback,
@@ -86,8 +86,8 @@ def build_bridge_script(initial_token: str, initial_store: dict) -> str:
   }};
 
   window.jsFun = {{
-    doAction: function(state, data) {{
-      _bridgeReady.then(b => b && b.loginAction(Number(state) || 0, String(data == null ? '' : data)));
+    doAction: function(state, data, countryCode) {{
+      _bridgeReady.then(b => b && b.loginAction(Number(state) || 0, String(data == null ? '' : data), String(countryCode || 'CN')));
     }}
   }};
 
@@ -159,6 +159,7 @@ def build_bridge_script(initial_token: str, initial_store: dict) -> str:
 class NotesBridge(QObject):
     tokenUpdated = Signal(str)
     loginRequested = Signal()
+    authCodeReceived = Signal(str, str)
     statusMessage = Signal(str)
 
     def __init__(self, store: AccountSessionStore, parent=None):
@@ -214,12 +215,14 @@ class NotesBridge(QObject):
             self.kv[key] = value_json
         self.store.save_notes_store(self.kv)
 
-    @Slot(int, str)
-    def loginAction(self, state: int, data: str) -> None:
-        if state == 2:
+    @Slot(int, str, str)
+    def loginAction(self, state: int, data: str, country_code: str) -> None:
+        if state == 1 and data and data != "登录成功":
+            self.authCodeReceived.emit(data, country_code or "CN")
+        elif state == 2:
             self.statusMessage.emit("已取消登录")
         elif state == 4:
-            self.statusMessage.emit("账号登录失败，请重试")
+            self.statusMessage.emit(f"账号登录失败：{data or '请重试'}")
 
 
 class NotesPage(QWebEnginePage):
@@ -258,7 +261,9 @@ class NotesWindow(QMainWindow):
 
         self.bridge = NotesBridge(self.store, self)
         self.bridge.loginRequested.connect(self.open_login)
+        self.bridge.authCodeReceived.connect(self.on_auth_code)
         self.bridge.statusMessage.connect(self.set_status)
+        self._handling_code = False
 
         self.page = NotesPage(self.profile, self)
         self.page.authCodeReceived.connect(self.on_auth_code)
@@ -351,14 +356,18 @@ class NotesWindow(QMainWindow):
         self.view.setUrl(QUrl(DOMESTIC_NOTES_URL))
 
     def open_login(self):
+        self._handling_code = False
         self._install_bridge_script()
-        self.set_status("请使用欢太/OPPO 账号扫码或密码登录以启用便签云同步")
-        self.view.setUrl(QUrl(DOMESTIC_LOGIN_URL))
+        self.set_status("请使用欢太 / OPPO 账号扫码或密码登录以启用便签云同步")
+        self.view.setHtml(build_login_host_html(), QUrl("https://pcassistant-account-gl.oppo.com/"))
 
     def on_auth_code(self, code: str, country: str):
+        if self._handling_code or not code.strip():
+            return
+        self._handling_code = True
         self.set_status("已获取授权码，正在换取云同步令牌...")
         try:
-            session = exchange_code(code, country)
+            session = exchange_code(code.strip(), country or "CN")
             self.store.save_session(session)
             self._install_bridge_script()
             self.bridge.tokenUpdated.emit(session["token"])
@@ -366,6 +375,7 @@ class NotesWindow(QMainWindow):
             self.set_status("账号登录成功，正在同步云便签...")
             self.open_notes()
         except Exception as error:
+            self._handling_code = False
             self.set_status(f"登录失败：{error}")
 
     def do_logout(self):

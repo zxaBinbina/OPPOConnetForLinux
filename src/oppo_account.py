@@ -15,8 +15,80 @@ ACCESS_KEY = "pc-assistant-client"
 HEYTAP_APP_KEY = "8Bn4FenJAasH23ziynsS2u"
 HEYTAP_ACCESS_SECRET = "929er8595lvg3aP8612xqem16yo1npfj71169746xze943u0lkyf6d521b7d7ou6f"
 
-DOMESTIC_LOGIN_URL = "https://pcassistant-account-cn.oppo.com/html/newIndex.html?lang=zh-CN&brand=4"
 DOMESTIC_NOTES_URL = f"https://owork-api-cn.oppo.com/desknote/index.html?version={APP_VERSION_CODE}"
+OFFICIAL_CALLBACK_URL = "https://pcassistant-account-gl.oppo.com/html/logonBack.html"
+
+
+def build_login_host_html() -> str:
+    """Build local host HTML matching official `views/login/index.vue` using Heytap account_web_sdk."""
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OPPO 账号登录</title>
+  <style>
+    html, body {{
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: #f5f6f8; font-family: "OPPOSans", "Noto Sans CJK SC", sans-serif;
+      display: flex; align-items: center; justify-content: center;
+    }}
+    #status {{ color: #666; font-size: 14px; text-align: center; }}
+  </style>
+  <script src="https://id.heytap.com/packages/account_web_sdk/index.umd.js"></script>
+</head>
+<body>
+  <div id="status">正在加载欢太 / OPPO 账号登录组件...</div>
+  <script>
+    (function() {{
+      function notify(state, msg, countryCode) {{
+        if (window.jsFun && typeof window.jsFun.doAction === 'function') {{
+          window.jsFun.doAction(state, msg, countryCode || 'CN');
+        }}
+      }}
+      function start() {{
+        const AccountClient = window.account_web_sdk;
+        if (!AccountClient) {{
+          document.getElementById('status').innerText = '登录 SDK 加载失败，请点击右上角“刷新同步”重试。';
+          notify(4, 'websdk load fail', 'CN');
+          return;
+        }}
+        try {{
+          const sdk = new AccountClient({{
+            brand: AccountClient.supportBrand.heytap,
+            environment: 'prod',
+            enableLog: true,
+            timeout: 20000
+          }});
+          sdk.loginPopper({{
+            bizAppKey: {json.dumps(HEYTAP_APP_KEY)},
+            callbackUrl: {json.dumps(OFFICIAL_CALLBACK_URL)},
+            language: 'zh-CN',
+            onSuccess(code, countryCode) {{
+              document.getElementById('status').innerText = '已登录，正在换取便签云同步令牌...';
+              notify(1, String(code || ''), String(countryCode || 'CN'));
+            }},
+            onCancel() {{
+              document.getElementById('status').innerText = '已取消登录，点击顶部“登录 OPPO 账号”可重新登录。';
+              notify(2, 'user cancel', 'CN');
+            }},
+            onCreate() {{
+              document.getElementById('status').innerText = '';
+              notify(3, 'load completed', 'CN');
+            }}
+          }});
+        }} catch (err) {{
+          document.getElementById('status').innerText = '拉起登录界面失败：' + err;
+          notify(4, String(err), 'CN');
+        }}
+      }}
+      if (document.readyState === 'complete') start();
+      else window.addEventListener('load', start);
+    }})();
+  </script>
+</body>
+</html>
+"""
 
 
 def sign_request(prefix: str, api_path: str, timestamp_ms: int, secret: str = HEYTAP_ACCESS_SECRET) -> str:
