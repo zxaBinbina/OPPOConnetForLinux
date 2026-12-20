@@ -1,0 +1,6156 @@
+{
+  "schema_version": 1,
+  "analysis_date": "2026-12-20",
+  "scope": "Official Windows controlled PC / future Linux receiver; documentation and static analysis only",
+  "sample": {
+    "version": "17.100.15",
+    "version_code": "261211201925",
+    "region": "domestic",
+    "installer_sha256": "eeb7351f09fcc8f1199f36285da5352e17e632ec624194499111f45f1dc4c82e",
+    "plugins_verified_against_installer": [
+      {
+        "path": "work/windows/daemon/plugins/sl-client-desktop.dll",
+        "installer_entry": "daemon/plugins/sl-client-desktop.dll",
+        "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+        "matches_installer": true,
+        "size": 4962240,
+        "version": "2.0.0.33017",
+        "description": "向日葵远程控制"
+      },
+      {
+        "path": "work/windows/daemon/plugins/sl-control-desktop.dll",
+        "installer_entry": "daemon/plugins/sl-control-desktop.dll",
+        "sha256": "a9e03b6de6c9bc0988b041376b19f8287344469825d1b76108214d57160e4982",
+        "matches_installer": true,
+        "size": 5439936,
+        "version": "2.0.0.27976",
+        "description": "向日葵远程控制"
+      },
+      {
+        "path": "work/windows/daemon/plugins/sl-net-p2p.dll",
+        "installer_entry": "daemon/plugins/sl-net-p2p.dll",
+        "sha256": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2",
+        "matches_installer": true,
+        "size": 5604800,
+        "version": "2.0.0.32945",
+        "description": "向日葵远程控制"
+      },
+      {
+        "path": "work/windows/daemon/plugins/sl-client-ortc.dll",
+        "installer_entry": "daemon/plugins/sl-client-ortc.dll",
+        "sha256": "5a62e5ca0c70a736d46ca207bd40b6bb386b4b88aedb21bf6261c3ccdb5d0c4e",
+        "matches_installer": true,
+        "size": 7894344,
+        "version": "2.0.0.13762",
+        "description": "向日葵远程控制"
+      },
+      {
+        "path": "work/windows/daemon/plugins/sl-client-saddc.dll",
+        "installer_entry": "daemon/plugins/sl-client-saddc.dll",
+        "sha256": "575366ba9c35630f65029779b37ccb4164459acd485545d8f35c7d167499e5f2",
+        "matches_installer": true,
+        "size": 1602496,
+        "version": "1.0.1.32271",
+        "description": "向日葵远程控制"
+      },
+      {
+        "path": "work/windows/daemon/plugins/sl-client-audio.dll",
+        "installer_entry": "daemon/plugins/sl-client-audio.dll",
+        "sha256": "4ad58af2ccf52112cd13cbe946f6f195401d417875d49429cdd222bc170537cd",
+        "matches_installer": true,
+        "size": 2672064,
+        "version": "3.0.0.33204",
+        "description": "向日葵远程控制"
+      },
+      {
+        "path": "work/windows/daemon/plugins/sl-codec.dll",
+        "installer_entry": "daemon/plugins/sl-codec.dll",
+        "sha256": "94237590e1134d75943b454c3249667b60e42390b4ede1455dc950c5371801d5",
+        "matches_installer": true,
+        "size": 8602048,
+        "version": "1.0.2.28049",
+        "description": "向日葵远程控制"
+      }
+    ]
+  },
+  "status": {
+    "runtime_verified": false,
+    "wire_protocol_complete": false,
+    "media_protocol_complete": false,
+    "linux_receiver_implemented_in_this_research": false,
+    "automatic_saddc_ortc_failure_fallback_proven": false,
+    "phone_selected_mode_known": false,
+    "multichannel_handoff_proven": true,
+    "stream_level_disconnect_notification_proven": true
+  },
+  "header": {
+    "size_per_layer": 8,
+    "length": "u32 LE, excludes this 8-byte header",
+    "type_offset": 4,
+    "other_header_bytes": "opaque; some paths use flags",
+    "matched_layers": [
+      1,
+      2
+    ],
+    "payload_offset": "8 * matched layers",
+    "context": "SDK business buffer, not necessarily raw socket packet",
+    "evidence": [
+      "W01",
+      "W02"
+    ]
+  },
+  "message_maps": {
+    "input": {
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "initializer": [
+        "0x1801447c0",
+        "0x180144d1d"
+      ],
+      "record_stride": 32,
+      "method": "constant assignment reconstruction, no original code execution",
+      "entries": [
+        {
+          "entry_address": "0x180470700",
+          "handler": "0x1801453c0",
+          "key_bytes": "04",
+          "key_length": 1,
+          "assignment_instructions": [
+            "0x1801447e1",
+            "0x180144805",
+            "0x18014480b",
+            "0x180144812",
+            "0x180144843",
+            "0x180144931"
+          ]
+        },
+        {
+          "entry_address": "0x180470720",
+          "handler": "0x180145220",
+          "key_bytes": "1f",
+          "key_length": 1,
+          "assignment_instructions": [
+            "0x180144825",
+            "0x18014482b",
+            "0x180144832",
+            "0x180144872",
+            "0x18014493c",
+            "0x180144943"
+          ]
+        },
+        {
+          "entry_address": "0x180470740",
+          "handler": "0x180145280",
+          "key_bytes": "09",
+          "key_length": 1,
+          "assignment_instructions": [
+            "0x180144854",
+            "0x18014485a",
+            "0x180144861",
+            "0x1801448a1",
+            "0x18014494e",
+            "0x180144955"
+          ]
+        },
+        {
+          "entry_address": "0x180470760",
+          "handler": "0x180145080",
+          "key_bytes": "0a",
+          "key_length": 1,
+          "assignment_instructions": [
+            "0x180144883",
+            "0x180144889",
+            "0x180144890",
+            "0x1801448d0",
+            "0x180144960",
+            "0x180144967"
+          ]
+        },
+        {
+          "entry_address": "0x180470780",
+          "handler": "0x180145010",
+          "key_bytes": "32",
+          "key_length": 1,
+          "assignment_instructions": [
+            "0x1801448b2",
+            "0x1801448b8",
+            "0x1801448bf",
+            "0x1801448f9",
+            "0x180144972",
+            "0x180144979"
+          ]
+        },
+        {
+          "entry_address": "0x1804707a0",
+          "handler": "0x18016e750",
+          "key_bytes": "f2 23",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x1801448e5",
+            "0x1801448eb",
+            "0x18014490e",
+            "0x180144984",
+            "0x18014498d"
+          ]
+        },
+        {
+          "entry_address": "0x1804707c0",
+          "handler": "0x180145320",
+          "key_bytes": "f2 24",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144919",
+            "0x18014491f",
+            "0x180144998",
+            "0x18014499f",
+            "0x1801449a8"
+          ]
+        },
+        {
+          "entry_address": "0x1804707e0",
+          "handler": "0x180145830",
+          "key_bytes": "19 03",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x1801449c1",
+            "0x1801449c7",
+            "0x1801449ef",
+            "0x180144b03",
+            "0x180144b0c"
+          ]
+        },
+        {
+          "entry_address": "0x180470800",
+          "handler": "0x180144fb0",
+          "key_bytes": "19 01",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x1801449db",
+            "0x1801449e1",
+            "0x180144a18",
+            "0x180144b17",
+            "0x180144b20"
+          ]
+        },
+        {
+          "entry_address": "0x180470820",
+          "handler": "0x180145850",
+          "key_bytes": "f2 50",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144a00",
+            "0x180144a06",
+            "0x180144a41",
+            "0x180144b2b",
+            "0x180144b34"
+          ]
+        },
+        {
+          "entry_address": "0x180470840",
+          "handler": "0x1801457b0",
+          "key_bytes": "f2 4a",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144a29",
+            "0x180144a2f",
+            "0x180144a6a",
+            "0x180144b3f",
+            "0x180144b48"
+          ]
+        },
+        {
+          "entry_address": "0x180470860",
+          "handler": "0x180145420",
+          "key_bytes": "f2 4c",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144a52",
+            "0x180144a58",
+            "0x180144a93",
+            "0x180144b53",
+            "0x180144b5c"
+          ]
+        },
+        {
+          "entry_address": "0x180470880",
+          "handler": "0x1801454a0",
+          "key_bytes": "f2 0b",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144a7b",
+            "0x180144a81",
+            "0x180144aa8",
+            "0x180144b67",
+            "0x180144b70"
+          ]
+        },
+        {
+          "entry_address": "0x1804708a0",
+          "handler": "0x18016e750",
+          "key_bytes": "f2 82",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144ab3",
+            "0x180144ab9",
+            "0x180144ad1",
+            "0x180144b7b",
+            "0x180144b84"
+          ]
+        },
+        {
+          "entry_address": "0x1804708c0",
+          "handler": "0x180145520",
+          "key_bytes": "f2 49",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144adc",
+            "0x180144ae2",
+            "0x180144af4",
+            "0x180144b8f",
+            "0x180144b98"
+          ]
+        },
+        {
+          "entry_address": "0x1804708e0",
+          "handler": "0x180145730",
+          "key_bytes": "f2 47",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144ba9",
+            "0x180144baf",
+            "0x180144bd7",
+            "0x180144c85",
+            "0x180144c8e"
+          ]
+        },
+        {
+          "entry_address": "0x180470900",
+          "handler": "0x180145630",
+          "key_bytes": "f2 4d",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144bc3",
+            "0x180144bc9",
+            "0x180144c00",
+            "0x180144ca0",
+            "0x180144ca9"
+          ]
+        },
+        {
+          "entry_address": "0x180470920",
+          "handler": "0x1801450f0",
+          "key_bytes": "f2 12",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144be8",
+            "0x180144bee",
+            "0x180144c15",
+            "0x180144cb4",
+            "0x180144cbd"
+          ]
+        },
+        {
+          "entry_address": "0x180470940",
+          "handler": "0x1801456c0",
+          "key_bytes": "f2 90",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144c20",
+            "0x180144c26",
+            "0x180144c3e",
+            "0x180144cc8",
+            "0x180144cd1"
+          ]
+        },
+        {
+          "entry_address": "0x180470960",
+          "handler": "0x180145340",
+          "key_bytes": "f2 b1",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x180144c4d",
+            "0x180144c53",
+            "0x180144c67",
+            "0x180144cdc",
+            "0x180144ce5"
+          ]
+        }
+      ]
+    },
+    "desktop": {
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "initializer": [
+        "0x18013a470",
+        "0x18013abcc"
+      ],
+      "record_stride": 32,
+      "method": "constant assignment reconstruction, no original code execution",
+      "entries": [
+        {
+          "entry_address": "0x180470220",
+          "handler": "0x18013c490",
+          "key_bytes": "01 17",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a491",
+            "0x18013a4b7",
+            "0x18013a4bd",
+            "0x18013a4e9",
+            "0x18013a5d6"
+          ]
+        },
+        {
+          "entry_address": "0x180470240",
+          "handler": "0x18013be50",
+          "key_bytes": "01 0c",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a4d1",
+            "0x18013a4d7",
+            "0x18013a512",
+            "0x18013a5e1",
+            "0x18013a5f1"
+          ]
+        },
+        {
+          "entry_address": "0x180470260",
+          "handler": "0x18013b780",
+          "key_bytes": "01 1a",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a4fa",
+            "0x18013a500",
+            "0x18013a53b",
+            "0x18013a5fc",
+            "0x18013a605"
+          ]
+        },
+        {
+          "entry_address": "0x180470280",
+          "handler": "0x18013bde0",
+          "key_bytes": "01 34",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a523",
+            "0x18013a529",
+            "0x18013a564",
+            "0x18013a610",
+            "0x18013a619"
+          ]
+        },
+        {
+          "entry_address": "0x1804702a0",
+          "handler": "0x18013c1a0",
+          "key_bytes": "01 3b",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a54c",
+            "0x18013a552",
+            "0x18013a58d",
+            "0x18013a624",
+            "0x18013a62d"
+          ]
+        },
+        {
+          "entry_address": "0x1804702c0",
+          "handler": "0x18013c0a0",
+          "key_bytes": "01 1d",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a579",
+            "0x18013a57f",
+            "0x18013a5a2",
+            "0x18013a638",
+            "0x18013a641"
+          ]
+        },
+        {
+          "entry_address": "0x1804702e0",
+          "handler": "0x18013bfe0",
+          "key_bytes": "01 10",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a5ad",
+            "0x18013a5b3",
+            "0x18013a5c7",
+            "0x18013a64c",
+            "0x18013a655"
+          ]
+        },
+        {
+          "entry_address": "0x180470300",
+          "handler": "0x18013c330",
+          "key_bytes": "01 11",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a5ea",
+            "0x18013a660",
+            "0x18013a669",
+            "0x18013a66f",
+            "0x18013a7a8"
+          ]
+        },
+        {
+          "entry_address": "0x180470320",
+          "handler": "0x18013b6d0",
+          "key_bytes": "01 0a",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a692",
+            "0x18013a698",
+            "0x18013a6c4",
+            "0x18013a7b3",
+            "0x18013a7c3"
+          ]
+        },
+        {
+          "entry_address": "0x180470340",
+          "handler": "0x18013b8a0",
+          "key_bytes": "01 19",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a6ac",
+            "0x18013a6b2",
+            "0x18013a6ed",
+            "0x18013a7ce",
+            "0x18013a7d7"
+          ]
+        },
+        {
+          "entry_address": "0x180470360",
+          "handler": "0x18013b600",
+          "key_bytes": "01 39",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a6d5",
+            "0x18013a6db",
+            "0x18013a723",
+            "0x18013a7e2",
+            "0x18013a7eb"
+          ]
+        },
+        {
+          "entry_address": "0x180470380",
+          "handler": "0x18013b570",
+          "key_bytes": "01 1c",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a702",
+            "0x18013a708",
+            "0x18013a736",
+            "0x18013a7f6",
+            "0x18013a7ff"
+          ]
+        },
+        {
+          "entry_address": "0x1804703a0",
+          "handler": "0x18013b300",
+          "key_bytes": "01 b4",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a70f",
+            "0x18013a715",
+            "0x18013a75f",
+            "0x18013a80a",
+            "0x18013a813"
+          ]
+        },
+        {
+          "entry_address": "0x1804703c0",
+          "handler": "0x18013b4d0",
+          "key_bytes": "f2 17",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a74b",
+            "0x18013a751",
+            "0x18013a774",
+            "0x18013a81e",
+            "0x18013a827"
+          ]
+        },
+        {
+          "entry_address": "0x1804703e0",
+          "handler": "0x18013c3e0",
+          "key_bytes": "f2 16",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a77f",
+            "0x18013a785",
+            "0x18013a799",
+            "0x18013a832",
+            "0x18013a83b"
+          ]
+        },
+        {
+          "entry_address": "0x180470400",
+          "handler": "0x18013c540",
+          "key_bytes": "f2 81",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a7bc",
+            "0x18013a846",
+            "0x18013a84f",
+            "0x18013a855",
+            "0x18013a85c"
+          ]
+        },
+        {
+          "entry_address": "0x180470420",
+          "handler": "0x18013ba20",
+          "key_bytes": "f2 18",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a87c",
+            "0x18013a882",
+            "0x18013a89a",
+            "0x18013a9ae",
+            "0x18013a9b7"
+          ]
+        },
+        {
+          "entry_address": "0x180470440",
+          "handler": "0x18013ba90",
+          "key_bytes": "f2 1c",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a8b4",
+            "0x18013a8bf",
+            "0x18013a8c5",
+            "0x18013a9c9",
+            "0x18013a9d2"
+          ]
+        },
+        {
+          "entry_address": "0x180470460",
+          "handler": "0x18013b300",
+          "key_bytes": "f2 12",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a8cc",
+            "0x18013a8d2",
+            "0x18013a8ea",
+            "0x18013a9dd",
+            "0x18013a9e6"
+          ]
+        },
+        {
+          "entry_address": "0x180470480",
+          "handler": "0x18013c5b0",
+          "key_bytes": "f2 1b",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a8f9",
+            "0x18013a8ff",
+            "0x18013a913",
+            "0x18013a9f1",
+            "0x18013a9fa"
+          ]
+        },
+        {
+          "entry_address": "0x1804704a0",
+          "handler": "0x18013b860",
+          "key_bytes": "20 15",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a922",
+            "0x18013a928",
+            "0x18013a92f",
+            "0x18013aa05",
+            "0x18013aa0e"
+          ]
+        },
+        {
+          "entry_address": "0x1804704c0",
+          "handler": "0x18013b350",
+          "key_bytes": "20 19",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a94f",
+            "0x18013a96d",
+            "0x18013a973",
+            "0x18013aa19",
+            "0x18013aa22"
+          ]
+        },
+        {
+          "entry_address": "0x1804704e0",
+          "handler": "0x18013b430",
+          "key_bytes": "20 1b",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a962",
+            "0x18013a97a",
+            "0x18013a980",
+            "0x18013aa2d",
+            "0x18013aa36"
+          ]
+        },
+        {
+          "entry_address": "0x180470500",
+          "handler": "0x18013b430",
+          "key_bytes": "0c 00",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a987",
+            "0x18013a98d",
+            "0x18013a99b",
+            "0x18013aa41",
+            "0x18013aa4a"
+          ]
+        },
+        {
+          "entry_address": "0x180470520",
+          "handler": "0x18013bd00",
+          "key_bytes": "0c 02",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013a9c2",
+            "0x18013aa55",
+            "0x18013aa64",
+            "0x18013aa6a",
+            "0x18013ab3f"
+          ]
+        },
+        {
+          "entry_address": "0x180470540",
+          "handler": "0x18013bc90",
+          "key_bytes": "0c 03",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013aa82",
+            "0x18013aa88",
+            "0x18013aab4",
+            "0x18013ab4a",
+            "0x18013ab5a"
+          ]
+        },
+        {
+          "entry_address": "0x180470560",
+          "handler": "0x18013bd20",
+          "key_bytes": "0c 08",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013aa9c",
+            "0x18013aaa2",
+            "0x18013aac9",
+            "0x18013ab65",
+            "0x18013ab6e"
+          ]
+        },
+        {
+          "entry_address": "0x180470580",
+          "handler": "0x18013bd60",
+          "key_bytes": "0c 06",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18013aad4",
+            "0x18013aada",
+            "0x18013aaf2",
+            "0x18013ab79",
+            "0x18013ab82"
+          ]
+        },
+        {
+          "entry_address": "0x1804705a0",
+          "handler": "0x18013bb80",
+          "key_bytes": "f0",
+          "key_length": 1,
+          "assignment_instructions": [
+            "0x18013ab01",
+            "0x18013ab07",
+            "0x18013ab0e",
+            "0x18013ab21",
+            "0x18013ab8d",
+            "0x18013ab94"
+          ]
+        }
+      ]
+    },
+    "audio_subset": {
+      "binary": "work/windows/daemon/plugins/sl-client-audio.dll",
+      "initializer": [
+        "0x18002c2c0",
+        "0x18002c4b3"
+      ],
+      "record_stride": 32,
+      "method": "constant assignment reconstruction, no original code execution",
+      "entries": [
+        {
+          "entry_address": "0x180262220",
+          "handler": "0x18002c950",
+          "key_bytes": "30 02",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18002c2e1",
+            "0x18002c307",
+            "0x18002c30d",
+            "0x18002c339",
+            "0x18002c410"
+          ]
+        },
+        {
+          "entry_address": "0x180262240",
+          "handler": "0x18002c9b0",
+          "key_bytes": "30 04",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18002c321",
+            "0x18002c327",
+            "0x18002c362",
+            "0x18002c41b",
+            "0x18002c42b"
+          ]
+        },
+        {
+          "entry_address": "0x180262260",
+          "handler": "0x18002cb10",
+          "key_bytes": "30 10",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18002c34a",
+            "0x18002c350",
+            "0x18002c38b",
+            "0x18002c436",
+            "0x18002c43f"
+          ]
+        },
+        {
+          "entry_address": "0x180262280",
+          "handler": "0x18002ca40",
+          "key_bytes": "30 11",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18002c373",
+            "0x18002c379",
+            "0x18002c3a0",
+            "0x18002c44a",
+            "0x18002c453"
+          ]
+        },
+        {
+          "entry_address": "0x1802622a0",
+          "handler": "0x18002cab0",
+          "key_bytes": "30 15",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18002c3ab",
+            "0x18002c3b1",
+            "0x18002c3c9",
+            "0x18002c45e",
+            "0x18002c467"
+          ]
+        },
+        {
+          "entry_address": "0x1802622c0",
+          "handler": "0x18002c870",
+          "key_bytes": "30 16",
+          "key_length": 2,
+          "assignment_instructions": [
+            "0x18002c3d8",
+            "0x18002c3de",
+            "0x18002c3f2",
+            "0x18002c472",
+            "0x18002c47b"
+          ]
+        }
+      ]
+    }
+  },
+  "keyboard": {
+    "type_sequence": "1f",
+    "minimum_payload": 4,
+    "fields": [
+      {
+        "offset": 0,
+        "size": 1,
+        "meaning": "Windows VK low byte"
+      },
+      {
+        "offset": 1,
+        "size": 1,
+        "meaning": "unknown; do not assume scan code"
+      },
+      {
+        "offset": 2,
+        "size": 2,
+        "type": "u16 LE",
+        "meaning": "flags"
+      }
+    ],
+    "flags": {
+      "bit0": "0 down / 1 up",
+      "0x400": "toggle synchronization path",
+      "0x200": "desired toggle state"
+    },
+    "vk_zero_releases_all_keys_proven": false,
+    "evidence": [
+      "W03",
+      "W04",
+      "W05"
+    ]
+  },
+  "text": {
+    "type_sequence": "09",
+    "count_type": "u32 LE code-unit count",
+    "encoding": "UTF-16LE",
+    "required_payload": "4 + 2 * count",
+    "windows_unicode_flags": [
+      4,
+      6
+    ],
+    "evidence": [
+      "W06"
+    ]
+  },
+  "mouse": {
+    "type_sequence": "04",
+    "minimum_payload": 8,
+    "opcode_offset": 0,
+    "aux_offsets": [
+      1,
+      2
+    ],
+    "flags_offset": 3,
+    "x_offset": 4,
+    "y_offset": 6,
+    "coordinate_storage": "16-bit, some paths read signed",
+    "normalization_denominator": 32767.0,
+    "rounding_addend": 0.5,
+    "constant_addresses": [
+      "0x180371e30",
+      "0x1803564c8"
+    ],
+    "opcodes": {
+      "1": "move",
+      "2/3/4": "left down/up/double",
+      "5/6/7": "right down/up/double",
+      "8/9/10": "middle down/up/double",
+      "11": "wheel, signed payload byte 2",
+      "14/15": "XBUTTON1 down/up",
+      "17/18": "XBUTTON2 down/up",
+      "0/12/13/16/19": "incompletely recovered"
+    },
+    "wheel_delta_scale_known": false,
+    "flags_bit0_is_relative_motion_proven": false,
+    "jump_table": {
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "table_va": "0x18016c174",
+      "targets": [
+        {
+          "opcode": 0,
+          "target": "0x18016b83d"
+        },
+        {
+          "opcode": 1,
+          "target": "0x18016b8a1"
+        },
+        {
+          "opcode": 2,
+          "target": "0x18016b8c5"
+        },
+        {
+          "opcode": 3,
+          "target": "0x18016b8fc"
+        },
+        {
+          "opcode": 4,
+          "target": "0x18016bd64"
+        },
+        {
+          "opcode": 5,
+          "target": "0x18016b9fd"
+        },
+        {
+          "opcode": 6,
+          "target": "0x18016ba32"
+        },
+        {
+          "opcode": 7,
+          "target": "0x18016be0f"
+        },
+        {
+          "opcode": 8,
+          "target": "0x18016ba52"
+        },
+        {
+          "opcode": 9,
+          "target": "0x18016ba87"
+        },
+        {
+          "opcode": 10,
+          "target": "0x18016bea7"
+        },
+        {
+          "opcode": 11,
+          "target": "0x18016ba94"
+        },
+        {
+          "opcode": 12,
+          "target": "0x18016bac4"
+        },
+        {
+          "opcode": 13,
+          "target": "0x18016bc54"
+        },
+        {
+          "opcode": 14,
+          "target": "0x18016bf3f"
+        },
+        {
+          "opcode": 15,
+          "target": "0x18016bfc4"
+        },
+        {
+          "opcode": 16,
+          "target": "0x18016c0f9"
+        },
+        {
+          "opcode": 17,
+          "target": "0x18016c000"
+        },
+        {
+          "opcode": 18,
+          "target": "0x18016c085"
+        },
+        {
+          "opcode": 19,
+          "target": "0x18016c0f9"
+        }
+      ]
+    },
+    "evidence": [
+      "W07",
+      "W08",
+      "W09"
+    ]
+  },
+  "lock_sync": {
+    "type_sequence": "f2 4a",
+    "minimum_full_buffer": 20,
+    "u32_le_offset_full": 16,
+    "bits": {
+      "0": "Num Lock",
+      "1": "Caps Lock",
+      "2": "Scroll Lock"
+    },
+    "evidence": [
+      "W10"
+    ]
+  },
+  "relative_mode": {
+    "type_sequence": "f2 4c",
+    "minimum_full_buffer": 20,
+    "mode_dword_offset_full": 16,
+    "contains_xy_deltas": false,
+    "evidence": [
+      "W08",
+      "W09"
+    ]
+  },
+  "media_selection": {
+    "type_sequence": "f2 17",
+    "payload": "u32 LE; 0 Saddc / nonzero ORTC",
+    "handler": "0x18013b4d0",
+    "controller_mode2_ortc_condition": "mode == 2 AND (self+0x504 bit2) AND self+0x70a enabled",
+    "fixed_phone_priority": "unknown",
+    "evidence": [
+      "W11",
+      "W12"
+    ]
+  },
+  "image_info": {
+    "type_sequence": "01 0c",
+    "total_size": 36,
+    "fields_full_buffer": [
+      {
+        "offset": 0,
+        "type": "u32 LE",
+        "constant": 28
+      },
+      {
+        "offset": 8,
+        "type": "u32 LE",
+        "constant": 20
+      },
+      {
+        "offset": 16,
+        "type": "u16 LE",
+        "meaning": "width"
+      },
+      {
+        "offset": 18,
+        "type": "u16 LE",
+        "meaning": "height"
+      },
+      {
+        "offset": 20,
+        "type": "u32 LE",
+        "meaning": "opaque display parameter"
+      },
+      {
+        "offset": 24,
+        "type": "u32 LE",
+        "meaning": "opaque display parameter"
+      },
+      {
+        "offset": 28,
+        "type": "u32 LE",
+        "meaning": "opaque display parameter"
+      },
+      {
+        "offset": 32,
+        "type": "u8",
+        "meaning": "bpp"
+      }
+    ],
+    "evidence": [
+      "W13",
+      "W14"
+    ]
+  },
+  "classic_frames": {
+    "codec_types": {
+      "02": "JPEG",
+      "08": "ZIP",
+      "09": "H264",
+      "0a": "VPX container/branch",
+      "0b": "RapidComp"
+    },
+    "type_offset_full": 12,
+    "rectangle_u16_offsets_full": [
+      16,
+      18,
+      20,
+      22
+    ],
+    "rectangle_meaning": "left/top/right/bottom; derived from width/height subtraction",
+    "compressed_body_offset_full": 24,
+    "compressed_body_length": "u32(full+8) - 8",
+    "private_codec_metadata_recovered": false,
+    "h264_sps_probe_body_offset": 20,
+    "evidence": [
+      "W15",
+      "W16"
+    ]
+  },
+  "ortc": {
+    "dll": "sl-client-ortc.dll",
+    "exports": [
+      {
+        "name": "ortc_add_ice_candidate",
+        "address": "0x180005ad0"
+      },
+      {
+        "name": "ortc_close_channel",
+        "address": "0x180005b20"
+      },
+      {
+        "name": "ortc_close_conn",
+        "address": "0x180005980"
+      },
+      {
+        "name": "ortc_close_factory",
+        "address": "0x180005910"
+      },
+      {
+        "name": "ortc_create_answer",
+        "address": "0x1800059a0"
+      },
+      {
+        "name": "ortc_create_channel",
+        "address": "0x180005af0"
+      },
+      {
+        "name": "ortc_create_conn",
+        "address": "0x180005920"
+      },
+      {
+        "name": "ortc_create_conn2",
+        "address": "0x180005950"
+      },
+      {
+        "name": "ortc_create_factory",
+        "address": "0x180005900"
+      },
+      {
+        "name": "ortc_create_offer",
+        "address": "0x180005990"
+      },
+      {
+        "name": "ortc_send_channel_message",
+        "address": "0x180005b40"
+      },
+      {
+        "name": "ortc_set_on_channel_message_cb",
+        "address": "0x180005a70"
+      },
+      {
+        "name": "ortc_set_on_channel_state_change_cb",
+        "address": "0x180005a50"
+      },
+      {
+        "name": "ortc_set_on_data_channel_cb",
+        "address": "0x180005a30"
+      },
+      {
+        "name": "ortc_set_on_failure_cb",
+        "address": "0x180005a90"
+      },
+      {
+        "name": "ortc_set_on_ice_candidate_cb",
+        "address": "0x1800059d0"
+      },
+      {
+        "name": "ortc_set_on_ice_connection_change_cb",
+        "address": "0x1800059f0"
+      },
+      {
+        "name": "ortc_set_on_log_cb",
+        "address": "0x1800058f0"
+      },
+      {
+        "name": "ortc_set_on_session_description_cb",
+        "address": "0x1800059b0"
+      },
+      {
+        "name": "ortc_set_on_signaling_change_cb",
+        "address": "0x180005a10"
+      },
+      {
+        "name": "ortc_set_remote_description",
+        "address": "0x180005ab0"
+      }
+    ],
+    "sdp_reader": "0x180001610",
+    "sdp_fields": [
+      "type",
+      "sdp"
+    ],
+    "ice_reader": "0x180001c80",
+    "ice_fields": [
+      "sdpMid",
+      "sdpMLineIndex",
+      "candidate"
+    ],
+    "outer_signaling_recovered": false,
+    "data_channel_label_known": false,
+    "evidence_files": [
+      "craft-rtc-sdp.json",
+      "craft-rtc-candidate.json",
+      "craft-ortc-custom.json"
+    ]
+  },
+  "audio": {
+    "recovered_rtp_type_sequence": "30 16",
+    "rtp_handler": "0x18002c870",
+    "rtp_minimum_payload": 16,
+    "rtp_size_check": "u32(payload+0) + 16 <= payload length",
+    "remaining_header_bytes": "opaque 12 bytes",
+    "local_rtp_listener_id": 21,
+    "listener_id_is_wire_id": false,
+    "rtcp_handler": "0x18002c810",
+    "rtcp_wire_id": "unknown",
+    "sound_info_type_sequence": "30 10",
+    "sound_info_minimum_payload": 20,
+    "pc_system_audio_send_direction_recovered": false,
+    "evidence": [
+      "W23",
+      "W24"
+    ]
+  },
+  "rtun": {
+    "magic_bytes": "72 74 75 6e",
+    "alternative_magic_bytes": "73 74 62 63",
+    "prefix_offset": 4,
+    "prefix_size": 16,
+    "prefix_hex": "6f 72 61 79 2e 72 65 6d 6f 74 65 2e 70 32 70 00",
+    "prefix_text": "oray.remote.p2p\\0",
+    "prefix_is_random_token": false,
+    "length_branches": [
+      36,
+      44,
+      116
+    ],
+    "ipv4_offsets": [
+      20,
+      28,
+      36
+    ],
+    "port_offsets": [
+      24,
+      32,
+      40
+    ],
+    "extended_address_blocks": [
+      44,
+      68,
+      92
+    ],
+    "extended_block_size": 24,
+    "address_byte_order": "branch-dependent stores; receiver ntohl; getter also byte-swaps. No universal encoding claim",
+    "port_byte_order": "direct WORD LE store of internal port value; internal/socket conversion not fully traced",
+    "evidence": [
+      "W17",
+      "W18"
+    ]
+  },
+  "multichannel": {
+    "states": {
+      "0": "forward path",
+      "1": "P2P handshake; queued requests",
+      "2": "counter-coordinated handoff then P2P"
+    },
+    "handshake": {
+      "total_size": 12,
+      "fields": [
+        "u32 LE total size=12",
+        "u32 LE sender forward read bytes",
+        "u32 LE sender forward write bytes"
+      ]
+    },
+    "p2p_disconnect": "reset state to 0",
+    "all_paths_unavailable": "one-time stream disconnect/error notification",
+    "electron_combined_session_stop_traced": false,
+    "evidence": [
+      "W19",
+      "W20",
+      "W21",
+      "W22"
+    ]
+  },
+  "keymap": {
+    "binary": "work/windows/daemon/plugins/sl-control-desktop.dll",
+    "sha256": "a9e03b6de6c9bc0988b041376b19f8287344469825d1b76108214d57160e4982",
+    "official_vk_table": {
+      "start": "0x1803a7a00",
+      "end_exclusive": "0x1803a8250",
+      "stride": 16,
+      "names": 133,
+      "distinct_vks": 125,
+      "entries": [
+        {
+          "entry_address": "0x1803a7a00",
+          "name_address": "0x1803a8480",
+          "name": "BACK",
+          "vk": 8
+        },
+        {
+          "entry_address": "0x1803a7a10",
+          "name_address": "0x1803a8488",
+          "name": "TAB",
+          "vk": 9
+        },
+        {
+          "entry_address": "0x1803a7a20",
+          "name_address": "0x1803a848c",
+          "name": "RETURN",
+          "vk": 13
+        },
+        {
+          "entry_address": "0x1803a7a30",
+          "name_address": "0x1803a8494",
+          "name": "SHIFT",
+          "vk": 16
+        },
+        {
+          "entry_address": "0x1803a7a40",
+          "name_address": "0x1803a84a0",
+          "name": "CONTROL",
+          "vk": 17
+        },
+        {
+          "entry_address": "0x1803a7a50",
+          "name_address": "0x1803a84a8",
+          "name": "CTRL",
+          "vk": 17
+        },
+        {
+          "entry_address": "0x1803a7a60",
+          "name_address": "0x1803a84b0",
+          "name": "MENU",
+          "vk": 18
+        },
+        {
+          "entry_address": "0x1803a7a70",
+          "name_address": "0x1803a84b8",
+          "name": "ALT",
+          "vk": 18
+        },
+        {
+          "entry_address": "0x1803a7a80",
+          "name_address": "0x1803a84bc",
+          "name": "PAUSE",
+          "vk": 19
+        },
+        {
+          "entry_address": "0x1803a7a90",
+          "name_address": "0x1803a84c8",
+          "name": "CAPITAL",
+          "vk": 20
+        },
+        {
+          "entry_address": "0x1803a7aa0",
+          "name_address": "0x1803a84d0",
+          "name": "ESCAPE",
+          "vk": 27
+        },
+        {
+          "entry_address": "0x1803a7ab0",
+          "name_address": "0x1803a84d8",
+          "name": "SPACE",
+          "vk": 32
+        },
+        {
+          "entry_address": "0x1803a7ac0",
+          "name_address": "0x1803a84e0",
+          "name": "PRIOR",
+          "vk": 33
+        },
+        {
+          "entry_address": "0x1803a7ad0",
+          "name_address": "0x1803a84e8",
+          "name": "NEXT",
+          "vk": 34
+        },
+        {
+          "entry_address": "0x1803a7ae0",
+          "name_address": "0x1803a84f0",
+          "name": "END",
+          "vk": 35
+        },
+        {
+          "entry_address": "0x1803a7af0",
+          "name_address": "0x1803a84f4",
+          "name": "HOME",
+          "vk": 36
+        },
+        {
+          "entry_address": "0x1803a7b00",
+          "name_address": "0x1803a84fc",
+          "name": "LEFT",
+          "vk": 37
+        },
+        {
+          "entry_address": "0x1803a7b10",
+          "name_address": "0x1803a8504",
+          "name": "UP",
+          "vk": 38
+        },
+        {
+          "entry_address": "0x1803a7b20",
+          "name_address": "0x1803a8508",
+          "name": "RIGHT",
+          "vk": 39
+        },
+        {
+          "entry_address": "0x1803a7b30",
+          "name_address": "0x1803a8510",
+          "name": "DOWN",
+          "vk": 40
+        },
+        {
+          "entry_address": "0x1803a7b40",
+          "name_address": "0x1803a8518",
+          "name": "SELECT",
+          "vk": 41
+        },
+        {
+          "entry_address": "0x1803a7b50",
+          "name_address": "0x1803a8520",
+          "name": "PRINT",
+          "vk": 42
+        },
+        {
+          "entry_address": "0x1803a7b60",
+          "name_address": "0x1803a8528",
+          "name": "EXECUTE",
+          "vk": 43
+        },
+        {
+          "entry_address": "0x1803a7b70",
+          "name_address": "0x1803a8530",
+          "name": "SNAPSHOT",
+          "vk": 44
+        },
+        {
+          "entry_address": "0x1803a7b80",
+          "name_address": "0x1803a853c",
+          "name": "INSERT",
+          "vk": 45
+        },
+        {
+          "entry_address": "0x1803a7b90",
+          "name_address": "0x18038aa0c",
+          "name": "DELETE",
+          "vk": 46
+        },
+        {
+          "entry_address": "0x1803a7ba0",
+          "name_address": "0x1803a8544",
+          "name": "HELP",
+          "vk": 47
+        },
+        {
+          "entry_address": "0x1803a7bb0",
+          "name_address": "0x180378370",
+          "name": "0",
+          "vk": 48
+        },
+        {
+          "entry_address": "0x1803a7bc0",
+          "name_address": "0x18037836c",
+          "name": "1",
+          "vk": 49
+        },
+        {
+          "entry_address": "0x1803a7bd0",
+          "name_address": "0x1803a854c",
+          "name": "2",
+          "vk": 50
+        },
+        {
+          "entry_address": "0x1803a7be0",
+          "name_address": "0x1803a8550",
+          "name": "3",
+          "vk": 51
+        },
+        {
+          "entry_address": "0x1803a7bf0",
+          "name_address": "0x1803a8554",
+          "name": "4",
+          "vk": 52
+        },
+        {
+          "entry_address": "0x1803a7c00",
+          "name_address": "0x1803a8558",
+          "name": "5",
+          "vk": 53
+        },
+        {
+          "entry_address": "0x1803a7c10",
+          "name_address": "0x1803a855c",
+          "name": "6",
+          "vk": 54
+        },
+        {
+          "entry_address": "0x1803a7c20",
+          "name_address": "0x1803a8560",
+          "name": "7",
+          "vk": 55
+        },
+        {
+          "entry_address": "0x1803a7c30",
+          "name_address": "0x1803a8564",
+          "name": "8",
+          "vk": 56
+        },
+        {
+          "entry_address": "0x1803a7c40",
+          "name_address": "0x1803a8568",
+          "name": "9",
+          "vk": 57
+        },
+        {
+          "entry_address": "0x1803a7c50",
+          "name_address": "0x1803a856c",
+          "name": "A",
+          "vk": 65
+        },
+        {
+          "entry_address": "0x1803a7c60",
+          "name_address": "0x1803a8570",
+          "name": "B",
+          "vk": 66
+        },
+        {
+          "entry_address": "0x1803a7c70",
+          "name_address": "0x1803a8854",
+          "name": "C",
+          "vk": 67
+        },
+        {
+          "entry_address": "0x1803a7c80",
+          "name_address": "0x1803a8574",
+          "name": "D",
+          "vk": 68
+        },
+        {
+          "entry_address": "0x1803a7c90",
+          "name_address": "0x1803a8578",
+          "name": "E",
+          "vk": 69
+        },
+        {
+          "entry_address": "0x1803a7ca0",
+          "name_address": "0x1803a857c",
+          "name": "F",
+          "vk": 70
+        },
+        {
+          "entry_address": "0x1803a7cb0",
+          "name_address": "0x1803a8580",
+          "name": "G",
+          "vk": 71
+        },
+        {
+          "entry_address": "0x1803a7cc0",
+          "name_address": "0x1803a8584",
+          "name": "H",
+          "vk": 72
+        },
+        {
+          "entry_address": "0x1803a7cd0",
+          "name_address": "0x1803a8588",
+          "name": "I",
+          "vk": 73
+        },
+        {
+          "entry_address": "0x1803a7ce0",
+          "name_address": "0x1803a858c",
+          "name": "J",
+          "vk": 74
+        },
+        {
+          "entry_address": "0x1803a7cf0",
+          "name_address": "0x1803a8590",
+          "name": "K",
+          "vk": 75
+        },
+        {
+          "entry_address": "0x1803a7d00",
+          "name_address": "0x1803a8594",
+          "name": "L",
+          "vk": 76
+        },
+        {
+          "entry_address": "0x1803a7d10",
+          "name_address": "0x1803a8598",
+          "name": "M",
+          "vk": 77
+        },
+        {
+          "entry_address": "0x1803a7d20",
+          "name_address": "0x1803a859c",
+          "name": "N",
+          "vk": 78
+        },
+        {
+          "entry_address": "0x1803a7d30",
+          "name_address": "0x1803a85a0",
+          "name": "O",
+          "vk": 79
+        },
+        {
+          "entry_address": "0x1803a7d40",
+          "name_address": "0x1803a85a4",
+          "name": "P",
+          "vk": 80
+        },
+        {
+          "entry_address": "0x1803a7d50",
+          "name_address": "0x1803a85a8",
+          "name": "Q",
+          "vk": 81
+        },
+        {
+          "entry_address": "0x1803a7d60",
+          "name_address": "0x1803a85ac",
+          "name": "R",
+          "vk": 82
+        },
+        {
+          "entry_address": "0x1803a7d70",
+          "name_address": "0x1803a85b0",
+          "name": "S",
+          "vk": 83
+        },
+        {
+          "entry_address": "0x1803a7d80",
+          "name_address": "0x1803a85b4",
+          "name": "T",
+          "vk": 84
+        },
+        {
+          "entry_address": "0x1803a7d90",
+          "name_address": "0x1803a85b8",
+          "name": "U",
+          "vk": 85
+        },
+        {
+          "entry_address": "0x1803a7da0",
+          "name_address": "0x1803a85bc",
+          "name": "V",
+          "vk": 86
+        },
+        {
+          "entry_address": "0x1803a7db0",
+          "name_address": "0x1803a85c0",
+          "name": "W",
+          "vk": 87
+        },
+        {
+          "entry_address": "0x1803a7dc0",
+          "name_address": "0x1803a85c4",
+          "name": "X",
+          "vk": 88
+        },
+        {
+          "entry_address": "0x1803a7dd0",
+          "name_address": "0x1803a85c8",
+          "name": "Y",
+          "vk": 89
+        },
+        {
+          "entry_address": "0x1803a7de0",
+          "name_address": "0x1803a85cc",
+          "name": "Z",
+          "vk": 90
+        },
+        {
+          "entry_address": "0x1803a7df0",
+          "name_address": "0x1803a85d0",
+          "name": "LWIN",
+          "vk": 91
+        },
+        {
+          "entry_address": "0x1803a7e00",
+          "name_address": "0x1803a85d8",
+          "name": "RWIN",
+          "vk": 92
+        },
+        {
+          "entry_address": "0x1803a7e10",
+          "name_address": "0x1803a85e0",
+          "name": "APPS",
+          "vk": 93
+        },
+        {
+          "entry_address": "0x1803a7e20",
+          "name_address": "0x1803a85e8",
+          "name": "SLEEP",
+          "vk": 95
+        },
+        {
+          "entry_address": "0x1803a7e30",
+          "name_address": "0x1803a85f0",
+          "name": "NUMPAD0",
+          "vk": 96
+        },
+        {
+          "entry_address": "0x1803a7e40",
+          "name_address": "0x1803a85f8",
+          "name": "NUMPAD1",
+          "vk": 97
+        },
+        {
+          "entry_address": "0x1803a7e50",
+          "name_address": "0x1803a8600",
+          "name": "NUMPAD2",
+          "vk": 98
+        },
+        {
+          "entry_address": "0x1803a7e60",
+          "name_address": "0x1803a8608",
+          "name": "NUMPAD3",
+          "vk": 99
+        },
+        {
+          "entry_address": "0x1803a7e70",
+          "name_address": "0x1803a8610",
+          "name": "NUMPAD4",
+          "vk": 100
+        },
+        {
+          "entry_address": "0x1803a7e80",
+          "name_address": "0x1803a8618",
+          "name": "NUMPAD5",
+          "vk": 101
+        },
+        {
+          "entry_address": "0x1803a7e90",
+          "name_address": "0x1803a8620",
+          "name": "NUMPAD6",
+          "vk": 102
+        },
+        {
+          "entry_address": "0x1803a7ea0",
+          "name_address": "0x1803a8628",
+          "name": "NUMPAD7",
+          "vk": 103
+        },
+        {
+          "entry_address": "0x1803a7eb0",
+          "name_address": "0x1803a8630",
+          "name": "NUMPAD8",
+          "vk": 104
+        },
+        {
+          "entry_address": "0x1803a7ec0",
+          "name_address": "0x1803a8638",
+          "name": "NUMPAD9",
+          "vk": 105
+        },
+        {
+          "entry_address": "0x1803a7ed0",
+          "name_address": "0x1803a8640",
+          "name": "MULTIPLY",
+          "vk": 106
+        },
+        {
+          "entry_address": "0x1803a7ee0",
+          "name_address": "0x1803a864c",
+          "name": "ADD",
+          "vk": 107
+        },
+        {
+          "entry_address": "0x1803a7ef0",
+          "name_address": "0x1803a8650",
+          "name": "SEPARATOR",
+          "vk": 108
+        },
+        {
+          "entry_address": "0x1803a7f00",
+          "name_address": "0x1803a8660",
+          "name": "SUBTRACT",
+          "vk": 109
+        },
+        {
+          "entry_address": "0x1803a7f10",
+          "name_address": "0x1803a8670",
+          "name": "DECIMAL",
+          "vk": 110
+        },
+        {
+          "entry_address": "0x1803a7f20",
+          "name_address": "0x1803a8678",
+          "name": "DIVIDE",
+          "vk": 111
+        },
+        {
+          "entry_address": "0x1803a7f30",
+          "name_address": "0x1803a8680",
+          "name": "F1",
+          "vk": 112
+        },
+        {
+          "entry_address": "0x1803a7f40",
+          "name_address": "0x1803a8684",
+          "name": "F2",
+          "vk": 113
+        },
+        {
+          "entry_address": "0x1803a7f50",
+          "name_address": "0x1803a8688",
+          "name": "F3",
+          "vk": 114
+        },
+        {
+          "entry_address": "0x1803a7f60",
+          "name_address": "0x1803a868c",
+          "name": "F4",
+          "vk": 115
+        },
+        {
+          "entry_address": "0x1803a7f70",
+          "name_address": "0x1803a8690",
+          "name": "F5",
+          "vk": 116
+        },
+        {
+          "entry_address": "0x1803a7f80",
+          "name_address": "0x1803a8694",
+          "name": "F6",
+          "vk": 117
+        },
+        {
+          "entry_address": "0x1803a7f90",
+          "name_address": "0x1803a8698",
+          "name": "F7",
+          "vk": 118
+        },
+        {
+          "entry_address": "0x1803a7fa0",
+          "name_address": "0x1803a869c",
+          "name": "F8",
+          "vk": 119
+        },
+        {
+          "entry_address": "0x1803a7fb0",
+          "name_address": "0x1803a86a0",
+          "name": "F9",
+          "vk": 120
+        },
+        {
+          "entry_address": "0x1803a7fc0",
+          "name_address": "0x1803a86a4",
+          "name": "F10",
+          "vk": 121
+        },
+        {
+          "entry_address": "0x1803a7fd0",
+          "name_address": "0x1803a86a8",
+          "name": "F11",
+          "vk": 122
+        },
+        {
+          "entry_address": "0x1803a7fe0",
+          "name_address": "0x1803a86ac",
+          "name": "F12",
+          "vk": 123
+        },
+        {
+          "entry_address": "0x1803a7ff0",
+          "name_address": "0x1803a86b0",
+          "name": "F13",
+          "vk": 124
+        },
+        {
+          "entry_address": "0x1803a8000",
+          "name_address": "0x1803a86b4",
+          "name": "F14",
+          "vk": 125
+        },
+        {
+          "entry_address": "0x1803a8010",
+          "name_address": "0x1803a86b8",
+          "name": "F15",
+          "vk": 126
+        },
+        {
+          "entry_address": "0x1803a8020",
+          "name_address": "0x1803a86bc",
+          "name": "F16",
+          "vk": 127
+        },
+        {
+          "entry_address": "0x1803a8030",
+          "name_address": "0x1803a86c0",
+          "name": "F17",
+          "vk": 128
+        },
+        {
+          "entry_address": "0x1803a8040",
+          "name_address": "0x1803a86c4",
+          "name": "F18",
+          "vk": 129
+        },
+        {
+          "entry_address": "0x1803a8050",
+          "name_address": "0x1803a86c8",
+          "name": "F19",
+          "vk": 130
+        },
+        {
+          "entry_address": "0x1803a8060",
+          "name_address": "0x1803a86cc",
+          "name": "F20",
+          "vk": 131
+        },
+        {
+          "entry_address": "0x1803a8070",
+          "name_address": "0x1803a86d0",
+          "name": "F21",
+          "vk": 132
+        },
+        {
+          "entry_address": "0x1803a8080",
+          "name_address": "0x1803a86d4",
+          "name": "F22",
+          "vk": 133
+        },
+        {
+          "entry_address": "0x1803a8090",
+          "name_address": "0x1803a86d8",
+          "name": "F23",
+          "vk": 134
+        },
+        {
+          "entry_address": "0x1803a80a0",
+          "name_address": "0x1803a86dc",
+          "name": "F24",
+          "vk": 135
+        },
+        {
+          "entry_address": "0x1803a80b0",
+          "name_address": "0x1803a86e0",
+          "name": "NUMLOCK",
+          "vk": 144
+        },
+        {
+          "entry_address": "0x1803a80c0",
+          "name_address": "0x1803a86e8",
+          "name": "SCROLL",
+          "vk": 145
+        },
+        {
+          "entry_address": "0x1803a80d0",
+          "name_address": "0x1803a86f0",
+          "name": "LSHIFT",
+          "vk": 160
+        },
+        {
+          "entry_address": "0x1803a80e0",
+          "name_address": "0x1803a86f8",
+          "name": "RSHIFT",
+          "vk": 161
+        },
+        {
+          "entry_address": "0x1803a80f0",
+          "name_address": "0x1803a8700",
+          "name": "LCONTROL",
+          "vk": 162
+        },
+        {
+          "entry_address": "0x1803a8100",
+          "name_address": "0x1803a8710",
+          "name": "RCONTROL",
+          "vk": 163
+        },
+        {
+          "entry_address": "0x1803a8110",
+          "name_address": "0x1803a871c",
+          "name": "LCTRL",
+          "vk": 162
+        },
+        {
+          "entry_address": "0x1803a8120",
+          "name_address": "0x1803a8724",
+          "name": "RCTRL",
+          "vk": 163
+        },
+        {
+          "entry_address": "0x1803a8130",
+          "name_address": "0x1803a872c",
+          "name": "LMENU",
+          "vk": 164
+        },
+        {
+          "entry_address": "0x1803a8140",
+          "name_address": "0x1803a8734",
+          "name": "RMENU",
+          "vk": 165
+        },
+        {
+          "entry_address": "0x1803a8150",
+          "name_address": "0x1803a873c",
+          "name": "LALT",
+          "vk": 164
+        },
+        {
+          "entry_address": "0x1803a8160",
+          "name_address": "0x1803a8744",
+          "name": "RALT",
+          "vk": 165
+        },
+        {
+          "entry_address": "0x1803a8170",
+          "name_address": "0x1803a874c",
+          "name": "OEM_1",
+          "vk": 186
+        },
+        {
+          "entry_address": "0x1803a8180",
+          "name_address": "0x1803a8758",
+          "name": "OEM_PLUS",
+          "vk": 187
+        },
+        {
+          "entry_address": "0x1803a8190",
+          "name_address": "0x1803a8768",
+          "name": "OEM_COMMA",
+          "vk": 188
+        },
+        {
+          "entry_address": "0x1803a81a0",
+          "name_address": "0x1803a8778",
+          "name": "OEM_MINUS",
+          "vk": 189
+        },
+        {
+          "entry_address": "0x1803a81b0",
+          "name_address": "0x1803a8788",
+          "name": "OEM_PERIOD",
+          "vk": 190
+        },
+        {
+          "entry_address": "0x1803a81c0",
+          "name_address": "0x1803a8794",
+          "name": "OEM_2",
+          "vk": 191
+        },
+        {
+          "entry_address": "0x1803a81d0",
+          "name_address": "0x1803a879c",
+          "name": "OEM_3",
+          "vk": 192
+        },
+        {
+          "entry_address": "0x1803a81e0",
+          "name_address": "0x1803a87a4",
+          "name": "OEM_4",
+          "vk": 219
+        },
+        {
+          "entry_address": "0x1803a81f0",
+          "name_address": "0x1803a87ac",
+          "name": "OEM_5",
+          "vk": 220
+        },
+        {
+          "entry_address": "0x1803a8200",
+          "name_address": "0x1803a87b4",
+          "name": "OEM_6",
+          "vk": 221
+        },
+        {
+          "entry_address": "0x1803a8210",
+          "name_address": "0x1803a87bc",
+          "name": "OEM_7",
+          "vk": 222
+        },
+        {
+          "entry_address": "0x1803a8220",
+          "name_address": "0x1803a87c4",
+          "name": "OEM_8",
+          "vk": 223
+        },
+        {
+          "entry_address": "0x1803a8230",
+          "name_address": "0x1803a87cc",
+          "name": "EQUAL",
+          "vk": 187
+        },
+        {
+          "entry_address": "0x1803a8240",
+          "name_address": "0x1803a87d4",
+          "name": "TILDE",
+          "vk": 192
+        }
+      ]
+    },
+    "next_table": "Modifier masks at 0x1803a8250; excluded from VK mappings",
+    "windows_header": {
+      "path": "/usr/x86_64-w64-mingw32/sys-root/mingw/include/winuser.h",
+      "sha256": "3073a031be8f3026474f830451c49eb2c742cb6cceb57ba1e8c661d639ddb7a1"
+    },
+    "linux_header": {
+      "path": "/usr/include/linux/input-event-codes.h",
+      "sha256": "cb5b8c90d09f31bb6ffeb96d430c36c40726514b0f484928b5341358536677cd"
+    },
+    "csv": "reports/protocols/windows-vk-to-linux.csv",
+    "csv_sha256": "9207330b5db7935a52d1e0688c661dfc27c9ca4e57e50105891f79f1947be608",
+    "rows": 256,
+    "candidate_mapped": 139,
+    "validation": "Offline libxkbcommon evdev/pc105/us keymap, NumLock off; no input injection",
+    "rows_with_no_us_keysym": []
+  },
+  "local_environment": {
+    "os": "Fedora 45 KDE",
+    "desktop": "Plasma/KWin 6.8.4 Wayland",
+    "portal_versions": {
+      "RemoteDesktop": 2,
+      "ScreenCast": 6,
+      "Clipboard": 1
+    },
+    "remote_desktop_available_device_types": 7,
+    "connect_to_eis_present": true,
+    "screen": {
+      "physical": [
+        2880,
+        1800
+      ],
+      "logical": [
+        1920,
+        1200
+      ],
+      "scale": 1.5,
+      "refresh_hz": 120
+    },
+    "configured_kde_layout": "us",
+    "system_x11_layout": "cn",
+    "live_layout_dbus_query_succeeded": false,
+    "offline_xkb_validation": {
+      "kind": "offline xkb state only; no compositor or input device access",
+      "rules": "evdev",
+      "model": "pc105",
+      "layout": "us",
+      "checks": [
+        {
+          "name": "A",
+          "evdev": 30,
+          "xkb_keycode": 38,
+          "keysym": "0x61",
+          "keysym_name": "a"
+        },
+        {
+          "name": "C",
+          "evdev": 46,
+          "xkb_keycode": 54,
+          "keysym": "0x63",
+          "keysym_name": "c"
+        },
+        {
+          "name": "L",
+          "evdev": 38,
+          "xkb_keycode": 46,
+          "keysym": "0x6c",
+          "keysym_name": "l"
+        },
+        {
+          "name": "LeftCtrl",
+          "evdev": 29,
+          "xkb_keycode": 37,
+          "keysym": "0xffe3",
+          "keysym_name": "Control_L"
+        },
+        {
+          "name": "RightCtrl",
+          "evdev": 97,
+          "xkb_keycode": 105,
+          "keysym": "0xffe4",
+          "keysym_name": "Control_R"
+        },
+        {
+          "name": "LeftAlt",
+          "evdev": 56,
+          "xkb_keycode": 64,
+          "keysym": "0xffe9",
+          "keysym_name": "Alt_L"
+        },
+        {
+          "name": "RightAlt",
+          "evdev": 100,
+          "xkb_keycode": 108,
+          "keysym": "0xffea",
+          "keysym_name": "Alt_R"
+        },
+        {
+          "name": "LeftMeta",
+          "evdev": 125,
+          "xkb_keycode": 133,
+          "keysym": "0xffeb",
+          "keysym_name": "Super_L"
+        },
+        {
+          "name": "RightMeta",
+          "evdev": 126,
+          "xkb_keycode": 134,
+          "keysym": "0xffec",
+          "keysym_name": "Super_R"
+        },
+        {
+          "name": "F7",
+          "evdev": 65,
+          "xkb_keycode": 73,
+          "keysym": "0xffc4",
+          "keysym_name": "F7"
+        }
+      ],
+      "ctrl_c_state_verified": true,
+      "meta_state_verified": true
+    },
+    "shortcut_snapshot": [
+      {
+        "component": "kwin",
+        "action": "Show Desktop",
+        "keys": [
+          268435524
+        ],
+        "descriptor": [
+          "kwin",
+          "Show Desktop",
+          "KWin",
+          "暂时显示桌面"
+        ],
+        "sequences": [
+          "Meta+D"
+        ]
+      },
+      {
+        "component": "kwin",
+        "action": "Walk Through Windows",
+        "keys": [
+          150994945
+        ],
+        "descriptor": [
+          "kwin",
+          "Walk Through Windows",
+          "KWin",
+          "遍历窗口"
+        ],
+        "sequences": [
+          "Alt+Tab"
+        ]
+      },
+      {
+        "component": "kwin",
+        "action": "Window Close",
+        "keys": [
+          150994995
+        ],
+        "descriptor": [
+          "kwin",
+          "Window Close",
+          "KWin",
+          "关闭窗口"
+        ],
+        "sequences": [
+          "Alt+F4"
+        ]
+      },
+      {
+        "component": "kwin",
+        "action": "Overview",
+        "keys": [],
+        "descriptor": [
+          "kwin",
+          "Overview",
+          "KWin",
+          "显示/隐藏桌面总览"
+        ],
+        "sequences": []
+      },
+      {
+        "component": "ksmserver",
+        "action": "Lock Session",
+        "keys": [
+          268435532
+        ],
+        "descriptor": [
+          "ksmserver",
+          "Lock Session",
+          "会话管理",
+          "锁定会话"
+        ],
+        "sequences": [
+          "Meta+L"
+        ]
+      },
+      {
+        "component": "org.kde.krunner.desktop",
+        "action": "_launch",
+        "keys": [
+          134217760,
+          16777362,
+          150994993
+        ],
+        "descriptor": [
+          "org.kde.krunner.desktop",
+          "_launch",
+          "KRunner",
+          "KRunner"
+        ],
+        "sequences": [
+          "Alt+Space",
+          "Search",
+          "Alt+F2"
+        ]
+      },
+      {
+        "component": "org.kde.dolphin.desktop",
+        "action": "_launch",
+        "keys": [
+          268435525
+        ],
+        "descriptor": [
+          "org.kde.dolphin.desktop",
+          "_launch",
+          "Dolphin 文件管理器",
+          "Dolphin 文件管理器"
+        ],
+        "sequences": [
+          "Meta+E"
+        ]
+      },
+      {
+        "component": "org.kde.plasma-systemmonitor.desktop",
+        "action": "applications",
+        "keys": [
+          117440512
+        ],
+        "descriptor": [
+          "org.kde.plasma-systemmonitor.desktop",
+          "applications",
+          "系统监视器",
+          "打开应用程序页面"
+        ],
+        "sequences": [
+          "Ctrl+Shift+Esc"
+        ]
+      },
+      {
+        "component": "org.kde.plasma-systemmonitor.desktop",
+        "action": "_launch",
+        "keys": [
+          285212672
+        ],
+        "descriptor": [
+          "org.kde.plasma-systemmonitor.desktop",
+          "_launch",
+          "系统监视器",
+          "系统监视器"
+        ],
+        "sequences": [
+          "Meta+Esc"
+        ]
+      }
+    ],
+    "portal_session_requested": false,
+    "input_injected": false
+  },
+  "constructed_examples": [
+    {
+      "name": "Ctrl down",
+      "source": "constructed from static findings; not a captured phone message",
+      "type_sequence": [
+        "1f"
+      ],
+      "length": 12,
+      "hex": "04 00 00 00 1f 00 00 00 11 00 00 00"
+    },
+    {
+      "name": "C down",
+      "source": "constructed from static findings; not a captured phone message",
+      "type_sequence": [
+        "1f"
+      ],
+      "length": 12,
+      "hex": "04 00 00 00 1f 00 00 00 43 00 00 00"
+    },
+    {
+      "name": "C up",
+      "source": "constructed from static findings; not a captured phone message",
+      "type_sequence": [
+        "1f"
+      ],
+      "length": 12,
+      "hex": "04 00 00 00 1f 00 00 00 43 00 01 00"
+    },
+    {
+      "name": "Ctrl up",
+      "source": "constructed from static findings; not a captured phone message",
+      "type_sequence": [
+        "1f"
+      ],
+      "length": 12,
+      "hex": "04 00 00 00 1f 00 00 00 11 00 01 00"
+    },
+    {
+      "name": "UTF-16 text: 中",
+      "source": "constructed from static findings; not a captured phone message",
+      "type_sequence": [
+        "09"
+      ],
+      "length": 14,
+      "hex": "06 00 00 00 09 00 00 00 01 00 00 00 2d 4e"
+    },
+    {
+      "name": "Mouse movement center candidate",
+      "source": "constructed from static findings; not a captured phone message",
+      "type_sequence": [
+        "04"
+      ],
+      "length": 16,
+      "hex": "08 00 00 00 04 00 00 00 01 00 00 00 00 40 00 40"
+    },
+    {
+      "name": "Select ORTC",
+      "source": "constructed from static findings; not a captured phone message",
+      "type_sequence": [
+        "f2",
+        "17"
+      ],
+      "length": 20,
+      "hex": "0c 00 00 00 f2 00 00 00 04 00 00 00 17 00 00 00 01 00 00 00"
+    },
+    {
+      "name": "Select Saddc",
+      "source": "constructed from static findings; not a captured phone message",
+      "type_sequence": [
+        "f2",
+        "17"
+      ],
+      "length": 20,
+      "hex": "0c 00 00 00 f2 00 00 00 04 00 00 00 17 00 00 00 00 00 00 00"
+    },
+    {
+      "name": "Lock states: Num=1 Caps=1 Scroll=1",
+      "source": "constructed from static findings; not a captured phone message",
+      "type_sequence": [
+        "f2",
+        "4a"
+      ],
+      "length": 20,
+      "hex": "0c 00 00 00 f2 00 00 00 04 00 00 00 4a 00 00 00 07 00 00 00"
+    }
+  ],
+  "assembly_evidence": [
+    {
+      "id": "W01",
+      "title": "8-byte header dispatch and innermost length",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x180102480",
+        "0x180102564"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x1801024eb",
+          "bytes": "b808000000",
+          "mnemonic": "mov",
+          "operands": "eax, 8"
+        },
+        {
+          "address": "0x1801024f0",
+          "bytes": "483bd8",
+          "mnemonic": "cmp",
+          "operands": "rbx, rax"
+        },
+        {
+          "address": "0x1801024f3",
+          "bytes": "7217",
+          "mnemonic": "jb",
+          "operands": "0x18010250c"
+        },
+        {
+          "address": "0x1801024f5",
+          "bytes": "0fb64c07fc",
+          "mnemonic": "movzx",
+          "operands": "ecx, byte ptr [rdi + rax - 4]"
+        },
+        {
+          "address": "0x1801024fa",
+          "bytes": "42380c0a",
+          "mnemonic": "cmp",
+          "operands": "byte ptr [rdx + r9], cl"
+        },
+        {
+          "address": "0x1801024fe",
+          "bytes": "750c",
+          "mnemonic": "jne",
+          "operands": "0x18010250c"
+        },
+        {
+          "address": "0x180102500",
+          "bytes": "48ffc2",
+          "mnemonic": "inc",
+          "operands": "rdx"
+        },
+        {
+          "address": "0x180102503",
+          "bytes": "4883c008",
+          "mnemonic": "add",
+          "operands": "rax, 8"
+        },
+        {
+          "address": "0x180102507",
+          "bytes": "493bd0",
+          "mnemonic": "cmp",
+          "operands": "rdx, r8"
+        },
+        {
+          "address": "0x18010250a",
+          "bytes": "72e4",
+          "mnemonic": "jb",
+          "operands": "0x1801024f0"
+        },
+        {
+          "address": "0x180102535",
+          "bytes": "4a8d0cc500000000",
+          "mnemonic": "lea",
+          "operands": "rcx, [r8*8]"
+        },
+        {
+          "address": "0x18010253d",
+          "bytes": "8b5439f8",
+          "mnemonic": "mov",
+          "operands": "edx, dword ptr [rcx + rdi - 8]"
+        },
+        {
+          "address": "0x180102541",
+          "bytes": "4c8d0439",
+          "mnemonic": "lea",
+          "operands": "r8, [rcx + rdi]"
+        },
+        {
+          "address": "0x180102545",
+          "bytes": "488d0411",
+          "mnemonic": "lea",
+          "operands": "rax, [rcx + rdx]"
+        },
+        {
+          "address": "0x180102549",
+          "bytes": "483bc3",
+          "mnemonic": "cmp",
+          "operands": "rax, rbx"
+        },
+        {
+          "address": "0x18010254c",
+          "bytes": "77d0",
+          "mnemonic": "ja",
+          "operands": "0x18010251e"
+        },
+        {
+          "address": "0x18010254e",
+          "bytes": "488b06",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rsi]"
+        },
+        {
+          "address": "0x180102551",
+          "bytes": "448bca",
+          "mnemonic": "mov",
+          "operands": "r9d, edx"
+        },
+        {
+          "address": "0x180102554",
+          "bytes": "418bd2",
+          "mnemonic": "mov",
+          "operands": "edx, r10d"
+        },
+        {
+          "address": "0x180102557",
+          "bytes": "48896c2420",
+          "mnemonic": "mov",
+          "operands": "qword ptr [rsp + 0x20], rbp"
+        },
+        {
+          "address": "0x18010255c",
+          "bytes": "488bce",
+          "mnemonic": "mov",
+          "operands": "rcx, rsi"
+        },
+        {
+          "address": "0x18010255f",
+          "bytes": "ff5010",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x10]"
+        }
+      ]
+    },
+    {
+      "id": "W02",
+      "title": "Input handler receives payload and original buffer",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x180145640",
+        "0x1801456b3"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x180145654",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x180145657",
+          "bytes": "498bf1",
+          "mnemonic": "mov",
+          "operands": "rsi, r9"
+        },
+        {
+          "address": "0x18014565a",
+          "bytes": "4863da",
+          "mnemonic": "movsxd",
+          "operands": "rbx, edx"
+        },
+        {
+          "address": "0x18014565d",
+          "bytes": "498be8",
+          "mnemonic": "mov",
+          "operands": "rbp, r8"
+        },
+        {
+          "address": "0x180145660",
+          "bytes": "488d542430",
+          "mnemonic": "lea",
+          "operands": "rdx, [rsp + 0x30]"
+        },
+        {
+          "address": "0x180145665",
+          "bytes": "488bf9",
+          "mnemonic": "mov",
+          "operands": "rdi, rcx"
+        },
+        {
+          "address": "0x180145668",
+          "bytes": "ff5008",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 8]"
+        },
+        {
+          "address": "0x18014566b",
+          "bytes": "4c8b4c2450",
+          "mnemonic": "mov",
+          "operands": "r9, qword ptr [rsp + 0x50]"
+        },
+        {
+          "address": "0x180145670",
+          "bytes": "4c8bd3",
+          "mnemonic": "mov",
+          "operands": "r10, rbx"
+        },
+        {
+          "address": "0x180145673",
+          "bytes": "49c1e205",
+          "mnemonic": "shl",
+          "operands": "r10, 5"
+        },
+        {
+          "address": "0x180145677",
+          "bytes": "4c8bc6",
+          "mnemonic": "mov",
+          "operands": "r8, rsi"
+        },
+        {
+          "address": "0x18014567a",
+          "bytes": "4c03d0",
+          "mnemonic": "add",
+          "operands": "r10, rax"
+        },
+        {
+          "address": "0x18014567d",
+          "bytes": "488b4708",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rdi + 8]"
+        },
+        {
+          "address": "0x180145681",
+          "bytes": "4963521c",
+          "mnemonic": "movsxd",
+          "operands": "rdx, dword ptr [r10 + 0x1c]"
+        },
+        {
+          "address": "0x180145685",
+          "bytes": "48630c02",
+          "mnemonic": "movsxd",
+          "operands": "rcx, dword ptr [rdx + rax]"
+        },
+        {
+          "address": "0x180145689",
+          "bytes": "49635218",
+          "mnemonic": "movsxd",
+          "operands": "rdx, dword ptr [r10 + 0x18]"
+        },
+        {
+          "address": "0x18014568d",
+          "bytes": "4803cf",
+          "mnemonic": "add",
+          "operands": "rcx, rdi"
+        },
+        {
+          "address": "0x180145690",
+          "bytes": "4883c208",
+          "mnemonic": "add",
+          "operands": "rdx, 8"
+        },
+        {
+          "address": "0x180145694",
+          "bytes": "4803ca",
+          "mnemonic": "add",
+          "operands": "rcx, rdx"
+        },
+        {
+          "address": "0x180145697",
+          "bytes": "488bd5",
+          "mnemonic": "mov",
+          "operands": "rdx, rbp"
+        },
+        {
+          "address": "0x18014569a",
+          "bytes": "41ff5210",
+          "mnemonic": "call",
+          "operands": "qword ptr [r10 + 0x10]"
+        }
+      ]
+    },
+    {
+      "id": "W03",
+      "title": "Key payload minimum length and permitted release",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x180145220",
+        "0x18014527f"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x180145224",
+          "bytes": "4983f804",
+          "mnemonic": "cmp",
+          "operands": "r8, 4"
+        },
+        {
+          "address": "0x180145228",
+          "bytes": "7318",
+          "mnemonic": "jae",
+          "operands": "0x180145242"
+        },
+        {
+          "address": "0x180145242",
+          "bytes": "80b9a900000000",
+          "mnemonic": "cmp",
+          "operands": "byte ptr [rcx + 0xa9], 0"
+        },
+        {
+          "address": "0x180145249",
+          "bytes": "c681a800000001",
+          "mnemonic": "mov",
+          "operands": "byte ptr [rcx + 0xa8], 1"
+        },
+        {
+          "address": "0x180145250",
+          "bytes": "7412",
+          "mnemonic": "je",
+          "operands": "0x180145264"
+        },
+        {
+          "address": "0x180145252",
+          "bytes": "80b9bc00000000",
+          "mnemonic": "cmp",
+          "operands": "byte ptr [rcx + 0xbc], 0"
+        },
+        {
+          "address": "0x180145259",
+          "bytes": "7509",
+          "mnemonic": "jne",
+          "operands": "0x180145264"
+        },
+        {
+          "address": "0x18014525b",
+          "bytes": "80b9ba00000000",
+          "mnemonic": "cmp",
+          "operands": "byte ptr [rcx + 0xba], 0"
+        },
+        {
+          "address": "0x180145262",
+          "bytes": "7407",
+          "mnemonic": "je",
+          "operands": "0x18014526b"
+        },
+        {
+          "address": "0x180145264",
+          "bytes": "66837a0201",
+          "mnemonic": "cmp",
+          "operands": "word ptr [rdx + 2], 1"
+        },
+        {
+          "address": "0x180145269",
+          "bytes": "750d",
+          "mnemonic": "jne",
+          "operands": "0x180145278"
+        },
+        {
+          "address": "0x18014526b",
+          "bytes": "488b4920",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rcx + 0x20]"
+        },
+        {
+          "address": "0x18014526f",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x180145272",
+          "bytes": "ff9098000000",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x98]"
+        }
+      ]
+    },
+    {
+      "id": "W04",
+      "title": "VK toggle flags and key down/up calls",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x18016aed0",
+        "0x18016b2ce"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18016b038",
+          "bytes": "0fb74702",
+          "mnemonic": "movzx",
+          "operands": "eax, word ptr [rdi + 2]"
+        },
+        {
+          "address": "0x18016b03c",
+          "bytes": "b900040000",
+          "mnemonic": "mov",
+          "operands": "ecx, 0x400"
+        },
+        {
+          "address": "0x18016b041",
+          "bytes": "6685c1",
+          "mnemonic": "test",
+          "operands": "cx, ax"
+        },
+        {
+          "address": "0x18016b044",
+          "bytes": "0f84ae000000",
+          "mnemonic": "je",
+          "operands": "0x18016b0f8"
+        },
+        {
+          "address": "0x18016b04a",
+          "bytes": "41bf00020000",
+          "mnemonic": "mov",
+          "operands": "r15d, 0x200"
+        },
+        {
+          "address": "0x18016b050",
+          "bytes": "664185c7",
+          "mnemonic": "test",
+          "operands": "r15w, ax"
+        },
+        {
+          "address": "0x18016b054",
+          "bytes": "4c8d2571832000",
+          "mnemonic": "lea",
+          "operands": "r12, [rip + 0x208371]",
+          "rip_targets": [
+            "0x1803733cc"
+          ]
+        },
+        {
+          "address": "0x18016b21b",
+          "bytes": "488b03",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rbx]"
+        },
+        {
+          "address": "0x18016b21e",
+          "bytes": "440fb607",
+          "mnemonic": "movzx",
+          "operands": "r8d, byte ptr [rdi]"
+        },
+        {
+          "address": "0x18016b222",
+          "bytes": "33d2",
+          "mnemonic": "xor",
+          "operands": "edx, edx"
+        },
+        {
+          "address": "0x18016b224",
+          "bytes": "488bcb",
+          "mnemonic": "mov",
+          "operands": "rcx, rbx"
+        },
+        {
+          "address": "0x18016b227",
+          "bytes": "f6470201",
+          "mnemonic": "test",
+          "operands": "byte ptr [rdi + 2], 1"
+        },
+        {
+          "address": "0x18016b22b",
+          "bytes": "7408",
+          "mnemonic": "je",
+          "operands": "0x18016b235"
+        },
+        {
+          "address": "0x18016b22d",
+          "bytes": "ff90a8000000",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0xa8]"
+        },
+        {
+          "address": "0x18016b233",
+          "bytes": "eb06",
+          "mnemonic": "jmp",
+          "operands": "0x18016b23b"
+        },
+        {
+          "address": "0x18016b235",
+          "bytes": "ff90b0000000",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0xb0]"
+        }
+      ]
+    },
+    {
+      "id": "W05",
+      "title": "Delete with modifiers and Win+L special paths",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x18016aed0",
+        "0x18016b2ce"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18016af82",
+          "bytes": "41bf00800000",
+          "mnemonic": "mov",
+          "operands": "r15d, 0x8000"
+        },
+        {
+          "address": "0x18016af88",
+          "bytes": "3c2e",
+          "mnemonic": "cmp",
+          "operands": "al, 0x2e"
+        },
+        {
+          "address": "0x18016af8a",
+          "bytes": "0f85a8000000",
+          "mnemonic": "jne",
+          "operands": "0x18016b038"
+        },
+        {
+          "address": "0x18016af90",
+          "bytes": "f6470201",
+          "mnemonic": "test",
+          "operands": "byte ptr [rdi + 2], 1"
+        },
+        {
+          "address": "0x18016af94",
+          "bytes": "0f859e000000",
+          "mnemonic": "jne",
+          "operands": "0x18016b038"
+        },
+        {
+          "address": "0x18016af9a",
+          "bytes": "b9a4000000",
+          "mnemonic": "mov",
+          "operands": "ecx, 0xa4"
+        },
+        {
+          "address": "0x18016af9f",
+          "bytes": "ff150b2d1c00",
+          "mnemonic": "call",
+          "operands": "qword ptr [rip + 0x1c2d0b]",
+          "rip_targets": [
+            "0x18032dcb0"
+          ]
+        },
+        {
+          "address": "0x18016afa5",
+          "bytes": "664185c7",
+          "mnemonic": "test",
+          "operands": "r15w, ax"
+        },
+        {
+          "address": "0x18016b103",
+          "bytes": "753a",
+          "mnemonic": "jne",
+          "operands": "0x18016b13f"
+        },
+        {
+          "address": "0x18016b105",
+          "bytes": "a801",
+          "mnemonic": "test",
+          "operands": "al, 1"
+        },
+        {
+          "address": "0x18016b107",
+          "bytes": "7536",
+          "mnemonic": "jne",
+          "operands": "0x18016b13f"
+        },
+        {
+          "address": "0x18016b109",
+          "bytes": "b95b000000",
+          "mnemonic": "mov",
+          "operands": "ecx, 0x5b"
+        },
+        {
+          "address": "0x18016b10e",
+          "bytes": "ff159c2b1c00",
+          "mnemonic": "call",
+          "operands": "qword ptr [rip + 0x1c2b9c]",
+          "rip_targets": [
+            "0x18032dcb0"
+          ]
+        },
+        {
+          "address": "0x18016b114",
+          "bytes": "664185c7",
+          "mnemonic": "test",
+          "operands": "r15w, ax"
+        },
+        {
+          "address": "0x18016b118",
+          "bytes": "7511",
+          "mnemonic": "jne",
+          "operands": "0x18016b12b"
+        },
+        {
+          "address": "0x18016b11a",
+          "bytes": "b95c000000",
+          "mnemonic": "mov",
+          "operands": "ecx, 0x5c"
+        },
+        {
+          "address": "0x18016b11f",
+          "bytes": "ff158b2b1c00",
+          "mnemonic": "call",
+          "operands": "qword ptr [rip + 0x1c2b8b]",
+          "rip_targets": [
+            "0x18032dcb0"
+          ]
+        },
+        {
+          "address": "0x18016b125",
+          "bytes": "664185c7",
+          "mnemonic": "test",
+          "operands": "r15w, ax"
+        },
+        {
+          "address": "0x18016b129",
+          "bytes": "7414",
+          "mnemonic": "je",
+          "operands": "0x18016b13f"
+        },
+        {
+          "address": "0x18016b12b",
+          "bytes": "803f4c",
+          "mnemonic": "cmp",
+          "operands": "byte ptr [rdi], 0x4c"
+        },
+        {
+          "address": "0x18016b12e",
+          "bytes": "0f85c4000000",
+          "mnemonic": "jne",
+          "operands": "0x18016b1f8"
+        },
+        {
+          "address": "0x18016b134",
+          "bytes": "ff152e2b1c00",
+          "mnemonic": "call",
+          "operands": "qword ptr [rip + 0x1c2b2e]",
+          "rip_targets": [
+            "0x18032dc68"
+          ]
+        },
+        {
+          "address": "0x18016b13a",
+          "bytes": "e9fc000000",
+          "mnemonic": "jmp",
+          "operands": "0x18016b23b"
+        }
+      ]
+    },
+    {
+      "id": "W06",
+      "title": "UTF-16 payload length validation",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x180145280",
+        "0x180145317"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x180145280",
+          "bytes": "4883ec28",
+          "mnemonic": "sub",
+          "operands": "rsp, 0x28"
+        },
+        {
+          "address": "0x180145284",
+          "bytes": "4983f804",
+          "mnemonic": "cmp",
+          "operands": "r8, 4"
+        },
+        {
+          "address": "0x180145288",
+          "bytes": "7318",
+          "mnemonic": "jae",
+          "operands": "0x1801452a2"
+        },
+        {
+          "address": "0x18014528a",
+          "bytes": "488d15677d2200",
+          "mnemonic": "lea",
+          "operands": "rdx, [rip + 0x227d67]",
+          "rip_targets": [
+            "0x18036cff8"
+          ]
+        },
+        {
+          "address": "0x180145291",
+          "bytes": "b902000000",
+          "mnemonic": "mov",
+          "operands": "ecx, 2"
+        },
+        {
+          "address": "0x180145296",
+          "bytes": "e8c53afcff",
+          "mnemonic": "call",
+          "operands": "0x180108d60"
+        },
+        {
+          "address": "0x18014529b",
+          "bytes": "b001",
+          "mnemonic": "mov",
+          "operands": "al, 1"
+        },
+        {
+          "address": "0x18014529d",
+          "bytes": "4883c428",
+          "mnemonic": "add",
+          "operands": "rsp, 0x28"
+        },
+        {
+          "address": "0x1801452a1",
+          "bytes": "c3",
+          "mnemonic": "ret",
+          "operands": ""
+        },
+        {
+          "address": "0x1801452a2",
+          "bytes": "80b9a900000000",
+          "mnemonic": "cmp",
+          "operands": "byte ptr [rcx + 0xa9], 0"
+        },
+        {
+          "address": "0x1801452a9",
+          "bytes": "7454",
+          "mnemonic": "je",
+          "operands": "0x1801452ff"
+        },
+        {
+          "address": "0x1801452ab",
+          "bytes": "80b9bc00000000",
+          "mnemonic": "cmp",
+          "operands": "byte ptr [rcx + 0xbc], 0"
+        },
+        {
+          "address": "0x1801452b2",
+          "bytes": "754b",
+          "mnemonic": "jne",
+          "operands": "0x1801452ff"
+        },
+        {
+          "address": "0x1801452b4",
+          "bytes": "80b9ba00000000",
+          "mnemonic": "cmp",
+          "operands": "byte ptr [rcx + 0xba], 0"
+        },
+        {
+          "address": "0x1801452bb",
+          "bytes": "7542",
+          "mnemonic": "jne",
+          "operands": "0x1801452ff"
+        },
+        {
+          "address": "0x1801452bd",
+          "bytes": "c681a800000001",
+          "mnemonic": "mov",
+          "operands": "byte ptr [rcx + 0xa8], 1"
+        },
+        {
+          "address": "0x1801452c4",
+          "bytes": "8b02",
+          "mnemonic": "mov",
+          "operands": "eax, dword ptr [rdx]"
+        },
+        {
+          "address": "0x1801452c6",
+          "bytes": "488d044504000000",
+          "mnemonic": "lea",
+          "operands": "rax, [rax*2 + 4]"
+        },
+        {
+          "address": "0x1801452ce",
+          "bytes": "4c3bc0",
+          "mnemonic": "cmp",
+          "operands": "r8, rax"
+        },
+        {
+          "address": "0x1801452d1",
+          "bytes": "7318",
+          "mnemonic": "jae",
+          "operands": "0x1801452eb"
+        },
+        {
+          "address": "0x1801452d3",
+          "bytes": "488d157e7d2200",
+          "mnemonic": "lea",
+          "operands": "rdx, [rip + 0x227d7e]",
+          "rip_targets": [
+            "0x18036d058"
+          ]
+        },
+        {
+          "address": "0x1801452da",
+          "bytes": "b902000000",
+          "mnemonic": "mov",
+          "operands": "ecx, 2"
+        },
+        {
+          "address": "0x1801452df",
+          "bytes": "e87c3afcff",
+          "mnemonic": "call",
+          "operands": "0x180108d60"
+        },
+        {
+          "address": "0x1801452e4",
+          "bytes": "b001",
+          "mnemonic": "mov",
+          "operands": "al, 1"
+        },
+        {
+          "address": "0x1801452e6",
+          "bytes": "4883c428",
+          "mnemonic": "add",
+          "operands": "rsp, 0x28"
+        },
+        {
+          "address": "0x1801452ea",
+          "bytes": "c3",
+          "mnemonic": "ret",
+          "operands": ""
+        },
+        {
+          "address": "0x1801452eb",
+          "bytes": "488b4920",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rcx + 0x20]"
+        },
+        {
+          "address": "0x1801452ef",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x1801452f2",
+          "bytes": "ff90a0000000",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0xa0]"
+        }
+      ]
+    },
+    {
+      "id": "W07",
+      "title": "Mouse normalization constants and payload coordinates",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x18016b4e0",
+        "0x18016c1c4"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "The referenced floating point constants are included separately below.",
+      "instructions": [
+        {
+          "address": "0x18016b755",
+          "bytes": "be01000000",
+          "mnemonic": "mov",
+          "operands": "esi, 1"
+        },
+        {
+          "address": "0x18016b75a",
+          "bytes": "33c9",
+          "mnemonic": "xor",
+          "operands": "ecx, ecx"
+        },
+        {
+          "address": "0x18016b75c",
+          "bytes": "ff15f6251c00",
+          "mnemonic": "call",
+          "operands": "qword ptr [rip + 0x1c25f6]",
+          "rip_targets": [
+            "0x18032dd58"
+          ]
+        },
+        {
+          "address": "0x18016b762",
+          "bytes": "660f6ed0",
+          "mnemonic": "movd",
+          "operands": "xmm2, eax"
+        },
+        {
+          "address": "0x18016b766",
+          "bytes": "0f5bd2",
+          "mnemonic": "cvtdq2ps",
+          "operands": "xmm2, xmm2"
+        },
+        {
+          "address": "0x18016b769",
+          "bytes": "410fbf86e8000000",
+          "mnemonic": "movsx",
+          "operands": "eax, word ptr [r14 + 0xe8]"
+        },
+        {
+          "address": "0x18016b771",
+          "bytes": "660f6ec0",
+          "mnemonic": "movd",
+          "operands": "xmm0, eax"
+        },
+        {
+          "address": "0x18016b775",
+          "bytes": "0f5bc0",
+          "mnemonic": "cvtdq2ps",
+          "operands": "xmm0, xmm0"
+        },
+        {
+          "address": "0x18016b778",
+          "bytes": "f30f5ed0",
+          "mnemonic": "divss",
+          "operands": "xmm2, xmm0"
+        },
+        {
+          "address": "0x18016b77c",
+          "bytes": "660f6ecf",
+          "mnemonic": "movd",
+          "operands": "xmm1, edi"
+        },
+        {
+          "address": "0x18016b780",
+          "bytes": "0f5bc9",
+          "mnemonic": "cvtdq2ps",
+          "operands": "xmm1, xmm1"
+        },
+        {
+          "address": "0x18016b783",
+          "bytes": "f30f59d1",
+          "mnemonic": "mulss",
+          "operands": "xmm2, xmm1"
+        },
+        {
+          "address": "0x18016b787",
+          "bytes": "f3440f2cea",
+          "mnemonic": "cvttss2si",
+          "operands": "r13d, xmm2"
+        },
+        {
+          "address": "0x18016b78c",
+          "bytes": "8bce",
+          "mnemonic": "mov",
+          "operands": "ecx, esi"
+        },
+        {
+          "address": "0x18016b78e",
+          "bytes": "ff15c4251c00",
+          "mnemonic": "call",
+          "operands": "qword ptr [rip + 0x1c25c4]",
+          "rip_targets": [
+            "0x18032dd58"
+          ]
+        },
+        {
+          "address": "0x18016b794",
+          "bytes": "660f6ed0",
+          "mnemonic": "movd",
+          "operands": "xmm2, eax"
+        },
+        {
+          "address": "0x18016b798",
+          "bytes": "0f5bd2",
+          "mnemonic": "cvtdq2ps",
+          "operands": "xmm2, xmm2"
+        },
+        {
+          "address": "0x18016b79b",
+          "bytes": "410fbf86ea000000",
+          "mnemonic": "movsx",
+          "operands": "eax, word ptr [r14 + 0xea]"
+        },
+        {
+          "address": "0x18016b7a3",
+          "bytes": "660f6ec0",
+          "mnemonic": "movd",
+          "operands": "xmm0, eax"
+        },
+        {
+          "address": "0x18016b7a7",
+          "bytes": "0f5bc0",
+          "mnemonic": "cvtdq2ps",
+          "operands": "xmm0, xmm0"
+        },
+        {
+          "address": "0x18016b7aa",
+          "bytes": "f30f5ed0",
+          "mnemonic": "divss",
+          "operands": "xmm2, xmm0"
+        },
+        {
+          "address": "0x18016b7ae",
+          "bytes": "660f6ecb",
+          "mnemonic": "movd",
+          "operands": "xmm1, ebx"
+        },
+        {
+          "address": "0x18016b7b2",
+          "bytes": "0f5bc9",
+          "mnemonic": "cvtdq2ps",
+          "operands": "xmm1, xmm1"
+        },
+        {
+          "address": "0x18016b7b5",
+          "bytes": "f30f59d1",
+          "mnemonic": "mulss",
+          "operands": "xmm2, xmm1"
+        },
+        {
+          "address": "0x18016b7b9",
+          "bytes": "f30f2cfa",
+          "mnemonic": "cvttss2si",
+          "operands": "edi, xmm2"
+        }
+      ]
+    },
+    {
+      "id": "W08",
+      "title": "Mouse relative-mode packet uses original +16 DWORD",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x180145420",
+        "0x180145494"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18014542a",
+          "bytes": "498b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [r9]"
+        },
+        {
+          "address": "0x18014542d",
+          "bytes": "488bf9",
+          "mnemonic": "mov",
+          "operands": "rdi, rcx"
+        },
+        {
+          "address": "0x180145430",
+          "bytes": "498bc9",
+          "mnemonic": "mov",
+          "operands": "rcx, r9"
+        },
+        {
+          "address": "0x180145433",
+          "bytes": "498bd9",
+          "mnemonic": "mov",
+          "operands": "rbx, r9"
+        },
+        {
+          "address": "0x180145436",
+          "bytes": "ff5020",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x20]"
+        },
+        {
+          "address": "0x180145439",
+          "bytes": "83f814",
+          "mnemonic": "cmp",
+          "operands": "eax, 0x14"
+        },
+        {
+          "address": "0x18014543c",
+          "bytes": "731e",
+          "mnemonic": "jae",
+          "operands": "0x18014545c"
+        },
+        {
+          "address": "0x18014543e",
+          "bytes": "488d15cb7d2200",
+          "mnemonic": "lea",
+          "operands": "rdx, [rip + 0x227dcb]",
+          "rip_targets": [
+            "0x18036d210"
+          ]
+        },
+        {
+          "address": "0x180145445",
+          "bytes": "b904000000",
+          "mnemonic": "mov",
+          "operands": "ecx, 4"
+        },
+        {
+          "address": "0x18014544a",
+          "bytes": "e81139fcff",
+          "mnemonic": "call",
+          "operands": "0x180108d60"
+        },
+        {
+          "address": "0x18014546d",
+          "bytes": "488b03",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rbx]"
+        },
+        {
+          "address": "0x180145470",
+          "bytes": "488bcb",
+          "mnemonic": "mov",
+          "operands": "rcx, rbx"
+        },
+        {
+          "address": "0x180145473",
+          "bytes": "ff5018",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x18]"
+        },
+        {
+          "address": "0x180145476",
+          "bytes": "488b4f20",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rdi + 0x20]"
+        },
+        {
+          "address": "0x18014547a",
+          "bytes": "488bd0",
+          "mnemonic": "mov",
+          "operands": "rdx, rax"
+        },
+        {
+          "address": "0x18014547d",
+          "bytes": "4c8b01",
+          "mnemonic": "mov",
+          "operands": "r8, qword ptr [rcx]"
+        },
+        {
+          "address": "0x180145480",
+          "bytes": "41ff90c0000000",
+          "mnemonic": "call",
+          "operands": "qword ptr [r8 + 0xc0]"
+        }
+      ]
+    },
+    {
+      "id": "W09",
+      "title": "Relative-mode consumer",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x18016c1d0",
+        "0x18016c288"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18016c220",
+          "bytes": "837b1000",
+          "mnemonic": "cmp",
+          "operands": "dword ptr [rbx + 0x10], 0"
+        },
+        {
+          "address": "0x18016c224",
+          "bytes": "0f95c0",
+          "mnemonic": "setne",
+          "operands": "al"
+        },
+        {
+          "address": "0x18016c227",
+          "bytes": "8886b0000000",
+          "mnemonic": "mov",
+          "operands": "byte ptr [rsi + 0xb0], al"
+        }
+      ]
+    },
+    {
+      "id": "W10",
+      "title": "Num/Caps/Scroll Lock sync bits",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x18016d4f0",
+        "0x18016d767"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18016d555",
+          "bytes": "0fb67b10",
+          "mnemonic": "movzx",
+          "operands": "edi, byte ptr [rbx + 0x10]"
+        },
+        {
+          "address": "0x18016d559",
+          "bytes": "4080e701",
+          "mnemonic": "and",
+          "operands": "dil, 1"
+        },
+        {
+          "address": "0x18016d55d",
+          "bytes": "448b7b10",
+          "mnemonic": "mov",
+          "operands": "r15d, dword ptr [rbx + 0x10]"
+        },
+        {
+          "address": "0x18016d561",
+          "bytes": "458be7",
+          "mnemonic": "mov",
+          "operands": "r12d, r15d"
+        },
+        {
+          "address": "0x18016d564",
+          "bytes": "41d1ec",
+          "mnemonic": "shr",
+          "operands": "r12d, 1"
+        },
+        {
+          "address": "0x18016d567",
+          "bytes": "4180e401",
+          "mnemonic": "and",
+          "operands": "r12b, 1"
+        },
+        {
+          "address": "0x18016d56b",
+          "bytes": "41c1ef02",
+          "mnemonic": "shr",
+          "operands": "r15d, 2"
+        },
+        {
+          "address": "0x18016d56f",
+          "bytes": "4180e701",
+          "mnemonic": "and",
+          "operands": "r15b, 1"
+        },
+        {
+          "address": "0x18016d633",
+          "bytes": "33d2",
+          "mnemonic": "xor",
+          "operands": "edx, edx"
+        },
+        {
+          "address": "0x18016d635",
+          "bytes": "41b890000000",
+          "mnemonic": "mov",
+          "operands": "r8d, 0x90"
+        },
+        {
+          "address": "0x18016d63b",
+          "bytes": "488bcb",
+          "mnemonic": "mov",
+          "operands": "rcx, rbx"
+        },
+        {
+          "address": "0x18016d63e",
+          "bytes": "ff90b0000000",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0xb0]"
+        },
+        {
+          "address": "0x18016d644",
+          "bytes": "488b03",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rbx]"
+        },
+        {
+          "address": "0x18016d647",
+          "bytes": "33d2",
+          "mnemonic": "xor",
+          "operands": "edx, edx"
+        },
+        {
+          "address": "0x18016d649",
+          "bytes": "41b890000000",
+          "mnemonic": "mov",
+          "operands": "r8d, 0x90"
+        },
+        {
+          "address": "0x18016d64f",
+          "bytes": "488bcb",
+          "mnemonic": "mov",
+          "operands": "rcx, rbx"
+        },
+        {
+          "address": "0x18016d67f",
+          "bytes": "33d2",
+          "mnemonic": "xor",
+          "operands": "edx, edx"
+        },
+        {
+          "address": "0x18016d681",
+          "bytes": "448d4214",
+          "mnemonic": "lea",
+          "operands": "r8d, [rdx + 0x14]"
+        },
+        {
+          "address": "0x18016d685",
+          "bytes": "488bcb",
+          "mnemonic": "mov",
+          "operands": "rcx, rbx"
+        },
+        {
+          "address": "0x18016d688",
+          "bytes": "ff90b0000000",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0xb0]"
+        },
+        {
+          "address": "0x18016d68e",
+          "bytes": "488b03",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rbx]"
+        },
+        {
+          "address": "0x18016d691",
+          "bytes": "33d2",
+          "mnemonic": "xor",
+          "operands": "edx, edx"
+        },
+        {
+          "address": "0x18016d693",
+          "bytes": "448d4214",
+          "mnemonic": "lea",
+          "operands": "r8d, [rdx + 0x14]"
+        },
+        {
+          "address": "0x18016d697",
+          "bytes": "488bcb",
+          "mnemonic": "mov",
+          "operands": "rcx, rbx"
+        },
+        {
+          "address": "0x18016d6c9",
+          "bytes": "33d2",
+          "mnemonic": "xor",
+          "operands": "edx, edx"
+        },
+        {
+          "address": "0x18016d6cb",
+          "bytes": "41b891000000",
+          "mnemonic": "mov",
+          "operands": "r8d, 0x91"
+        },
+        {
+          "address": "0x18016d6d1",
+          "bytes": "488bcb",
+          "mnemonic": "mov",
+          "operands": "rcx, rbx"
+        },
+        {
+          "address": "0x18016d6d4",
+          "bytes": "ff90b0000000",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0xb0]"
+        },
+        {
+          "address": "0x18016d6da",
+          "bytes": "488b03",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rbx]"
+        },
+        {
+          "address": "0x18016d6dd",
+          "bytes": "33d2",
+          "mnemonic": "xor",
+          "operands": "edx, edx"
+        },
+        {
+          "address": "0x18016d6df",
+          "bytes": "41b891000000",
+          "mnemonic": "mov",
+          "operands": "r8d, 0x91"
+        },
+        {
+          "address": "0x18016d6e5",
+          "bytes": "488bcb",
+          "mnemonic": "mov",
+          "operands": "rcx, rbx"
+        }
+      ]
+    },
+    {
+      "id": "W11",
+      "title": "Media mode payload and selected stream switch",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x18013b4d0",
+        "0x18013b56f"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18013b4d9",
+          "bytes": "4983f804",
+          "mnemonic": "cmp",
+          "operands": "r8, 4"
+        },
+        {
+          "address": "0x18013b4dd",
+          "bytes": "7308",
+          "mnemonic": "jae",
+          "operands": "0x18013b4e7"
+        },
+        {
+          "address": "0x18013b4df",
+          "bytes": "32c0",
+          "mnemonic": "xor",
+          "operands": "al, al"
+        },
+        {
+          "address": "0x18013b4e1",
+          "bytes": "4883c420",
+          "mnemonic": "add",
+          "operands": "rsp, 0x20"
+        },
+        {
+          "address": "0x18013b4e5",
+          "bytes": "5b",
+          "mnemonic": "pop",
+          "operands": "rbx"
+        },
+        {
+          "address": "0x18013b4e6",
+          "bytes": "c3",
+          "mnemonic": "ret",
+          "operands": ""
+        },
+        {
+          "address": "0x18013b4e7",
+          "bytes": "488b8980000000",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rcx + 0x80]"
+        },
+        {
+          "address": "0x18013b4ee",
+          "bytes": "4885c9",
+          "mnemonic": "test",
+          "operands": "rcx, rcx"
+        },
+        {
+          "address": "0x18013b4f1",
+          "bytes": "74ec",
+          "mnemonic": "je",
+          "operands": "0x18013b4df"
+        },
+        {
+          "address": "0x18013b4f3",
+          "bytes": "833a00",
+          "mnemonic": "cmp",
+          "operands": "dword ptr [rdx], 0"
+        },
+        {
+          "address": "0x18013b4f6",
+          "bytes": "743f",
+          "mnemonic": "je",
+          "operands": "0x18013b537"
+        },
+        {
+          "address": "0x18013b4f8",
+          "bytes": "80bb8800000000",
+          "mnemonic": "cmp",
+          "operands": "byte ptr [rbx + 0x88], 0"
+        },
+        {
+          "address": "0x18013b4ff",
+          "bytes": "7566",
+          "mnemonic": "jne",
+          "operands": "0x18013b567"
+        },
+        {
+          "address": "0x18013b501",
+          "bytes": "488b4b78",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rbx + 0x78]"
+        },
+        {
+          "address": "0x18013b505",
+          "bytes": "c6838800000001",
+          "mnemonic": "mov",
+          "operands": "byte ptr [rbx + 0x88], 1"
+        },
+        {
+          "address": "0x18013b50c",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x18013b50f",
+          "bytes": "ff5008",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 8]"
+        },
+        {
+          "address": "0x18013b512",
+          "bytes": "488b8b80000000",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rbx + 0x80]"
+        },
+        {
+          "address": "0x18013b519",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x18013b51c",
+          "bytes": "ff10",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax]"
+        },
+        {
+          "address": "0x18013b537",
+          "bytes": "80bb8800000000",
+          "mnemonic": "cmp",
+          "operands": "byte ptr [rbx + 0x88], 0"
+        },
+        {
+          "address": "0x18013b53e",
+          "bytes": "7427",
+          "mnemonic": "je",
+          "operands": "0x18013b567"
+        },
+        {
+          "address": "0x18013b540",
+          "bytes": "c6838800000000",
+          "mnemonic": "mov",
+          "operands": "byte ptr [rbx + 0x88], 0"
+        },
+        {
+          "address": "0x18013b547",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x18013b54a",
+          "bytes": "ff5008",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 8]"
+        },
+        {
+          "address": "0x18013b54d",
+          "bytes": "488b4b78",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rbx + 0x78]"
+        },
+        {
+          "address": "0x18013b551",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x18013b554",
+          "bytes": "ff10",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax]"
+        }
+      ]
+    },
+    {
+      "id": "W12",
+      "title": "ORTC mode 2 capability and enable condition",
+      "binary": "work/windows/daemon/plugins/sl-control-desktop.dll",
+      "sha256": "a9e03b6de6c9bc0988b041376b19f8287344469825d1b76108214d57160e4982",
+      "function": [
+        "0x1801b1b10",
+        "0x1801b2916"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x1801b1bbc",
+          "bytes": "4183fe02",
+          "mnemonic": "cmp",
+          "operands": "r14d, 2"
+        },
+        {
+          "address": "0x1801b1bc0",
+          "bytes": "7535",
+          "mnemonic": "jne",
+          "operands": "0x1801b1bf7"
+        },
+        {
+          "address": "0x1801b1bc2",
+          "bytes": "f6870405000004",
+          "mnemonic": "test",
+          "operands": "byte ptr [rdi + 0x504], 4"
+        },
+        {
+          "address": "0x1801b1bc9",
+          "bytes": "742c",
+          "mnemonic": "je",
+          "operands": "0x1801b1bf7"
+        },
+        {
+          "address": "0x1801b1bcb",
+          "bytes": "80bf0a07000000",
+          "mnemonic": "cmp",
+          "operands": "byte ptr [rdi + 0x70a], 0"
+        },
+        {
+          "address": "0x1801b1bd2",
+          "bytes": "7423",
+          "mnemonic": "je",
+          "operands": "0x1801b1bf7"
+        },
+        {
+          "address": "0x1801b1bd4",
+          "bytes": "488b4730",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rdi + 0x30]"
+        },
+        {
+          "address": "0x1801b1bd8",
+          "bytes": "48634814",
+          "mnemonic": "movsxd",
+          "operands": "rcx, dword ptr [rax + 0x14]"
+        },
+        {
+          "address": "0x1801b1bdc",
+          "bytes": "4883c130",
+          "mnemonic": "add",
+          "operands": "rcx, 0x30"
+        },
+        {
+          "address": "0x1801b1be0",
+          "bytes": "4803cf",
+          "mnemonic": "add",
+          "operands": "rcx, rdi"
+        },
+        {
+          "address": "0x1801b1be3",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x1801b1be6",
+          "bytes": "450fb6c7",
+          "mnemonic": "movzx",
+          "operands": "r8d, r15b"
+        },
+        {
+          "address": "0x1801b1bea",
+          "bytes": "b201",
+          "mnemonic": "mov",
+          "operands": "dl, 1"
+        },
+        {
+          "address": "0x1801b1bec",
+          "bytes": "ff90b8000000",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0xb8]"
+        },
+        {
+          "address": "0x1801b1bf2",
+          "bytes": "e9f00c0000",
+          "mnemonic": "jmp",
+          "operands": "0x1801b28e7"
+        }
+      ]
+    },
+    {
+      "id": "W13",
+      "title": "IMAGE_INFO construction",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x18013c990",
+        "0x18013ca88"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18013ca2e",
+          "bytes": "c6420c0c",
+          "mnemonic": "mov",
+          "operands": "byte ptr [rdx + 0xc], 0xc"
+        },
+        {
+          "address": "0x18013ca32",
+          "bytes": "c7420814000000",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rdx + 8], 0x14"
+        },
+        {
+          "address": "0x18013ca39",
+          "bytes": "0fb6842490000000",
+          "mnemonic": "movzx",
+          "operands": "eax, byte ptr [rsp + 0x90]"
+        },
+        {
+          "address": "0x18013ca41",
+          "bytes": "884220",
+          "mnemonic": "mov",
+          "operands": "byte ptr [rdx + 0x20], al"
+        },
+        {
+          "address": "0x18013ca44",
+          "bytes": "8b842488000000",
+          "mnemonic": "mov",
+          "operands": "eax, dword ptr [rsp + 0x88]"
+        },
+        {
+          "address": "0x18013ca4b",
+          "bytes": "89421c",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rdx + 0x1c], eax"
+        },
+        {
+          "address": "0x18013ca4e",
+          "bytes": "8b842480000000",
+          "mnemonic": "mov",
+          "operands": "eax, dword ptr [rsp + 0x80]"
+        },
+        {
+          "address": "0x18013ca55",
+          "bytes": "894218",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rdx + 0x18], eax"
+        },
+        {
+          "address": "0x18013ca58",
+          "bytes": "897214",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rdx + 0x14], esi"
+        },
+        {
+          "address": "0x18013ca5b",
+          "bytes": "66896a12",
+          "mnemonic": "mov",
+          "operands": "word ptr [rdx + 0x12], bp"
+        },
+        {
+          "address": "0x18013ca5f",
+          "bytes": "6644897210",
+          "mnemonic": "mov",
+          "operands": "word ptr [rdx + 0x10], r14w"
+        },
+        {
+          "address": "0x18013ca64",
+          "bytes": "488b4c2460",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rsp + 0x60]"
+        },
+        {
+          "address": "0x18013ca69",
+          "bytes": "4885c9",
+          "mnemonic": "test",
+          "operands": "rcx, rcx"
+        },
+        {
+          "address": "0x18013ca6c",
+          "bytes": "7407",
+          "mnemonic": "je",
+          "operands": "0x18013ca75"
+        },
+        {
+          "address": "0x18013ca6e",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x18013ca71",
+          "bytes": "ff5010",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x10]"
+        },
+        {
+          "address": "0x18013ca74",
+          "bytes": "90",
+          "mnemonic": "nop",
+          "operands": ""
+        },
+        {
+          "address": "0x18013ca75",
+          "bytes": "488b5c2468",
+          "mnemonic": "mov",
+          "operands": "rbx, qword ptr [rsp + 0x68]"
+        },
+        {
+          "address": "0x18013ca7a",
+          "bytes": "488b6c2470",
+          "mnemonic": "mov",
+          "operands": "rbp, qword ptr [rsp + 0x70]"
+        },
+        {
+          "address": "0x18013ca7f",
+          "bytes": "4883c440",
+          "mnemonic": "add",
+          "operands": "rsp, 0x40"
+        },
+        {
+          "address": "0x18013ca83",
+          "bytes": "415e",
+          "mnemonic": "pop",
+          "operands": "r14"
+        },
+        {
+          "address": "0x18013ca85",
+          "bytes": "5f",
+          "mnemonic": "pop",
+          "operands": "rdi"
+        },
+        {
+          "address": "0x18013ca86",
+          "bytes": "5e",
+          "mnemonic": "pop",
+          "operands": "rsi"
+        },
+        {
+          "address": "0x18013ca87",
+          "bytes": "c3",
+          "mnemonic": "ret",
+          "operands": ""
+        }
+      ]
+    },
+    {
+      "id": "W14",
+      "title": "Width, height and bpp consumer",
+      "binary": "work/windows/daemon/plugins/sl-control-desktop.dll",
+      "sha256": "a9e03b6de6c9bc0988b041376b19f8287344469825d1b76108214d57160e4982",
+      "function": [
+        "0x1801846e0",
+        "0x180184865"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18018474d",
+          "bytes": "440fb64b20",
+          "mnemonic": "movzx",
+          "operands": "r9d, byte ptr [rbx + 0x20]"
+        },
+        {
+          "address": "0x180184752",
+          "bytes": "440fb74312",
+          "mnemonic": "movzx",
+          "operands": "r8d, word ptr [rbx + 0x12]"
+        },
+        {
+          "address": "0x180184757",
+          "bytes": "0fb75310",
+          "mnemonic": "movzx",
+          "operands": "edx, word ptr [rbx + 0x10]"
+        },
+        {
+          "address": "0x18018475b",
+          "bytes": "8b431c",
+          "mnemonic": "mov",
+          "operands": "eax, dword ptr [rbx + 0x1c]"
+        },
+        {
+          "address": "0x18018475e",
+          "bytes": "89442430",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rsp + 0x30], eax"
+        },
+        {
+          "address": "0x180184762",
+          "bytes": "8b4318",
+          "mnemonic": "mov",
+          "operands": "eax, dword ptr [rbx + 0x18]"
+        },
+        {
+          "address": "0x180184765",
+          "bytes": "89442428",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rsp + 0x28], eax"
+        },
+        {
+          "address": "0x180184769",
+          "bytes": "8b4314",
+          "mnemonic": "mov",
+          "operands": "eax, dword ptr [rbx + 0x14]"
+        },
+        {
+          "address": "0x18018476c",
+          "bytes": "89442420",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rsp + 0x20], eax"
+        },
+        {
+          "address": "0x180184770",
+          "bytes": "41ff5248",
+          "mnemonic": "call",
+          "operands": "qword ptr [r10 + 0x48]"
+        },
+        {
+          "address": "0x180184774",
+          "bytes": "0fb75310",
+          "mnemonic": "movzx",
+          "operands": "edx, word ptr [rbx + 0x10]"
+        },
+        {
+          "address": "0x180184778",
+          "bytes": "899738010000",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rdi + 0x138], edx"
+        },
+        {
+          "address": "0x18018477e",
+          "bytes": "440fb74312",
+          "mnemonic": "movzx",
+          "operands": "r8d, word ptr [rbx + 0x12]"
+        },
+        {
+          "address": "0x180184783",
+          "bytes": "4489873c010000",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rdi + 0x13c], r8d"
+        },
+        {
+          "address": "0x18018478a",
+          "bytes": "0fb64320",
+          "mnemonic": "movzx",
+          "operands": "eax, byte ptr [rbx + 0x20]"
+        }
+      ]
+    },
+    {
+      "id": "W15",
+      "title": "Compressed image view and codec type comparisons",
+      "binary": "work/windows/daemon/plugins/sl-control-desktop.dll",
+      "sha256": "a9e03b6de6c9bc0988b041376b19f8287344469825d1b76108214d57160e4982",
+      "function": [
+        "0x180181420",
+        "0x1801833d7"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x180181504",
+          "bytes": "90",
+          "mnemonic": "nop",
+          "operands": ""
+        },
+        {
+          "address": "0x180181505",
+          "bytes": "488b0b",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rbx]"
+        },
+        {
+          "address": "0x180181508",
+          "bytes": "4885c9",
+          "mnemonic": "test",
+          "operands": "rcx, rcx"
+        },
+        {
+          "address": "0x18018150b",
+          "bytes": "7407",
+          "mnemonic": "je",
+          "operands": "0x180181514"
+        },
+        {
+          "address": "0x18018150d",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x180181510",
+          "bytes": "ff5010",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x10]"
+        },
+        {
+          "address": "0x180181513",
+          "bytes": "90",
+          "mnemonic": "nop",
+          "operands": ""
+        },
+        {
+          "address": "0x180181514",
+          "bytes": "b001",
+          "mnemonic": "mov",
+          "operands": "al, 1"
+        },
+        {
+          "address": "0x180181516",
+          "bytes": "e98a1e0000",
+          "mnemonic": "jmp",
+          "operands": "0x1801833a5"
+        },
+        {
+          "address": "0x18018151b",
+          "bytes": "b938000000",
+          "mnemonic": "mov",
+          "operands": "ecx, 0x38"
+        },
+        {
+          "address": "0x180181520",
+          "bytes": "e8531a1900",
+          "mnemonic": "call",
+          "operands": "0x180312f78"
+        },
+        {
+          "address": "0x180181525",
+          "bytes": "48894510",
+          "mnemonic": "mov",
+          "operands": "qword ptr [rbp + 0x10], rax"
+        },
+        {
+          "address": "0x180181529",
+          "bytes": "4885c0",
+          "mnemonic": "test",
+          "operands": "rax, rax"
+        },
+        {
+          "address": "0x18018152c",
+          "bytes": "741c",
+          "mnemonic": "je",
+          "operands": "0x18018154a"
+        },
+        {
+          "address": "0x1801815a2",
+          "bytes": "410fb64e0c",
+          "mnemonic": "movzx",
+          "operands": "ecx, byte ptr [r14 + 0xc]"
+        },
+        {
+          "address": "0x1801815a7",
+          "bytes": "8d41f7",
+          "mnemonic": "lea",
+          "operands": "eax, [rcx - 9]"
+        },
+        {
+          "address": "0x1801815aa",
+          "bytes": "3c02",
+          "mnemonic": "cmp",
+          "operands": "al, 2"
+        },
+        {
+          "address": "0x1801815ac",
+          "bytes": "0f96442464",
+          "mnemonic": "setbe",
+          "operands": "byte ptr [rsp + 0x64]"
+        },
+        {
+          "address": "0x1801815b1",
+          "bytes": "80f908",
+          "mnemonic": "cmp",
+          "operands": "cl, 8"
+        },
+        {
+          "address": "0x1801815b4",
+          "bytes": "0f8500010000",
+          "mnemonic": "jne",
+          "operands": "0x1801816ba"
+        },
+        {
+          "address": "0x1801816ba",
+          "bytes": "80f902",
+          "mnemonic": "cmp",
+          "operands": "cl, 2"
+        },
+        {
+          "address": "0x1801816bd",
+          "bytes": "0f85fa000000",
+          "mnemonic": "jne",
+          "operands": "0x1801817bd"
+        },
+        {
+          "address": "0x1801817bd",
+          "bytes": "80f909",
+          "mnemonic": "cmp",
+          "operands": "cl, 9"
+        },
+        {
+          "address": "0x1801817c0",
+          "bytes": "0f85cb010000",
+          "mnemonic": "jne",
+          "operands": "0x180181991"
+        },
+        {
+          "address": "0x180181991",
+          "bytes": "80f90a",
+          "mnemonic": "cmp",
+          "operands": "cl, 0xa"
+        },
+        {
+          "address": "0x180181994",
+          "bytes": "0f859c020000",
+          "mnemonic": "jne",
+          "operands": "0x180181c36"
+        },
+        {
+          "address": "0x180181c36",
+          "bytes": "80f90b",
+          "mnemonic": "cmp",
+          "operands": "cl, 0xb"
+        },
+        {
+          "address": "0x180181c39",
+          "bytes": "0f8540170000",
+          "mnemonic": "jne",
+          "operands": "0x18018337f"
+        },
+        {
+          "address": "0x180181c3f",
+          "bytes": "498d9c2488010000",
+          "mnemonic": "lea",
+          "operands": "rbx, [r12 + 0x188]"
+        }
+      ]
+    },
+    {
+      "id": "W16",
+      "title": "H264 body offset +20 SPS parse and extra metadata",
+      "binary": "work/windows/daemon/plugins/sl-control-desktop.dll",
+      "sha256": "a9e03b6de6c9bc0988b041376b19f8287344469825d1b76108214d57160e4982",
+      "function": [
+        "0x180181420",
+        "0x1801833d7"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18018182a",
+          "bytes": "4c8d4c2478",
+          "mnemonic": "lea",
+          "operands": "r9, [rsp + 0x78]"
+        },
+        {
+          "address": "0x18018182f",
+          "bytes": "4c8d442474",
+          "mnemonic": "lea",
+          "operands": "r8, [rsp + 0x74]"
+        },
+        {
+          "address": "0x180181834",
+          "bytes": "488d4b14",
+          "mnemonic": "lea",
+          "operands": "rcx, [rbx + 0x14]"
+        },
+        {
+          "address": "0x180181838",
+          "bytes": "e8f3e00300",
+          "mnemonic": "call",
+          "operands": "0x1801bf930"
+        },
+        {
+          "address": "0x180181956",
+          "bytes": "498b4500",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [r13]"
+        },
+        {
+          "address": "0x18018195a",
+          "bytes": "498bcd",
+          "mnemonic": "mov",
+          "operands": "rcx, r13"
+        },
+        {
+          "address": "0x18018195d",
+          "bytes": "ff5020",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x20]"
+        },
+        {
+          "address": "0x180181960",
+          "bytes": "83f814",
+          "mnemonic": "cmp",
+          "operands": "eax, 0x14"
+        },
+        {
+          "address": "0x180181963",
+          "bytes": "0f82e4060000",
+          "mnemonic": "jb",
+          "operands": "0x18018204d"
+        },
+        {
+          "address": "0x180181969",
+          "bytes": "498b4500",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [r13]"
+        },
+        {
+          "address": "0x18018196d",
+          "bytes": "498bcd",
+          "mnemonic": "mov",
+          "operands": "rcx, r13"
+        },
+        {
+          "address": "0x180181970",
+          "bytes": "ff5018",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x18]"
+        },
+        {
+          "address": "0x180181973",
+          "bytes": "4885c0",
+          "mnemonic": "test",
+          "operands": "rax, rax"
+        },
+        {
+          "address": "0x180181976",
+          "bytes": "0f84d1060000",
+          "mnemonic": "je",
+          "operands": "0x18018204d"
+        },
+        {
+          "address": "0x18018197c",
+          "bytes": "0fb64813",
+          "mnemonic": "movzx",
+          "operands": "ecx, byte ptr [rax + 0x13]"
+        },
+        {
+          "address": "0x180181980",
+          "bytes": "894c2470",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rsp + 0x70], ecx"
+        },
+        {
+          "address": "0x180181984",
+          "bytes": "0fb77810",
+          "mnemonic": "movzx",
+          "operands": "edi, word ptr [rax + 0x10]"
+        },
+        {
+          "address": "0x180181988",
+          "bytes": "897c2460",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rsp + 0x60], edi"
+        }
+      ]
+    },
+    {
+      "id": "W17",
+      "title": "RTUN fixed prefix and address stores",
+      "binary": "work/windows/daemon/plugins/sl-net-p2p.dll",
+      "sha256": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2",
+      "function": [
+        "0x180181ff0",
+        "0x180182741"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x1801823bc",
+          "bytes": "33d2",
+          "mnemonic": "xor",
+          "operands": "edx, edx"
+        },
+        {
+          "address": "0x1801823be",
+          "bytes": "448d4274",
+          "mnemonic": "lea",
+          "operands": "r8d, [rdx + 0x74]"
+        },
+        {
+          "address": "0x1801823c2",
+          "bytes": "488d4d10",
+          "mnemonic": "lea",
+          "operands": "rcx, [rbp + 0x10]"
+        },
+        {
+          "address": "0x1801823c6",
+          "bytes": "e825221d00",
+          "mnemonic": "call",
+          "operands": "0x1803545f0"
+        },
+        {
+          "address": "0x1801823cb",
+          "bytes": "c745107274756e",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rbp + 0x10], 0x6e757472"
+        },
+        {
+          "address": "0x1801823d2",
+          "bytes": "0f1005ef422500",
+          "mnemonic": "movups",
+          "operands": "xmm0, xmmword ptr [rip + 0x2542ef]",
+          "rip_targets": [
+            "0x1803d66c8"
+          ]
+        },
+        {
+          "address": "0x1801823d9",
+          "bytes": "0f114514",
+          "mnemonic": "movups",
+          "operands": "xmmword ptr [rbp + 0x14], xmm0"
+        },
+        {
+          "address": "0x1801823dd",
+          "bytes": "498bce",
+          "mnemonic": "mov",
+          "operands": "rcx, r14"
+        },
+        {
+          "address": "0x1801823e0",
+          "bytes": "41837e2017",
+          "mnemonic": "cmp",
+          "operands": "dword ptr [r14 + 0x20], 0x17"
+        },
+        {
+          "address": "0x1801823e5",
+          "bytes": "0f85aa000000",
+          "mnemonic": "jne",
+          "operands": "0x180182495"
+        },
+        {
+          "address": "0x1801823eb",
+          "bytes": "33db",
+          "mnemonic": "xor",
+          "operands": "ebx, ebx"
+        },
+        {
+          "address": "0x1801823ed",
+          "bytes": "895d24",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rbp + 0x24], ebx"
+        },
+        {
+          "address": "0x1801823f0",
+          "bytes": "e83b8df3ff",
+          "mnemonic": "call",
+          "operands": "0x1800bb130"
+        },
+        {
+          "address": "0x1801823f5",
+          "bytes": "66894528",
+          "mnemonic": "mov",
+          "operands": "word ptr [rbp + 0x28], ax"
+        },
+        {
+          "address": "0x1801823f9",
+          "bytes": "895d2c",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rbp + 0x2c], ebx"
+        },
+        {
+          "address": "0x180182495",
+          "bytes": "e8868cf3ff",
+          "mnemonic": "call",
+          "operands": "0x1800bb120"
+        },
+        {
+          "address": "0x18018249a",
+          "bytes": "894524",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rbp + 0x24], eax"
+        },
+        {
+          "address": "0x18018249d",
+          "bytes": "498bce",
+          "mnemonic": "mov",
+          "operands": "rcx, r14"
+        },
+        {
+          "address": "0x1801824a0",
+          "bytes": "e88b8cf3ff",
+          "mnemonic": "call",
+          "operands": "0x1800bb130"
+        },
+        {
+          "address": "0x1801824a5",
+          "bytes": "66894528",
+          "mnemonic": "mov",
+          "operands": "word ptr [rbp + 0x28], ax"
+        },
+        {
+          "address": "0x1801824a9",
+          "bytes": "488bce",
+          "mnemonic": "mov",
+          "operands": "rcx, rsi"
+        },
+        {
+          "address": "0x1801824ac",
+          "bytes": "e86f8cf3ff",
+          "mnemonic": "call",
+          "operands": "0x1800bb120"
+        },
+        {
+          "address": "0x1801824b1",
+          "bytes": "89452c",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rbp + 0x2c], eax"
+        },
+        {
+          "address": "0x1801824b4",
+          "bytes": "488bce",
+          "mnemonic": "mov",
+          "operands": "rcx, rsi"
+        },
+        {
+          "address": "0x1801824b7",
+          "bytes": "e8748cf3ff",
+          "mnemonic": "call",
+          "operands": "0x1800bb130"
+        },
+        {
+          "address": "0x1801824bc",
+          "bytes": "66894530",
+          "mnemonic": "mov",
+          "operands": "word ptr [rbp + 0x30], ax"
+        }
+      ]
+    },
+    {
+      "id": "W18",
+      "title": "RTUN/STBC magic and packet length checks",
+      "binary": "work/windows/daemon/plugins/sl-net-p2p.dll",
+      "sha256": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2",
+      "function": [
+        "0x1801132d0",
+        "0x180113f63"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x1801135cd",
+          "bytes": "418b06",
+          "mnemonic": "mov",
+          "operands": "eax, dword ptr [r14]"
+        },
+        {
+          "address": "0x1801135d0",
+          "bytes": "3d7274756e",
+          "mnemonic": "cmp",
+          "operands": "eax, 0x6e757472"
+        },
+        {
+          "address": "0x1801135d5",
+          "bytes": "743f",
+          "mnemonic": "je",
+          "operands": "0x180113616"
+        },
+        {
+          "address": "0x1801135d7",
+          "bytes": "3d73746263",
+          "mnemonic": "cmp",
+          "operands": "eax, 0x63627473"
+        },
+        {
+          "address": "0x1801135dc",
+          "bytes": "7438",
+          "mnemonic": "je",
+          "operands": "0x180113616"
+        },
+        {
+          "address": "0x180113616",
+          "bytes": "4183ff24",
+          "mnemonic": "cmp",
+          "operands": "r15d, 0x24"
+        },
+        {
+          "address": "0x18011361a",
+          "bytes": "0f8389000000",
+          "mnemonic": "jae",
+          "operands": "0x1801136a9"
+        },
+        {
+          "address": "0x1801136cd",
+          "bytes": "498bdf",
+          "mnemonic": "mov",
+          "operands": "rbx, r15"
+        },
+        {
+          "address": "0x1801136d0",
+          "bytes": "4983ff24",
+          "mnemonic": "cmp",
+          "operands": "r15, 0x24"
+        },
+        {
+          "address": "0x1801136d4",
+          "bytes": "0f86cf010000",
+          "mnemonic": "jbe",
+          "operands": "0x1801138a9"
+        },
+        {
+          "address": "0x1801136da",
+          "bytes": "41837e1400",
+          "mnemonic": "cmp",
+          "operands": "dword ptr [r14 + 0x14], 0"
+        },
+        {
+          "address": "0x1801136df",
+          "bytes": "7429",
+          "mnemonic": "je",
+          "operands": "0x18011370a"
+        },
+        {
+          "address": "0x1801136e1",
+          "bytes": "418b4e14",
+          "mnemonic": "mov",
+          "operands": "ecx, dword ptr [r14 + 0x14]"
+        },
+        {
+          "address": "0x1801136e5",
+          "bytes": "ff1585d02800",
+          "mnemonic": "call",
+          "operands": "qword ptr [rip + 0x28d085]",
+          "rip_targets": [
+            "0x1803a0770"
+          ]
+        },
+        {
+          "address": "0x1801136eb",
+          "bytes": "8bd0",
+          "mnemonic": "mov",
+          "operands": "edx, eax"
+        },
+        {
+          "address": "0x1801136ed",
+          "bytes": "488d8da0000000",
+          "mnemonic": "lea",
+          "operands": "rcx, [rbp + 0xa0]"
+        },
+        {
+          "address": "0x1801136f4",
+          "bytes": "e85775faff",
+          "mnemonic": "call",
+          "operands": "0x1800bac50"
+        },
+        {
+          "address": "0x1801136f9",
+          "bytes": "410fb75618",
+          "mnemonic": "movzx",
+          "operands": "edx, word ptr [r14 + 0x18]"
+        },
+        {
+          "address": "0x1801136fe",
+          "bytes": "488d8da0000000",
+          "mnemonic": "lea",
+          "operands": "rcx, [rbp + 0xa0]"
+        },
+        {
+          "address": "0x180113734",
+          "bytes": "4883fb74",
+          "mnemonic": "cmp",
+          "operands": "rbx, 0x74"
+        },
+        {
+          "address": "0x180113738",
+          "bytes": "730c",
+          "mnemonic": "jae",
+          "operands": "0x180113746"
+        },
+        {
+          "address": "0x18011373a",
+          "bytes": "4883fb2c",
+          "mnemonic": "cmp",
+          "operands": "rbx, 0x2c"
+        },
+        {
+          "address": "0x18011373e",
+          "bytes": "0f8265010000",
+          "mnemonic": "jb",
+          "operands": "0x1801138a9"
+        },
+        {
+          "address": "0x180113744",
+          "bytes": "eb06",
+          "mnemonic": "jmp",
+          "operands": "0x18011374c"
+        },
+        {
+          "address": "0x180113746",
+          "bytes": "4883fb2c",
+          "mnemonic": "cmp",
+          "operands": "rbx, 0x2c"
+        },
+        {
+          "address": "0x18011374a",
+          "bytes": "7230",
+          "mnemonic": "jb",
+          "operands": "0x18011377c"
+        },
+        {
+          "address": "0x18011377c",
+          "bytes": "4883fb74",
+          "mnemonic": "cmp",
+          "operands": "rbx, 0x74"
+        },
+        {
+          "address": "0x180113780",
+          "bytes": "0f8223010000",
+          "mnemonic": "jb",
+          "operands": "0x1801138a9"
+        },
+        {
+          "address": "0x180113786",
+          "bytes": "41837e1400",
+          "mnemonic": "cmp",
+          "operands": "dword ptr [r14 + 0x14], 0"
+        },
+        {
+          "address": "0x18011378b",
+          "bytes": "755d",
+          "mnemonic": "jne",
+          "operands": "0x1801137ea"
+        },
+        {
+          "address": "0x18011378d",
+          "bytes": "41c7462c17000000",
+          "mnemonic": "mov",
+          "operands": "dword ptr [r14 + 0x2c], 0x17"
+        }
+      ]
+    },
+    {
+      "id": "W19",
+      "title": "12-byte MultiChannel handoff request",
+      "binary": "work/windows/daemon/plugins/sl-net-p2p.dll",
+      "sha256": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2",
+      "function": [
+        "0x18008ff70",
+        "0x1800907b2"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x180090002",
+          "bytes": "c787e001000001000000",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rdi + 0x1e0], 1"
+        },
+        {
+          "address": "0x18009000c",
+          "bytes": "c687a801000001",
+          "mnemonic": "mov",
+          "operands": "byte ptr [rdi + 0x1a8], 1"
+        },
+        {
+          "address": "0x180090013",
+          "bytes": "c745ef0c000000",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rbp - 0x11], 0xc"
+        },
+        {
+          "address": "0x18009001a",
+          "bytes": "8b8730020000",
+          "mnemonic": "mov",
+          "operands": "eax, dword ptr [rdi + 0x230]"
+        },
+        {
+          "address": "0x180090020",
+          "bytes": "8945f3",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rbp - 0xd], eax"
+        },
+        {
+          "address": "0x180090023",
+          "bytes": "8b8734020000",
+          "mnemonic": "mov",
+          "operands": "eax, dword ptr [rdi + 0x234]"
+        },
+        {
+          "address": "0x180090029",
+          "bytes": "8945f7",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rbp - 9], eax"
+        },
+        {
+          "address": "0x18009002c",
+          "bytes": "488b87b0010000",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rdi + 0x1b0]"
+        },
+        {
+          "address": "0x18009005d",
+          "bytes": "488b06",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rsi]"
+        },
+        {
+          "address": "0x180090060",
+          "bytes": "4183c9ff",
+          "mnemonic": "or",
+          "operands": "r9d, 0xffffffff"
+        },
+        {
+          "address": "0x180090064",
+          "bytes": "448d430c",
+          "mnemonic": "lea",
+          "operands": "r8d, [rbx + 0xc]"
+        },
+        {
+          "address": "0x180090068",
+          "bytes": "488bce",
+          "mnemonic": "mov",
+          "operands": "rcx, rsi"
+        },
+        {
+          "address": "0x18009006b",
+          "bytes": "ff10",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax]"
+        },
+        {
+          "address": "0x18009063c",
+          "bytes": "f2410f1006",
+          "mnemonic": "movsd",
+          "operands": "xmm0, qword ptr [r14]"
+        },
+        {
+          "address": "0x180090641",
+          "bytes": "f20f1187e8010000",
+          "mnemonic": "movsd",
+          "operands": "qword ptr [rdi + 0x1e8], xmm0"
+        },
+        {
+          "address": "0x180090649",
+          "bytes": "418b4608",
+          "mnemonic": "mov",
+          "operands": "eax, dword ptr [r14 + 8]"
+        },
+        {
+          "address": "0x18009064d",
+          "bytes": "8987f0010000",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rdi + 0x1f0], eax"
+        }
+      ]
+    },
+    {
+      "id": "W20",
+      "title": "P2P disconnect resets state and dual failure branch",
+      "binary": "work/windows/daemon/plugins/sl-net-p2p.dll",
+      "sha256": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2",
+      "function": [
+        "0x18008ff70",
+        "0x1800907b2"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18009010b",
+          "bytes": "4533ff",
+          "mnemonic": "xor",
+          "operands": "r15d, r15d"
+        },
+        {
+          "address": "0x18009010e",
+          "bytes": "4489bfe0010000",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rdi + 0x1e0], r15d"
+        },
+        {
+          "address": "0x180090115",
+          "bytes": "0f57c0",
+          "mnemonic": "xorps",
+          "operands": "xmm0, xmm0"
+        },
+        {
+          "address": "0x18009019a",
+          "bytes": "488b06",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rsi]"
+        },
+        {
+          "address": "0x18009019d",
+          "bytes": "488bce",
+          "mnemonic": "mov",
+          "operands": "rcx, rsi"
+        },
+        {
+          "address": "0x1800901a0",
+          "bytes": "ff5050",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x50]"
+        },
+        {
+          "address": "0x1800901a3",
+          "bytes": "84c0",
+          "mnemonic": "test",
+          "operands": "al, al"
+        },
+        {
+          "address": "0x1800901a5",
+          "bytes": "745b",
+          "mnemonic": "je",
+          "operands": "0x180090202"
+        },
+        {
+          "address": "0x1800901a7",
+          "bytes": "4885db",
+          "mnemonic": "test",
+          "operands": "rbx, rbx"
+        },
+        {
+          "address": "0x1800901aa",
+          "bytes": "7456",
+          "mnemonic": "je",
+          "operands": "0x180090202"
+        },
+        {
+          "address": "0x1800901ac",
+          "bytes": "488b03",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rbx]"
+        },
+        {
+          "address": "0x1800901af",
+          "bytes": "488bcb",
+          "mnemonic": "mov",
+          "operands": "rcx, rbx"
+        },
+        {
+          "address": "0x1800901b2",
+          "bytes": "ff5048",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x48]"
+        },
+        {
+          "address": "0x1800901b5",
+          "bytes": "84c0",
+          "mnemonic": "test",
+          "operands": "al, al"
+        },
+        {
+          "address": "0x1800901b7",
+          "bytes": "7549",
+          "mnemonic": "jne",
+          "operands": "0x180090202"
+        },
+        {
+          "address": "0x1800901ec",
+          "bytes": "488b5d87",
+          "mnemonic": "mov",
+          "operands": "rbx, qword ptr [rbp - 0x79]"
+        },
+        {
+          "address": "0x1800901f0",
+          "bytes": "488b03",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rbx]"
+        },
+        {
+          "address": "0x1800901f3",
+          "bytes": "418bd5",
+          "mnemonic": "mov",
+          "operands": "edx, r13d"
+        },
+        {
+          "address": "0x1800901f6",
+          "bytes": "488bcb",
+          "mnemonic": "mov",
+          "operands": "rcx, rbx"
+        },
+        {
+          "address": "0x1800901f9",
+          "bytes": "ff5020",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x20]"
+        },
+        {
+          "address": "0x1800901fc",
+          "bytes": "eb04",
+          "mnemonic": "jmp",
+          "operands": "0x180090202"
+        },
+        {
+          "address": "0x1800901fe",
+          "bytes": "488b5d87",
+          "mnemonic": "mov",
+          "operands": "rbx, qword ptr [rbp - 0x79]"
+        },
+        {
+          "address": "0x180090202",
+          "bytes": "44896c2420",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rsp + 0x20], r13d"
+        },
+        {
+          "address": "0x180090207",
+          "bytes": "4d8bce",
+          "mnemonic": "mov",
+          "operands": "r9, r14"
+        },
+        {
+          "address": "0x18009020a",
+          "bytes": "41b801000000",
+          "mnemonic": "mov",
+          "operands": "r8d, 1"
+        },
+        {
+          "address": "0x180090210",
+          "bytes": "488bd6",
+          "mnemonic": "mov",
+          "operands": "rdx, rsi"
+        },
+        {
+          "address": "0x180090213",
+          "bytes": "488bcf",
+          "mnemonic": "mov",
+          "operands": "rcx, rdi"
+        },
+        {
+          "address": "0x180090216",
+          "bytes": "e895060000",
+          "mnemonic": "call",
+          "operands": "0x1800908b0"
+        }
+      ]
+    },
+    {
+      "id": "W21",
+      "title": "MultiChannel final disconnect notification",
+      "binary": "work/windows/daemon/plugins/sl-net-p2p.dll",
+      "sha256": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2",
+      "function": [
+        "0x1800908b0",
+        "0x180090a31"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x1800908f6",
+          "bytes": "4883bf8001000000",
+          "mnemonic": "cmp",
+          "operands": "qword ptr [rdi + 0x180], 0"
+        },
+        {
+          "address": "0x1800908fe",
+          "bytes": "7421",
+          "mnemonic": "je",
+          "operands": "0x180090921"
+        },
+        {
+          "address": "0x180090900",
+          "bytes": "0fb687a6010000",
+          "mnemonic": "movzx",
+          "operands": "eax, byte ptr [rdi + 0x1a6]"
+        },
+        {
+          "address": "0x180090907",
+          "bytes": "84c0",
+          "mnemonic": "test",
+          "operands": "al, al"
+        },
+        {
+          "address": "0x180090909",
+          "bytes": "7411",
+          "mnemonic": "je",
+          "operands": "0x18009091c"
+        },
+        {
+          "address": "0x18009090b",
+          "bytes": "488b8f80010000",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rdi + 0x180]"
+        },
+        {
+          "address": "0x180090912",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x180090915",
+          "bytes": "ff5048",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x48]"
+        },
+        {
+          "address": "0x180090918",
+          "bytes": "84c0",
+          "mnemonic": "test",
+          "operands": "al, al"
+        },
+        {
+          "address": "0x18009091a",
+          "bytes": "742b",
+          "mnemonic": "je",
+          "operands": "0x180090947"
+        },
+        {
+          "address": "0x18009091c",
+          "bytes": "488b5c2470",
+          "mnemonic": "mov",
+          "operands": "rbx, qword ptr [rsp + 0x70]"
+        },
+        {
+          "address": "0x180090921",
+          "bytes": "4883bf6801000000",
+          "mnemonic": "cmp",
+          "operands": "qword ptr [rdi + 0x168], 0"
+        },
+        {
+          "address": "0x180090929",
+          "bytes": "742b",
+          "mnemonic": "je",
+          "operands": "0x180090956"
+        },
+        {
+          "address": "0x18009092b",
+          "bytes": "0fb687a7010000",
+          "mnemonic": "movzx",
+          "operands": "eax, byte ptr [rdi + 0x1a7]"
+        },
+        {
+          "address": "0x180090932",
+          "bytes": "84c0",
+          "mnemonic": "test",
+          "operands": "al, al"
+        },
+        {
+          "address": "0x180090934",
+          "bytes": "741b",
+          "mnemonic": "je",
+          "operands": "0x180090951"
+        },
+        {
+          "address": "0x180090936",
+          "bytes": "488b8f68010000",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rdi + 0x168]"
+        },
+        {
+          "address": "0x18009093d",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x180090940",
+          "bytes": "ff5048",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x48]"
+        },
+        {
+          "address": "0x180090943",
+          "bytes": "84c0",
+          "mnemonic": "test",
+          "operands": "al, al"
+        },
+        {
+          "address": "0x180090945",
+          "bytes": "750a",
+          "mnemonic": "jne",
+          "operands": "0x180090951"
+        },
+        {
+          "address": "0x180090947",
+          "bytes": "488b5c2470",
+          "mnemonic": "mov",
+          "operands": "rbx, qword ptr [rsp + 0x70]"
+        },
+        {
+          "address": "0x18009094c",
+          "bytes": "e9be000000",
+          "mnemonic": "jmp",
+          "operands": "0x180090a0f"
+        },
+        {
+          "address": "0x180090956",
+          "bytes": "c687e401000001",
+          "mnemonic": "mov",
+          "operands": "byte ptr [rdi + 0x1e4], 1"
+        },
+        {
+          "address": "0x18009095d",
+          "bytes": "488b03",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rbx]"
+        },
+        {
+          "address": "0x180090960",
+          "bytes": "488bcb",
+          "mnemonic": "mov",
+          "operands": "rcx, rbx"
+        },
+        {
+          "address": "0x1800909d9",
+          "bytes": "488b07",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rdi]"
+        },
+        {
+          "address": "0x1800909dc",
+          "bytes": "8bd3",
+          "mnemonic": "mov",
+          "operands": "edx, ebx"
+        },
+        {
+          "address": "0x1800909de",
+          "bytes": "488bcf",
+          "mnemonic": "mov",
+          "operands": "rcx, rdi"
+        },
+        {
+          "address": "0x1800909e1",
+          "bytes": "ff90e8000000",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0xe8]"
+        },
+        {
+          "address": "0x1800909e7",
+          "bytes": "488b07",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rdi]"
+        },
+        {
+          "address": "0x1800909ea",
+          "bytes": "488bcf",
+          "mnemonic": "mov",
+          "operands": "rcx, rdi"
+        },
+        {
+          "address": "0x1800909ed",
+          "bytes": "ff9090000000",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x90]"
+        },
+        {
+          "address": "0x1800909f3",
+          "bytes": "4c8b10",
+          "mnemonic": "mov",
+          "operands": "r10, qword ptr [rax]"
+        },
+        {
+          "address": "0x1800909f6",
+          "bytes": "895c2420",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rsp + 0x20], ebx"
+        },
+        {
+          "address": "0x1800909fa",
+          "bytes": "4c8bce",
+          "mnemonic": "mov",
+          "operands": "r9, rsi"
+        },
+        {
+          "address": "0x1800909fd",
+          "bytes": "448bc5",
+          "mnemonic": "mov",
+          "operands": "r8d, ebp"
+        },
+        {
+          "address": "0x180090a00",
+          "bytes": "488bd7",
+          "mnemonic": "mov",
+          "operands": "rdx, rdi"
+        },
+        {
+          "address": "0x180090a03",
+          "bytes": "488bc8",
+          "mnemonic": "mov",
+          "operands": "rcx, rax"
+        },
+        {
+          "address": "0x180090a06",
+          "bytes": "41ff12",
+          "mnemonic": "call",
+          "operands": "qword ptr [r10]"
+        }
+      ]
+    },
+    {
+      "id": "W22",
+      "title": "Transfer counter-dependent read handoff",
+      "binary": "work/windows/daemon/plugins/sl-net-p2p.dll",
+      "sha256": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2",
+      "function": [
+        "0x180090a90",
+        "0x180090dc9"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x180090c30",
+          "bytes": "83f802",
+          "mnemonic": "cmp",
+          "operands": "eax, 2"
+        },
+        {
+          "address": "0x180090c33",
+          "bytes": "0f852f010000",
+          "mnemonic": "jne",
+          "operands": "0x180090d68"
+        },
+        {
+          "address": "0x180090c39",
+          "bytes": "8b8ef8010000",
+          "mnemonic": "mov",
+          "operands": "ecx, dword ptr [rsi + 0x1f8]"
+        },
+        {
+          "address": "0x180090c3f",
+          "bytes": "8b96f0010000",
+          "mnemonic": "mov",
+          "operands": "edx, dword ptr [rsi + 0x1f0]"
+        },
+        {
+          "address": "0x180090c45",
+          "bytes": "8baeb0010000",
+          "mnemonic": "mov",
+          "operands": "ebp, dword ptr [rsi + 0x1b0]"
+        },
+        {
+          "address": "0x180090c4b",
+          "bytes": "8d0411",
+          "mnemonic": "lea",
+          "operands": "eax, [rcx + rdx]"
+        },
+        {
+          "address": "0x180090c4e",
+          "bytes": "3bc5",
+          "mnemonic": "cmp",
+          "operands": "eax, ebp"
+        },
+        {
+          "address": "0x180090c50",
+          "bytes": "0f8396000000",
+          "mnemonic": "jae",
+          "operands": "0x180090cec"
+        },
+        {
+          "address": "0x180090c56",
+          "bytes": "2be9",
+          "mnemonic": "sub",
+          "operands": "ebp, ecx"
+        },
+        {
+          "address": "0x180090c58",
+          "bytes": "2bea",
+          "mnemonic": "sub",
+          "operands": "ebp, edx"
+        },
+        {
+          "address": "0x180090c5a",
+          "bytes": "443bed",
+          "mnemonic": "cmp",
+          "operands": "r13d, ebp"
+        },
+        {
+          "address": "0x180090c5d",
+          "bytes": "410f42ed",
+          "mnemonic": "cmovb",
+          "operands": "ebp, r13d"
+        }
+      ]
+    },
+    {
+      "id": "W23",
+      "title": "SOUND_RTPDATA payload validation",
+      "binary": "work/windows/daemon/plugins/sl-client-audio.dll",
+      "sha256": "4ad58af2ccf52112cd13cbe946f6f195401d417875d49429cdd222bc170537cd",
+      "function": [
+        "0x18002c870",
+        "0x18002c8c1"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18002c870",
+          "bytes": "4883ec28",
+          "mnemonic": "sub",
+          "operands": "rsp, 0x28"
+        },
+        {
+          "address": "0x18002c874",
+          "bytes": "4983f810",
+          "mnemonic": "cmp",
+          "operands": "r8, 0x10"
+        },
+        {
+          "address": "0x18002c878",
+          "bytes": "7318",
+          "mnemonic": "jae",
+          "operands": "0x18002c892"
+        },
+        {
+          "address": "0x18002c87a",
+          "bytes": "488d158f581a00",
+          "mnemonic": "lea",
+          "operands": "rdx, [rip + 0x1a588f]",
+          "rip_targets": [
+            "0x1801d2110"
+          ]
+        },
+        {
+          "address": "0x18002c881",
+          "bytes": "b904000000",
+          "mnemonic": "mov",
+          "operands": "ecx, 4"
+        },
+        {
+          "address": "0x18002c886",
+          "bytes": "e805f9feff",
+          "mnemonic": "call",
+          "operands": "0x18001c190"
+        },
+        {
+          "address": "0x18002c88b",
+          "bytes": "32c0",
+          "mnemonic": "xor",
+          "operands": "al, al"
+        },
+        {
+          "address": "0x18002c88d",
+          "bytes": "4883c428",
+          "mnemonic": "add",
+          "operands": "rsp, 0x28"
+        },
+        {
+          "address": "0x18002c891",
+          "bytes": "c3",
+          "mnemonic": "ret",
+          "operands": ""
+        },
+        {
+          "address": "0x18002c892",
+          "bytes": "8b02",
+          "mnemonic": "mov",
+          "operands": "eax, dword ptr [rdx]"
+        },
+        {
+          "address": "0x18002c894",
+          "bytes": "4883c010",
+          "mnemonic": "add",
+          "operands": "rax, 0x10"
+        },
+        {
+          "address": "0x18002c898",
+          "bytes": "4c3bc0",
+          "mnemonic": "cmp",
+          "operands": "r8, rax"
+        },
+        {
+          "address": "0x18002c89b",
+          "bytes": "72dd",
+          "mnemonic": "jb",
+          "operands": "0x18002c87a"
+        },
+        {
+          "address": "0x18002c89d",
+          "bytes": "488b89e8000000",
+          "mnemonic": "mov",
+          "operands": "rcx, qword ptr [rcx + 0xe8]"
+        },
+        {
+          "address": "0x18002c8a4",
+          "bytes": "4885c9",
+          "mnemonic": "test",
+          "operands": "rcx, rcx"
+        },
+        {
+          "address": "0x18002c8a7",
+          "bytes": "7411",
+          "mnemonic": "je",
+          "operands": "0x18002c8ba"
+        },
+        {
+          "address": "0x18002c8a9",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x18002c8ac",
+          "bytes": "4d8bc8",
+          "mnemonic": "mov",
+          "operands": "r9, r8"
+        },
+        {
+          "address": "0x18002c8af",
+          "bytes": "4c8bc2",
+          "mnemonic": "mov",
+          "operands": "r8, rdx"
+        },
+        {
+          "address": "0x18002c8b2",
+          "bytes": "ba15000000",
+          "mnemonic": "mov",
+          "operands": "edx, 0x15"
+        },
+        {
+          "address": "0x18002c8b7",
+          "bytes": "ff5068",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x68]"
+        },
+        {
+          "address": "0x18002c8ba",
+          "bytes": "b001",
+          "mnemonic": "mov",
+          "operands": "al, 1"
+        },
+        {
+          "address": "0x18002c8bc",
+          "bytes": "4883c428",
+          "mnemonic": "add",
+          "operands": "rsp, 0x28"
+        },
+        {
+          "address": "0x18002c8c0",
+          "bytes": "c3",
+          "mnemonic": "ret",
+          "operands": ""
+        }
+      ]
+    },
+    {
+      "id": "W24",
+      "title": "SOUND_INFO payload minimum",
+      "binary": "work/windows/daemon/plugins/sl-client-audio.dll",
+      "sha256": "4ad58af2ccf52112cd13cbe946f6f195401d417875d49429cdd222bc170537cd",
+      "function": [
+        "0x18002cb10",
+        "0x18002cb91"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "",
+      "instructions": [
+        {
+          "address": "0x18002cb10",
+          "bytes": "48895c2408",
+          "mnemonic": "mov",
+          "operands": "qword ptr [rsp + 8], rbx"
+        },
+        {
+          "address": "0x18002cb15",
+          "bytes": "4889742410",
+          "mnemonic": "mov",
+          "operands": "qword ptr [rsp + 0x10], rsi"
+        },
+        {
+          "address": "0x18002cb1a",
+          "bytes": "57",
+          "mnemonic": "push",
+          "operands": "rdi"
+        },
+        {
+          "address": "0x18002cb1b",
+          "bytes": "4883ec20",
+          "mnemonic": "sub",
+          "operands": "rsp, 0x20"
+        },
+        {
+          "address": "0x18002cb1f",
+          "bytes": "498bd8",
+          "mnemonic": "mov",
+          "operands": "rbx, r8"
+        },
+        {
+          "address": "0x18002cb22",
+          "bytes": "488bf2",
+          "mnemonic": "mov",
+          "operands": "rsi, rdx"
+        },
+        {
+          "address": "0x18002cb25",
+          "bytes": "488bf9",
+          "mnemonic": "mov",
+          "operands": "rdi, rcx"
+        },
+        {
+          "address": "0x18002cb28",
+          "bytes": "4983f814",
+          "mnemonic": "cmp",
+          "operands": "r8, 0x14"
+        },
+        {
+          "address": "0x18002cb2c",
+          "bytes": "7323",
+          "mnemonic": "jae",
+          "operands": "0x18002cb51"
+        },
+        {
+          "address": "0x18002cb2e",
+          "bytes": "488d1513e41900",
+          "mnemonic": "lea",
+          "operands": "rdx, [rip + 0x19e413]",
+          "rip_targets": [
+            "0x1801caf48"
+          ]
+        },
+        {
+          "address": "0x18002cb35",
+          "bytes": "b904000000",
+          "mnemonic": "mov",
+          "operands": "ecx, 4"
+        },
+        {
+          "address": "0x18002cb3a",
+          "bytes": "e851f6feff",
+          "mnemonic": "call",
+          "operands": "0x18001c190"
+        },
+        {
+          "address": "0x18002cb3f",
+          "bytes": "32c0",
+          "mnemonic": "xor",
+          "operands": "al, al"
+        },
+        {
+          "address": "0x18002cb41",
+          "bytes": "488b5c2430",
+          "mnemonic": "mov",
+          "operands": "rbx, qword ptr [rsp + 0x30]"
+        },
+        {
+          "address": "0x18002cb46",
+          "bytes": "488b742438",
+          "mnemonic": "mov",
+          "operands": "rsi, qword ptr [rsp + 0x38]"
+        }
+      ]
+    },
+    {
+      "id": "W25",
+      "title": "Input authorization request and response construction",
+      "binary": "work/windows/daemon/plugins/sl-client-desktop.dll",
+      "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "function": [
+        "0x1801450f0",
+        "0x18014521e"
+      ],
+      "authority": "original-file-bytes",
+      "method": "Capstone assembly checked against the PE bytes; no original code execution",
+      "note": "Consumer authorization rules and response status meaning are not fully recovered.",
+      "instructions": [
+        {
+          "address": "0x180145124",
+          "bytes": "83f818",
+          "mnemonic": "cmp",
+          "operands": "eax, 0x18"
+        },
+        {
+          "address": "0x180145127",
+          "bytes": "7318",
+          "mnemonic": "jae",
+          "operands": "0x180145141"
+        },
+        {
+          "address": "0x180145129",
+          "bytes": "488d15a8802200",
+          "mnemonic": "lea",
+          "operands": "rdx, [rip + 0x2280a8]",
+          "rip_targets": [
+            "0x18036d1d8"
+          ]
+        },
+        {
+          "address": "0x180145130",
+          "bytes": "b904000000",
+          "mnemonic": "mov",
+          "operands": "ecx, 4"
+        },
+        {
+          "address": "0x180145135",
+          "bytes": "e8263cfcff",
+          "mnemonic": "call",
+          "operands": "0x180108d60"
+        },
+        {
+          "address": "0x18014513a",
+          "bytes": "32c0",
+          "mnemonic": "xor",
+          "operands": "al, al"
+        },
+        {
+          "address": "0x18014513c",
+          "bytes": "e9d2000000",
+          "mnemonic": "jmp",
+          "operands": "0x180145213"
+        },
+        {
+          "address": "0x180145199",
+          "bytes": "488b01",
+          "mnemonic": "mov",
+          "operands": "rax, qword ptr [rcx]"
+        },
+        {
+          "address": "0x18014519c",
+          "bytes": "ff5018",
+          "mnemonic": "call",
+          "operands": "qword ptr [rax + 0x18]"
+        },
+        {
+          "address": "0x18014519f",
+          "bytes": "c64004f2",
+          "mnemonic": "mov",
+          "operands": "byte ptr [rax + 4], 0xf2"
+        },
+        {
+          "address": "0x1801451a3",
+          "bytes": "c70010000000",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rax], 0x10"
+        },
+        {
+          "address": "0x1801451a9",
+          "bytes": "c6400c4d",
+          "mnemonic": "mov",
+          "operands": "byte ptr [rax + 0xc], 0x4d"
+        },
+        {
+          "address": "0x1801451ad",
+          "bytes": "c7400808000000",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rax + 8], 8"
+        },
+        {
+          "address": "0x1801451b4",
+          "bytes": "8b4b10",
+          "mnemonic": "mov",
+          "operands": "ecx, dword ptr [rbx + 0x10]"
+        },
+        {
+          "address": "0x1801451b7",
+          "bytes": "894810",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rax + 0x10], ecx"
+        },
+        {
+          "address": "0x1801451ba",
+          "bytes": "c7401400000000",
+          "mnemonic": "mov",
+          "operands": "dword ptr [rax + 0x14], 0"
+        }
+      ]
+    }
+  ],
+  "limitations": [
+    "Builtin decompiler has malformed branches; reviewed facts use raw assembly",
+    "Ghidra is unavailable after an interrupted engine download",
+    "No live Windows/phone session in this research phase",
+    "Protocol IDs are scoped to SDK business objects, not a universal raw-network dispatcher",
+    "ORTC automatic failure fallback and phone mode priority remain unknown",
+    "Codec-specific metadata, audio direction and outer transport/auth framing remain incomplete"
+  ]
+}
