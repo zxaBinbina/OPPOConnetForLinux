@@ -1,4 +1,5 @@
 mod paths;
+mod account;
 mod ble_adv;
 mod cast;
 mod cast_webrtc;
@@ -452,6 +453,7 @@ async fn run_datatrans_server(
                             "help" | "?" => {
                                 info!("Commands: root | ls [path] | recent | get <phone_path> | put <local_path> | notifs | dismiss <id|all> | reply <id> <text> | cast [pkg|stop] | expand [start [1|2]|stop|status] | disconnect | help");
                             }
+                            "account" => {} // handled by the global control subscriber
                             "disconnect" => {
                                 info!("Disconnecting from phone on user request (stopping active casts & closing SCP TCP)");
                                 for (_, srv) in cast_servers.drain() {
@@ -3143,17 +3145,13 @@ fn detect_local_lan_ip() -> Option<String> {
 }
 
 fn read_saved_account_json() -> Option<serde_json::Value> {
-    let raw = std::fs::read_to_string(
-        paths::config_dir().join("account.json"),
-    )
-    .ok()?;
-    serde_json::from_str(&raw).ok()
+    account::read_session()
 }
 
 fn qr_base_url_for_account() -> &'static str {
     if let Some(acc) = read_saved_account_json() {
         let brand = acc.get("brand").and_then(|x| x.as_str()).unwrap_or("");
-        let country = acc.get("country").and_then(|x| x.as_str()).unwrap_or("");
+        let country = acc.get("countryCode").and_then(|x| x.as_str()).unwrap_or("");
         if brand == "OppoChina" || country.eq_ignore_ascii_case("CN") {
             return "https://pc-assistant-cn.allawnfs.com/h5/index.html";
         }
@@ -3241,6 +3239,9 @@ async fn main() -> anyhow::Result<()> {
         })
         .filter(|d| d.len() == 6 && d.chars().all(|c| c.is_ascii_hexdigit()))
         .unwrap_or_else(|| "000000".to_string());
+    if let Err(error) = account::sync() {
+        warn!("Unable to publish local account state: {error}");
+    }
     let qr_payload = qr::LanConnectQr {
         lan_connect: qr::QrInfo {
             addr: format!("{}:{}", local_ip, args.scp_port),
@@ -3459,6 +3460,12 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(async move {
             while let Ok(cmdline) = ctl_rx.recv().await {
                 let trimmed = cmdline.trim();
+                if trimmed == "account sync" {
+                    if let Err(error) = account::sync() {
+                        warn!("Unable to update local account state: {error}");
+                    }
+                    continue;
+                }
                 if trimmed == "connect" || trimmed.starts_with("connect ") {
                     if conn_c.load(Ordering::SeqCst) {
                         info!("Control `connect` ignored: already connected");

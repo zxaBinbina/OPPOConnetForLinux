@@ -49,7 +49,7 @@ def build_login_host_html() -> str:
       function start() {{
         const AccountClient = window.account_web_sdk;
         if (!AccountClient) {{
-          document.getElementById('status').innerText = '登录 SDK 加载失败，请点击右上角“刷新同步”重试。';
+          document.getElementById('status').innerText = '登录组件加载失败，请重新加载后重试。';
           notify(4, 'websdk load fail', 'CN');
           return;
         }}
@@ -65,11 +65,11 @@ def build_login_host_html() -> str:
             callbackUrl: {json.dumps(OFFICIAL_CALLBACK_URL)},
             language: 'zh-CN',
             onSuccess(code, countryCode) {{
-              document.getElementById('status').innerText = '已登录，正在换取便签云同步令牌...';
+              document.getElementById('status').innerText = '已登录，正在完成账号登录...';
               notify(1, String(code || ''), String(countryCode || 'CN'));
             }},
             onCancel() {{
-              document.getElementById('status').innerText = '已取消登录，点击顶部“登录 OPPO 账号”可重新登录。';
+              document.getElementById('status').innerText = '已取消登录，可关闭并重新打开登录页面。';
               notify(2, 'user cancel', 'CN');
             }},
             onCreate() {{
@@ -288,7 +288,25 @@ class AccountSessionStore:
     def is_expired(self, session: dict | None) -> bool:
         if not session or not session.get("token"):
             return True
-        return float(session.get("expirationDate") or 0) <= time.time() + 60
+        try:
+            return float(session.get("expirationDate") or 0) <= time.time() + 60
+        except (TypeError, ValueError):
+            return True
+
+    def public_state(self, session: dict | None) -> dict:
+        logged_in = not self.is_expired(session)
+        user = (session or {}).get("user") or {}
+        if not isinstance(user, dict):
+            user = {}
+        avatar = str(user.get("avatar") or "")
+        return {
+            "logged_in": logged_in,
+            "name": self.display_name(session) if logged_in else "",
+            "avatar": avatar if logged_in and avatar.startswith("https://") else "",
+            "brand": str((session or {}).get("brand") or "") if logged_in else "",
+            "country": str((session or {}).get("countryCode") or "") if logged_in else "",
+            "expired": bool(session) and not logged_in,
+        }
 
     def load_notes_store(self) -> dict:
         try:

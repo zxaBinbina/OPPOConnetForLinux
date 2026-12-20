@@ -19,6 +19,22 @@ from oppo_account import (
 
 
 class OppoAccountTests(unittest.TestCase):
+    def test_public_profile_has_no_credentials_and_expires_with_the_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = AccountSessionStore(Path(directory))
+            session = {"token": "private-token", "expirationDate": 9999999999,
+                       "brand": "Heytap", "countryCode": "CN",
+                       "user": {"userName": "测试账号", "ssoId": "private-id", "avatar": "https://example.com/avatar.png"}}
+            public = store.public_state(session)
+            self.assertTrue(public["logged_in"])
+            self.assertEqual(public["name"], "测试账号")
+            self.assertNotIn("private-token", str(public))
+            self.assertNotIn("private-id", str(public))
+            session["expirationDate"] = "invalid"
+            public = store.public_state(session)
+            self.assertFalse(public["logged_in"])
+            self.assertEqual(public["avatar"], "")
+
     def test_sign_request_matches_official_lowercase_sha256(self):
         ts = 1797695800000
         expected = hashlib.sha256(

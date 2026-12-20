@@ -25,6 +25,8 @@ ApplicationWindow {
     onRequestedDialogChanged: {
         if (requestedDialog === "connect") connectDialog.open()
         else connectDialog.close()
+        if (requestedDialog === "account") accountDialog.open()
+        else accountDialog.close()
     }
     onClosing: function(close) { if (keepInTray) { close.accepted = false; window.hide() } }
 
@@ -220,11 +222,13 @@ ApplicationWindow {
                 quiet: true
                 text: ""
                 contentItem: Rectangle {
-                    width: 20; height: 20; radius: 10; color: "#b6b6b6"
+                    width: 20; height: 20; radius: 10; color: backend.accountLoggedIn ? "#168bff" : "#b6b6b6"
                     anchors.centerIn: parent
-                    OText { anchors.centerIn: parent; text: "●"; font.pixelSize: 12; color: "#eeeeee" }
+                    OText { anchors.centerIn: parent; text: backend.accountLoggedIn ? backend.accountName.slice(0, 1) : "●"; font.pixelSize: 12; color: "white" }
                 }
-                onClicked: window.explain("OPPO 账号", "账号登录与便签云同步仍在移植中，当前可使用扫码连接。")
+                ToolTip.visible: hovered
+                ToolTip.text: backend.accountLoggedIn ? backend.accountName : "登录 OPPO 账号"
+                onClicked: backend.openAccount()
             }
             Row {
                 spacing: 2
@@ -238,6 +242,7 @@ ApplicationWindow {
             anchors.bottomMargin: 12
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 5
+            OButton { implicitWidth: 32; quiet: true; text: "账号"; onClicked: backend.openAccount() }
             OButton { implicitWidth: 32; quiet: true; artwork: officialAssets + "setting.svg"; onClicked: window.setSection("settings") }
             OButton { implicitWidth: 32; quiet: true; artwork: officialAssets + "sidebar_group_expand.svg"; onClicked: window.collapsed = false }
         }
@@ -273,6 +278,43 @@ ApplicationWindow {
         anchors.leftMargin: 30
         anchors.rightMargin: 30
         anchors.bottomMargin: 24
+
+        ColumnLayout {
+            anchors.fill: parent
+            visible: window.section === "account"
+            spacing: 18
+            OText { text: "OPPO 账号"; font.pixelSize: 22; font.weight: Font.DemiBold }
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 220
+                radius: 12
+                color: "white"
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.margins: 24
+                    spacing: 20
+                    Rectangle {
+                        Layout.preferredWidth: 64; Layout.preferredHeight: 64; radius: 32; color: "#e8f3ff"
+                        OText { anchors.centerIn: parent; text: backend.accountLoggedIn ? backend.accountName.slice(0, 1) : "O+"; font.pixelSize: 24; color: "#168bff" }
+                        Image { anchors.fill: parent; source: backend.accountAvatar; visible: source.toString() !== ""; fillMode: Image.PreserveAspectFit }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+                        OText { text: backend.accountBusy ? "正在更新登录状态…" : backend.accountLoggedIn ? backend.accountName : "尚未登录"; font.pixelSize: 18; font.weight: Font.Medium }
+                        OText { text: "客户端与云便签共用此账号。"; color: "#7f7f7f" }
+                        OText { text: backend.accountCountry ? "账号区域：" + backend.accountCountry : "使用 OPPO / 欢太账号登录"; color: "#7f7f7f" }
+                        Row {
+                            spacing: 10
+                            OButton { text: backend.accountLoggedIn ? "切换账号" : "登录账号"; primary: true; enabled: !backend.accountBusy; onClicked: backend.openAccountLogin() }
+                            OButton { text: "打开云便签"; visible: backend.accountLoggedIn; onClicked: window.setSection("notes") }
+                            OButton { text: "退出账号"; visible: backend.accountLoggedIn; enabled: !backend.accountBusy; onClicked: logoutDialog.open() }
+                        }
+                    }
+                }
+            }
+            Item { Layout.fillHeight: true }
+        }
 
         Item {
             anchors.fill: parent
@@ -799,6 +841,42 @@ ApplicationWindow {
     }
 
     Dialog {
+        id: accountDialog
+        anchors.centerIn: parent
+        width: Math.min(window.width - 40, 760)
+        height: Math.min(window.height - 40, 620)
+        modal: true
+        title: "登录 OPPO 账号"
+        footer: Item {
+            implicitHeight: 52
+            OButton { anchors.right: parent.right; anchors.rightMargin: 16; text: "关闭"; onClicked: accountDialog.close() }
+        }
+        background: Rectangle { radius: 14; color: "white" }
+        ColumnLayout {
+            anchors.fill: parent
+            Loader { id: accountLoader; active: accountDialog.opened; source: "AccountLoginPane.qml"; Layout.fillWidth: true; Layout.fillHeight: true }
+            RowLayout {
+                OButton { text: "重新加载"; enabled: !backend.accountBusy; onClicked: { if (accountLoader.item) accountLoader.item.reloadLogin() } }
+                BusyIndicator { running: backend.accountBusy; visible: running; implicitWidth: 28; implicitHeight: 28 }
+                OText { text: backend.accountBusy ? "正在完成账号登录…" : backend.accountMessage; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+            }
+        }
+    }
+    Dialog {
+        id: logoutDialog
+        anchors.centerIn: parent
+        width: 360
+        modal: true
+        title: "退出 OPPO 账号"
+        footer: Row {
+            padding: 12
+            spacing: 10
+            OButton { text: "取消"; onClicked: logoutDialog.close() }
+            OButton { text: "退出账号"; primary: true; onClicked: { backend.logoutAccount(); logoutDialog.close() } }
+        }
+        OText { text: "退出后，云便签需要重新登录。"; width: parent.width; wrapMode: Text.WordWrap }
+    }
+    Dialog {
         id: connectDialog
         anchors.centerIn: parent
         width: 432
@@ -866,6 +944,8 @@ ApplicationWindow {
         function onNavigate(value) { window.section = value }
         function onConnectionChanged() { if (backend.connected && connectDialog.opened) connectDialog.close() }
         function onShowWindow() { window.showNormal(); window.raise(); window.requestActivate() }
+        function onAccountLoginRequested() { accountDialog.open() }
+        function onAccountLoginFinished() { accountDialog.close() }
     }
     MouseArea {
         anchors.right: parent.right; anchors.bottom: parent.bottom; width: 12; height: 12
