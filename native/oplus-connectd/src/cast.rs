@@ -437,6 +437,7 @@ impl OdmfSignalingServer {
         let listener = TcpListener::bind("0.0.0.0:0").await?;
         let port = listener.local_addr()?.port();
         let auth_info = OdmfAuthInfo::generate();
+        crate::cast_webrtc::set_cast_rotation(client_id.max(0) as u32, 0);
         let (reverse_ctrl_tx, _) = broadcast::channel::<Vec<u8>>(256);
         let (video_ready_tx, video_ready_rx) = watch::channel(false);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -885,15 +886,10 @@ async fn handle_odmf_client(
                                 sess.close().await;
                             }
                             break;
-                        } else if s.contains("ROTATION") {
-                            if let Some(msg_str) = v.get("data").and_then(|d| d.get("msg")).and_then(|m| m.as_str()) {
-                                if let Ok(inner) = serde_json::from_str::<serde_json::Value>(msg_str) {
-                                    if let Some(rot) = inner.get("rotation").and_then(|r| r.as_i64()) {
-                                        let path = format!("/tmp/oplus-connect-rotation-{client_id}.flag");
-                                        let _ = std::fs::write(&path, rot.to_string());
-                                        info!("  ODMF ROTATION (cid={client_id}) -> {rot}");
-                                    }
-                                }
+                        } else if let Some(rot) = crate::cast_webrtc::rotation_message(&v) {
+                            if !is_audio {
+                                crate::cast_webrtc::set_cast_rotation(client_id, rot);
+                                info!("  ODMF ROTATION (cid={client_id}) -> {rot}");
                             }
                         } else {
                             info!("  ODMF customBroadcast (audio={is_audio}) full={v}");

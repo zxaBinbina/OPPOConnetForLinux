@@ -108,9 +108,30 @@ class StartupReconnectTests(unittest.TestCase):
         self.controller.setQualityMode("hd")
         with self.listener.accept()[0] as connection:
             self.assertEqual(connection.recv(1024), b"quality hd\n")
+        self.controller.setQualityMode("uhd")
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"quality uhd\n")
+        self.controller.setFrameRate(144)
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"fps 144\n")
+        self.controller.setFrameRate(0)
+        self.assertEqual(self.controller.frameRate, 144)
+        with self.assertRaises(TimeoutError):
+            self.listener.accept()
 
 
 class MirrorCoordinateTests(unittest.TestCase):
+    def test_rotated_touch_coordinates_follow_the_displayed_picture(self):
+        from mirror_viewer import map_widget_to_phone
+        for rotation, display in [(0, (100, 200)), (1, (200, 100)), (2, (100, 200)), (3, (200, 100))]:
+            with self.subTest(rotation=rotation):
+                w, h = display
+                self.assertEqual(map_widget_to_phone(w / 2, h / 2, w, h, 100, 200, rotation), (w // 2, h // 2))
+        self.assertEqual(map_widget_to_phone(0, 0, 200, 100, 100, 200, 1), (0, 0))
+        self.assertEqual(map_widget_to_phone(0, 0, 200, 100, 100, 200, 3), (0, 0))
+        self.assertEqual(map_widget_to_phone(0, 0, 100, 200, 100, 200, 0, 3), (0, 99))
+        self.assertIsNone(map_widget_to_phone(0, 0, 300, 100, 100, 200, 1))
+
     def test_map_widget_to_phone_handles_letterboxing(self):
         from mirror_viewer import map_widget_to_phone
         # 100x200 frame inside 200x200 widget -> draw rect x in [50, 150], y in [0, 200]

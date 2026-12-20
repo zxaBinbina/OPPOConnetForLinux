@@ -13,15 +13,17 @@ import time
 
 import gi
 gi.require_version("Gst", "1.0")
-from gi.repository import Gst
+gi.require_version("GstVideo", "1.0")
+from gi.repository import Gst, GstVideo
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, QRectF
 from PySide6.QtGui import QIcon, QImage, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -46,24 +48,38 @@ KEY_MAP = {
 }
 
 
-def map_widget_to_phone(x: float, y: float, widget_w: int, widget_h: int, frame_w: int, frame_h: int) -> tuple[int, int] | None:
+def map_widget_to_phone(x: float, y: float, widget_w: int, widget_h: int, frame_w: int, frame_h: int, rotation: int = 0, phone_rotation: int | None = None) -> tuple[int, int] | None:
     """Map pointer coordinates inside a letterboxed video widget onto phone pixel coordinates."""
     if widget_w <= 0 or widget_h <= 0 or frame_w <= 0 or frame_h <= 0:
         return None
-    scale = min(widget_w / frame_w, widget_h / frame_h)
-    draw_w = frame_w * scale
-    draw_h = frame_h * scale
+    rotation %= 4
+    display_w, display_h = (frame_h, frame_w) if rotation % 2 else (frame_w, frame_h)
+    scale = min(widget_w / display_w, widget_h / display_h)
+    draw_w = display_w * scale
+    draw_h = display_h * scale
     off_x = (widget_w - draw_w) / 2.0
     off_y = (widget_h - draw_h) / 2.0
     if x < off_x or x > off_x + draw_w or y < off_y or y > off_y + draw_h:
         return None
     px = int(round((x - off_x) / scale))
     py = int(round((y - off_y) / scale))
-    return max(0, min(frame_w - 1, px)), max(0, min(frame_h - 1, py))
+    # ColorOS UIBC expects coordinates in the phone's current display
+    # orientation. Only undo an additional manual viewer rotation.
+    phone_rotation = rotation if phone_rotation is None else phone_rotation % 4
+    relative_rotation = (phone_rotation - rotation) % 4
+    if relative_rotation == 1:
+        px, py = display_h - 1 - py, px
+    elif relative_rotation == 2:
+        px, py = display_w - 1 - px, display_h - 1 - py
+    elif relative_rotation == 3:
+        px, py = py, display_w - 1 - px
+    phone_w, phone_h = (frame_h, frame_w) if phone_rotation % 2 else (frame_w, frame_h)
+    return max(0, min(phone_w - 1, px)), max(0, min(phone_h - 1, py))
 
 
 class MirrorCanvas(QWidget):
     frameReady = Signal(QImage)
+    orientationChanged = Signal(int)
 
     def __init__(self, paths: NativePaths, cid: int = 0, parent=None):
         super().__init__(parent)
@@ -74,9 +90,68 @@ class MirrorCanvas(QWidget):
         self.frame_h = 2712
         self.dragging = False
         self._last_move_ts = 0.0
-        self.setMinimumSize(360, 680)
+        self._last_touch = None
+        self.rotation = 0
+        self.device_rotation = 0
+        self.rotation_offset = 0
+        self.presented_frames = 0
+        self.latest_frame_age_ms = 0.0
+        self._frame_lock = threading.Lock()
+        self._pending_frame = None
+        self.setMinimumSize(240, 240)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.frameReady.connect(self._on_frame)
+        self._frame_timer = QTimer(self)
+        self._frame_timer.setInterval(4)
+        self._frame_timer.timeout.connect(self._present_latest)
+        self._frame_timer.start()
+        self._rotation_timer = QTimer(self)
+        self._rotation_timer.timeout.connect(self._read_rotation)
+        self._rotation_timer.start(100)
+
+    def submit_frame(self, img: QImage):
+        # Called by GStreamer's streaming thread. Keep only the newest decoded
+        # frame; queueing a Qt signal per frame can build seconds of stale images.
+        with self._frame_lock:
+            self._pending_frame = (img, time.monotonic())
+
+    def _present_latest(self):
+        with self._frame_lock:
+            pending, self._pending_frame = self._pending_frame, None
+        if pending is not None:
+            img, received = pending
+            self.latest_frame_age_ms = (time.monotonic() - received) * 1000
+            self._on_frame(img)
+            self.presented_frames += 1
+
+    def _read_rotation(self):
+        try:
+            path = self.paths.runtime / f"oplus-connectd-rotation-{self.cid}.flag"
+            # Compatibility with the running backend before its next restart.
+            if not path.exists():
+                path = Path(f"/tmp/oplus-connect-rotation-{self.cid}.flag")
+            rotation = int(path.read_text().strip()) % 4
+        except (OSError, ValueError):
+            rotation = 0
+        self.device_rotation = rotation
+        self._apply_rotation()
+
+    def _apply_rotation(self):
+        # Android Surface rotation describes the display, so undo it to orient
+        # the portrait encoder's image correctly on the computer.
+        rotation = (-self.device_rotation + self.rotation_offset) % 4
+        if rotation != self.rotation:
+            self.rotation = rotation
+            self.orientationChanged.emit(self.rotation)
+            self.update()
+
+    def rotate_picture(self, quarter_turns: int):
+        self.rotation_offset = (self.rotation_offset + quarter_turns) % 4
+        self._apply_rotation()
+
+    def reset_rotation(self):
+        self.rotation_offset = 0
+        self._apply_rotation()
 
     def _on_frame(self, img: QImage):
         self.image = img
@@ -91,26 +166,37 @@ class MirrorCanvas(QWidget):
             painter.setPen(Qt.GlobalColor.lightGray)
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "等待手机投屏视频流...\n请在手机端确认允许投屏")
             return
-        scaled = self.image.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        x = (self.width() - scaled.width()) // 2
-        y = (self.height() - scaled.height()) // 2
-        painter.drawImage(x, y, scaled)
+        display_w, display_h = (self.frame_h, self.frame_w) if self.rotation % 2 else (self.frame_w, self.frame_h)
+        scale = min(self.width() / display_w, self.height() / display_h)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.translate(self.width() / 2, self.height() / 2)
+        painter.rotate(90 * self.rotation)
+        painter.scale(scale, scale)
+        painter.drawImage(QRectF(-self.frame_w / 2, -self.frame_h / 2, self.frame_w, self.frame_h), self.image)
 
     def _send_touch(self, action: str, pos):
-        mapped = map_widget_to_phone(pos.x(), pos.y(), self.width(), self.height(), self.frame_w, self.frame_h)
-        if not mapped:
-            return
-        px, py = mapped
+        if self.image is None:
+            return False
+        phone_rotation = -self.device_rotation % 4
+        w, h = (self.frame_h, self.frame_w) if phone_rotation % 2 else (self.frame_w, self.frame_h)
+        mapped = map_widget_to_phone(pos.x(), pos.y(), self.width(), self.height(), self.frame_w, self.frame_h, self.rotation, phone_rotation)
+        if mapped is None:
+            if action != "up" or self._last_touch is None:
+                return False
+            px, py, w, h = self._last_touch
+        else:
+            px, py = mapped
         try:
-            send_control(self.paths, f"touch {action} {px} {py} {self.frame_w} {self.frame_h} {self.cid}")
+            send_control(self.paths, f"touch {action} {px} {py} {w} {h} {self.cid}")
+            self._last_touch = None if action == "up" else (px, py, w, h)
+            return True
         except OSError:
-            pass
+            return False
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self.dragging = True
             self.setFocus()
-            self._send_touch("down", event.position())
+            self.dragging = self._send_touch("down", event.position())
         elif event.button() == Qt.MouseButton.RightButton:
             try:
                 send_control(self.paths, f"key 4 0 tap {self.cid}")
@@ -136,19 +222,21 @@ class MirrorCanvas(QWidget):
         mapped = map_widget_to_phone(
             event.position().x(), event.position().y(),
             self.width(), self.height(), self.frame_w, self.frame_h,
+            self.rotation, -self.device_rotation % 4,
         )
         if not mapped:
             return
         px, py = mapped
-        step = int(self.frame_h * 0.12)
+        w, h = (self.frame_h, self.frame_w) if self.device_rotation % 2 else (self.frame_w, self.frame_h)
+        step = int(h * 0.12)
         dy = step if delta > 0 else -step
-        y1 = max(20, min(self.frame_h - 20, py))
-        y2 = max(20, min(self.frame_h - 20, py + dy))
+        y1 = max(20, min(h - 20, py))
+        y2 = max(20, min(h - 20, py + dy))
         ym = (y1 + y2) // 2
         try:
-            send_control(self.paths, f"touch down {px} {y1} {self.frame_w} {self.frame_h} {self.cid}")
-            send_control(self.paths, f"touch move {px} {ym} {self.frame_w} {self.frame_h} {self.cid}")
-            send_control(self.paths, f"touch up {px} {y2} {self.frame_w} {self.frame_h} {self.cid}")
+            send_control(self.paths, f"touch down {px} {y1} {w} {h} {self.cid}")
+            send_control(self.paths, f"touch move {px} {ym} {w} {h} {self.cid}")
+            send_control(self.paths, f"touch up {px} {y2} {w} {h} {self.cid}")
         except OSError:
             pass
 
@@ -173,6 +261,10 @@ class H264SocketDecoder:
         self.stop_event = threading.Event()
         self.pipeline = None
         self.thread: threading.Thread | None = None
+        self.decoded_frames = 0
+        self.recoveries = 0
+        self.queue_bytes = 0
+        self.queue_ms = 0.0
 
     def start(self):
         Gst.init(None)
@@ -186,9 +278,11 @@ class H264SocketDecoder:
 
     def _build_pipeline(self):
         desc = (
-            "appsrc name=src is-live=true format=time block=false ! "
-            "h264parse ! avdec_h264 ! videoconvert ! "
-            "video/x-raw,format=RGB ! appsink name=sink emit-signals=true sync=false drop=true max-buffers=2"
+            "appsrc name=src is-live=true format=time do-timestamp=true block=false ! "
+            "h264parse ! avdec_h264 max-threads=4 thread-type=slice ! "
+            "queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
+            "videoconvert ! video/x-raw,format=BGRx ! "
+            "appsink name=sink emit-signals=true sync=false drop=true max-buffers=1"
         )
         pipeline = Gst.parse_launch(desc)
         appsrc = pipeline.get_by_name("src")
@@ -199,15 +293,14 @@ class H264SocketDecoder:
             if sample is None:
                 return Gst.FlowReturn.OK
             caps = sample.get_caps()
-            struct = caps.get_structure(0)
-            w = struct.get_value("width")
-            h = struct.get_value("height")
+            video_info = GstVideo.VideoInfo.new_from_caps(caps)
+            w, h = video_info.width, video_info.height
             buf = sample.get_buffer()
             ok, map_info = buf.map(Gst.MapFlags.READ)
             if ok:
                 try:
-                    raw = bytes(map_info.data)
-                    img = QImage(raw, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+                    img = QImage(map_info.data, w, h, video_info.stride[0], QImage.Format.Format_RGB32).copy()
+                    self.decoded_frames += 1
                     self.on_frame(img)
                 finally:
                     buf.unmap(map_info)
@@ -244,6 +337,14 @@ class H264SocketDecoder:
                         break
                     gst_buf = Gst.Buffer.new_wrapped(chunk)
                     appsrc.emit("push-buffer", gst_buf)
+                    self.queue_bytes = appsrc.get_property("current-level-bytes")
+                    self.queue_ms = appsrc.get_property("current-level-time") / Gst.MSECOND
+                    if self.queue_ms > 750 or self.queue_bytes > 4 * 1024 * 1024:
+                        # Reconnect at a fresh keyframe instead of playing an
+                        # ever-growing backlog or dropping arbitrary H.264 bytes.
+                        self.recoveries += 1
+                        self.on_status("正在恢复实时画面...")
+                        break
             except OSError:
                 pass
             finally:
@@ -269,6 +370,7 @@ class MirrorWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(icon_path)))
 
         self.canvas = MirrorCanvas(paths, cid, self)
+        self.canvas.orientationChanged.connect(self._resize_for_rotation)
         self.status_label = QLabel("正在连接投屏流...", self)
         self.status_label.setStyleSheet("color: #666; font-size: 12px;")
         self.statusChanged.connect(self.status_label.setText)
@@ -293,6 +395,13 @@ class MirrorWindow(QMainWindow):
             )
             btn.clicked.connect(lambda _=False, c=cmd: self._send_cmd(c))
             row.addWidget(btn)
+        rotate_button = QPushButton("旋转", bar)
+        rotate_menu = QMenu(rotate_button)
+        rotate_menu.addAction("顺时针旋转 90°", lambda: self.canvas.rotate_picture(1))
+        rotate_menu.addAction("逆时针旋转 90°", lambda: self.canvas.rotate_picture(-1))
+        rotate_menu.addAction("恢复自动旋转", self.canvas.reset_rotation)
+        rotate_button.setMenu(rotate_menu)
+        row.addWidget(rotate_button)
 
         container = QWidget(self)
         layout = QVBoxLayout(container)
@@ -310,10 +419,14 @@ class MirrorWindow(QMainWindow):
         sock_name = "oplus-connectd-video.sock" if cid == 0 else f"oplus-connectd-video-{cid}.sock"
         self.decoder = H264SocketDecoder(
             paths.runtime / sock_name,
-            self.canvas.frameReady.emit,
+            self.canvas.submit_frame,
             self.statusChanged.emit,
         )
         self.decoder.start()
+
+    def _resize_for_rotation(self, rotation):
+        if not self.isMaximized() and not self.isFullScreen():
+            self.resize(900, 500) if rotation % 2 else self.resize(420, 820)
 
     def _send_cmd(self, cmd: str):
         try:
@@ -336,6 +449,8 @@ def main():
     parser = argparse.ArgumentParser(description="OPPO 互联手机投屏查看窗口")
     parser.add_argument("--cid", type=int, default=0)
     parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--metrics", type=Path)
+    parser.add_argument("--screenshot", type=Path)
     args = parser.parse_args()
 
     paths = NativePaths.default()
@@ -344,8 +459,33 @@ def main():
     app.setApplicationName("oppo-connect-mirror")
     window = MirrorWindow(paths, cid=args.cid)
     window.show()
+    app.aboutToQuit.connect(window.decoder.stop)
     signal.signal(signal.SIGTERM, lambda *_: app.quit())
     signal.signal(signal.SIGINT, lambda *_: app.quit())
+
+    if args.metrics:
+        previous = [time.monotonic(), 0, 0]
+        def record_metrics():
+            now = time.monotonic()
+            elapsed = now - previous[0]
+            metrics = {
+                "decoded_fps": round((window.decoder.decoded_frames - previous[1]) / elapsed, 1),
+                "presented_fps": round((window.canvas.presented_frames - previous[2]) / elapsed, 1),
+                "frame_size": [window.canvas.frame_w, window.canvas.frame_h],
+                "rotation": window.canvas.rotation,
+                "decoded_queue_bytes": window.decoder.queue_bytes,
+                "decoded_queue_ms": round(window.decoder.queue_ms, 1),
+                "presentation_age_ms": round(window.canvas.latest_frame_age_ms, 1),
+                "recoveries": window.decoder.recoveries,
+            }
+            args.metrics.write_text(json.dumps(metrics, ensure_ascii=False, indent=2))
+            if args.screenshot:
+                window.grab().save(str(args.screenshot))
+            print(json.dumps(metrics), flush=True)
+            previous[:] = [now, window.decoder.decoded_frames, window.canvas.presented_frames]
+        metrics_timer = QTimer(window)
+        metrics_timer.timeout.connect(record_metrics)
+        metrics_timer.start(5000)
 
     if args.smoke_test:
         def finish():

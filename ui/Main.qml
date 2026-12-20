@@ -645,7 +645,7 @@ ApplicationWindow {
             }
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 166
+                Layout.preferredHeight: 220
                 radius: 12
                 color: "white"
                 ColumnLayout {
@@ -666,6 +666,12 @@ ApplicationWindow {
                         OButton { text: "流畅"; primary: backend.qualityMode === "smooth"; onClicked: backend.setQualityMode("smooth") }
                         OButton { text: "高清"; primary: backend.qualityMode === "hd" || backend.qualityMode === "standard"; onClicked: backend.setQualityMode("hd") }
                         OButton { text: "超清"; primary: backend.qualityMode === "uhd"; onClicked: backend.setQualityMode("uhd") }
+                    }
+                    Row {
+                        spacing: 10
+                        OText { text: "目标帧率："; color: "#666666"; anchors.verticalCenter: parent.verticalCenter }
+                        SpinBox { from: 15; to: 240; value: backend.frameRate; editable: true; onValueModified: backend.setFrameRate(value) }
+                        OText { text: "fps，实际帧率取决于手机编码能力"; color: "#7f7f7f"; anchors.verticalCenter: parent.verticalCenter }
                     }
                 }
             }

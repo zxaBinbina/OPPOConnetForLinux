@@ -43,6 +43,22 @@ pub fn video_stream_sock(client_id: u32) -> String {
     crate::paths::runtime_file(&name).to_string_lossy().into_owned()
 }
 
+pub fn rotation_message(value: &Value) -> Option<u32> {
+    if let Value::String(text) = value {
+        return rotation_message(&serde_json::from_str::<Value>(text).ok()?);
+    }
+    if value.get("COMMAND").and_then(Value::as_str) == Some("ROTATION") {
+        return value.get("rotation").and_then(Value::as_u64)
+            .filter(|rotation| *rotation < 4).map(|rotation| rotation as u32);
+    }
+    value.get("data").or_else(|| value.get("msg")).and_then(rotation_message)
+}
+
+pub fn set_cast_rotation(client_id: u32, rotation: u32) {
+    let path = crate::paths::runtime_file(&format!("oplus-connectd-rotation-{client_id}.flag"));
+    let _ = std::fs::write(path, (rotation % 4).to_string());
+}
+
 /// Shared counter of native WebRTC Opus audio packets received during the current cast session.
 static AUDIO_RTP_PKTS: AtomicU64 = AtomicU64::new(0);
 
@@ -490,8 +506,20 @@ pub fn set_image_quality(q: &str) {
     } else {
         (1080, 2400, 60)
     };
-    let _ = quality_preset_channel().send_replace(preset);
-    info!("  Cast image quality set -> {q:?} ({}x{} @ {}fps)", preset.0, preset.1, preset.2);
+    quality_preset_channel().send_modify(|current| {
+        current.0 = preset.0;
+        current.1 = preset.1;
+    });
+    info!("  Cast image quality set -> {q:?} ({}x{} @ {}fps)", preset.0, preset.1, quality_preset_channel().borrow().2);
+}
+
+pub fn set_frame_rate(fps: u32) -> Result<()> {
+    if !(15..=240).contains(&fps) {
+        return Err(anyhow!("target frame rate must be between 15 and 240"));
+    }
+    quality_preset_channel().send_modify(|preset| preset.2 = fps);
+    info!("  Cast target frame rate set -> {fps}fps (phone may cap its encoder)");
+    Ok(())
 }
 
 /// Notify the shared scrcpy audio supervisor that an external (e.g. USB scrcpy-server) cast started.
@@ -798,6 +826,13 @@ impl OdmfWebRtcSession {
             Box::pin(async {})
         }));
         dc.on_message(Box::new(move |msg| {
+            if !is_audio {
+                if let Ok(value) = serde_json::from_slice::<Value>(&msg.data) {
+                    if let Some(rotation) = rotation_message(&value) {
+                        set_cast_rotation(client_id, rotation);
+                    }
+                }
+            }
             let preview: String = String::from_utf8_lossy(&msg.data).chars().take(200).collect();
             info!(
                 "  -> WebRTC OdmfDataChannel RX (audio={is_audio}, {}B, str={}): {preview}",
@@ -837,6 +872,13 @@ impl OdmfWebRtcSession {
             let rdc_reply = Arc::downgrade(&rdc);
             let tx_sig = odmf_tx_remote.clone();
             rdc.on_message(Box::new(move |msg| {
+                if !is_audio {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&msg.data) {
+                        if let Some(rotation) = rotation_message(&value) {
+                            set_cast_rotation(client_id, rotation);
+                        }
+                    }
+                }
                 let text = String::from_utf8_lossy(&msg.data).into_owned();
                 let preview: String = text.chars().take(160).collect();
                 info!(
@@ -1459,6 +1501,16 @@ impl OdmfWebRtcSession {
 #[cfg(test)]
 mod offer_shape_tests {
     use super::*;
+
+    #[test]
+    fn rotation_messages_accept_both_signaling_and_data_channel_formats() {
+        let rotation = json!({"COMMAND": "ROTATION", "rotation": 1});
+        assert_eq!(rotation_message(&rotation), Some(1));
+        assert_eq!(rotation_message(&json!({"data": rotation})), Some(1));
+        assert_eq!(rotation_message(&json!({"data": {"msg": rotation.to_string()}})), Some(1));
+        assert_eq!(rotation_message(&json!({"COMMAND": "ROTATION", "rotation": 9})), None);
+        assert_eq!(rotation_message(&json!({"COMMAND": "RECONFIG", "rotation": 1})), None);
+    }
 
     async fn offer_for(is_audio: bool) -> String {
         let (tx, mut rx) = mpsc::unbounded_channel();

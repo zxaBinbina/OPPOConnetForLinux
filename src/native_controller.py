@@ -178,6 +178,7 @@ class NativeController(QObject):
     expandMode = value_property("expandMode", int, screenChanged)
     audioMode = value_property("audioMode", str, screenChanged)
     qualityMode = value_property("qualityMode", str, screenChanged)
+    frameRate = value_property("frameRate", int, screenChanged)
     krdpActive = value_property("krdpActive", bool, remoteChanged)
     rdpAddress = value_property("rdpAddress", str, remoteChanged)
     logs = value_property("logs", str, logsChanged)
@@ -199,7 +200,7 @@ class NativeController(QObject):
                          pageNumber=1, hasNextPage=False, fileHint="连接手机后，查看和管理手机文件",
                          watchedEditCount=0, watchedEditLabel="",
                          accountLoggedIn=bool(account_session), accountName=self.account_store.display_name(account_session),
-                         castActive=False, expandActive=False, expandMode=0, audioMode="pc", qualityMode="standard",
+                         castActive=False, expandActive=False, expandMode=0, audioMode="pc", qualityMode="standard", frameRate=60,
                          krdpActive=False, rdpAddress=f"{interface.address}:3389" if interface else "本机局域网IP:3389",
                          notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True, logs="")
         try:
@@ -740,11 +741,19 @@ class NativeController(QObject):
 
     @Slot(str)
     def setQualityMode(self, mode):
-        if mode not in ("smooth", "standard", "hd"):
+        if mode not in ("smooth", "standard", "hd", "uhd"):
             return
         self.update(self.screenChanged, qualityMode=mode)
         if self.data["connected"]:
             self.command(f"quality {mode}")
+
+    @Slot(int)
+    def setFrameRate(self, fps):
+        if not 15 <= fps <= 240:
+            return
+        self.update(self.screenChanged, frameRate=fps)
+        if self.data["connected"]:
+            self.command(f"fps {fps}")
 
     @Slot(int)
     def startExpand(self, mode):

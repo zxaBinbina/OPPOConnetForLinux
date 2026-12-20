@@ -819,6 +819,12 @@ async fn run_datatrans_server(
                             "quality" => {
                                 cast_webrtc::set_image_quality(arg);
                             }
+                            "fps" => {
+                                match arg.parse::<u32>().ok().map(cast_webrtc::set_frame_rate) {
+                                    Some(Ok(())) => {},
+                                    _ => warn!("Usage: fps <15..240>; actual rate depends on the phone encoder"),
+                                }
+                            }
                             "mtouch" => {
                                 // Format: mtouch <action_u32> <w> <h> <cid> <id0>,<x0>,<y0> [id1,x1,y1 ...]
                                 let toks: Vec<&str> = arg.split_whitespace().collect();
