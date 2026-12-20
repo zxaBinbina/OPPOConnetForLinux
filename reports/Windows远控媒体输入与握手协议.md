@@ -6,6 +6,7 @@
 
 配套资料：
 
+- [成功会话抓包分析](Windows远控成功会话抓包分析.md)：用户确认手机地址与远控成功；新增 Oray UDP/CRC、RSA 握手、私有 KCP 20 字节头及 AES/ChaCha 分支证据，仍未解出加密内层媒体/输入。
 - [机器可读协议与汇编证据](windows-remote-wire-evidence.json)。
 - [Windows VK → Linux evdev / XKB 映射 CSV](protocols/windows-vk-to-linux.csv)：覆盖全部 256 个 VK 槽位，保留未映射项；原版键名表恢复了 133 个名字、125 个不同 VK。
 - [已恢复的 P2P Protobuf](protocols/oray-p2p-cmd.proto)：云协商、UDP 打洞包和桌面消息属于不同封装，不能混用。
