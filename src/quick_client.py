@@ -16,6 +16,7 @@ from PySide6.QtNetwork import QLocalServer
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
+from PySide6.QtWebEngineQuick import QtWebEngineQuick
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from native_backend import NativePaths, PROJECT_ROOT, command_output, file_command, send_control
@@ -71,6 +72,7 @@ def main():
             return
 
     QQuickStyle.setStyle("Basic")
+    QtWebEngineQuick.initialize()
     app = QApplication([sys.argv[0]])
     app.setApplicationName("oppo-connect-linux")
     app.setApplicationDisplayName("OPPO Connect")

@@ -24,8 +24,107 @@ from native_backend import (
     normalize_file_response,
     send_control,
 )
-from oppo_account import AccountSessionStore, DOMESTIC_NOTES_URL
+from oppo_account import (
+    AccountSessionStore,
+    DOMESTIC_NOTES_URL,
+    build_login_host_html,
+    exchange_code,
+    logout_token,
+    parse_logon_callback,
+    renew_token,
+)
+from notes_client import build_bridge_script
 from remote_control import detect_remote_control_status, open_krdp_settings, set_krdp_running
+
+
+class InlineNotesBridge(QObject):
+    tokenUpdated = Signal(str)
+    loginRequested = Signal()
+    loginCompleted = Signal()
+    statusMessage = Signal(str)
+
+    def __init__(self, store: AccountSessionStore, on_account_changed, parent=None):
+        super().__init__(parent)
+        self.store = store
+        self.kv = store.load_notes_store()
+        self.on_account_changed = on_account_changed
+        self._handling_code = False
+
+    def current_token(self) -> str:
+        session = self.store.load_session()
+        if not session:
+            return ""
+        if self.store.is_expired(session):
+            try:
+                session = renew_token(session)
+                self.store.save_session(session)
+            except Exception:
+                return ""
+        return str(session.get("token") or "")
+
+    def complete_code(self, code: str, country: str = "CN") -> bool:
+        if self._handling_code or not code.strip():
+            return False
+        self._handling_code = True
+        try:
+            session = exchange_code(code.strip(), country or "CN")
+            self.store.save_session(session)
+            self.tokenUpdated.emit(session["token"])
+            self.on_account_changed()
+            self.statusMessage.emit("OPPO 账号登录成功，正在加载云便签")
+            self.loginCompleted.emit()
+            return True
+        except Exception as error:
+            self.statusMessage.emit(f"登录失败：{error}")
+            return False
+        finally:
+            self._handling_code = False
+
+    @Slot(result=str)
+    def requestToken(self) -> str:
+        token = self.current_token()
+        if not token:
+            self.loginRequested.emit()
+        return token
+
+    @Slot(result=str)
+    def handleInvalidToken(self) -> str:
+        session = self.store.load_session()
+        if session:
+            try:
+                renewed = renew_token(session)
+                self.store.save_session(renewed)
+                tok = str(renewed.get("token") or "")
+                self.tokenUpdated.emit(tok)
+                return tok
+            except Exception:
+                self.store.clear_session()
+                self.on_account_changed()
+        self.tokenUpdated.emit("")
+        self.loginRequested.emit()
+        return ""
+
+    @Slot(str)
+    def openExternal(self, url: str) -> None:
+        if url.startswith(("http://", "https://")):
+            QDesktopServices.openUrl(QUrl(url))
+
+    @Slot(str, str)
+    def setStoreValue(self, key: str, value_json: str) -> None:
+        try:
+            self.kv[key] = json.loads(value_json)
+        except ValueError:
+            self.kv[key] = value_json
+        self.store.save_notes_store(self.kv)
+
+    @Slot(int, str, str)
+    def loginAction(self, state: int, data: str, country_code: str) -> None:
+        if state == 1 and data and data != "登录成功":
+            self.complete_code(data, country_code or "CN")
+        elif state == 2:
+            self.statusMessage.emit("已取消登录")
+        elif state == 4:
+            self.statusMessage.emit(f"账号登录失败：{data or '请重试'}")
 
 
 def value_property(name, kind, signal):
@@ -71,6 +170,9 @@ class NativeController(QObject):
     autoConnect = value_property("autoConnect", bool, preferencesChanged)
     accountLoggedIn = value_property("accountLoggedIn", bool, accountChanged)
     accountName = value_property("accountName", str, accountChanged)
+    notesUrl = Property(str, lambda _self: DOMESTIC_NOTES_URL, constant=True)
+    notesProfilePath = Property(str, lambda self: str(self.paths.config / "notes-web-profile"), constant=True)
+    notesBridge = Property(QObject, lambda self: self._notes_bridge, constant=True)
     castActive = value_property("castActive", bool, screenChanged)
     expandActive = value_property("expandActive", bool, screenChanged)
     expandMode = value_property("expandMode", int, screenChanged)
@@ -85,6 +187,9 @@ class NativeController(QObject):
         self.paths = paths
         self.attach = attach
         self.account_store = AccountSessionStore(paths.config)
+        self._notes_bridge = InlineNotesBridge(self.account_store, self._sync_account_state, self)
+        self._notes_bridge.statusMessage.connect(self.toast.emit)
+        (paths.config / "notes-web-profile").mkdir(parents=True, exist_ok=True, mode=0o700)
         self.interfaces = detect_interfaces()
         interface = self.interfaces[0] if self.interfaces else None
         account_session = self.account_store.load_session()
@@ -553,14 +658,45 @@ class NativeController(QObject):
         self.update(self.preferencesChanged, autoConnect=enabled)
         self.save_preferences()
 
+    def _sync_account_state(self):
+        account_session = self.account_store.load_session()
+        self.update(self.accountChanged, accountLoggedIn=bool(account_session),
+                    accountName=self.account_store.display_name(account_session))
+
+    @Slot(result=str)
+    def prepareNotesBridgeScript(self):
+        script_path = self.paths.runtime / "notes-inline-bridge.js"
+        code = build_bridge_script(self._notes_bridge.current_token(), self._notes_bridge.kv)
+        script_path.write_text(code, encoding="utf-8")
+        script_path.chmod(0o600)
+        return QUrl.fromLocalFile(str(script_path)).toString()
+
+    @Slot(result=str)
+    def notesLoginHtml(self):
+        return build_login_host_html()
+
+    @Slot(str, result=bool)
+    def handleNotesNavigation(self, url):
+        parsed = parse_logon_callback(url)
+        if not parsed:
+            return False
+        code, country = parsed
+        self._notes_bridge.complete_code(code, country)
+        return True
+
+    @Slot()
+    def logoutAccount(self):
+        session = self.account_store.load_session()
+        if session:
+            logout_token(session)
+        self.account_store.clear_session()
+        self._notes_bridge.tokenUpdated.emit("")
+        self._sync_account_state()
+        self.toast.emit("已退出 OPPO 账号")
+
     @Slot()
     def openNotes(self):
-        script = PROJECT_ROOT / "src/notes_client.py"
-        try:
-            subprocess.Popen([sys.executable, str(script)], start_new_session=True)
-            self.toast.emit("正在打开独立云便签窗口")
-        except OSError as error:
-            self.toast.emit(f"无法打开云便签窗口：{error}")
+        self.navigate.emit("notes")
 
     @Slot()
     def openNotesLogin(self):

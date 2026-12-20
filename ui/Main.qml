@@ -607,35 +607,12 @@ ApplicationWindow {
             }
         }
 
-        Column {
-            anchors.centerIn: parent
-            width: Math.min(parent.width, 540)
-            spacing: 22
-            visible: window.section === "notes"
-            Image {
-                anchors.horizontalCenter: parent.horizontalCenter
-                source: officialAssets + "sidebar_sticky_notes.svg"
-                width: 76; height: 76; sourceSize.width: 128; sourceSize.height: 128
-            }
-            OText { anchors.horizontalCenter: parent.horizontalCenter; text: "便签云同步"; font.pixelSize: 24; font.weight: Font.DemiBold }
-            OText {
-                width: parent.width
-                horizontalAlignment: Text.AlignHCenter
-                wrapMode: Text.WordWrap
-                font.pixelSize: 14
-                color: "#6b6b6b"
-                text: backend.accountLoggedIn
-                    ? ("已登录 OPPO 账号：" + backend.accountName + "\n在独立按需窗口中打开云便签，关闭窗口即释放浏览器内存。")
-                    : "使用欢太 / OPPO 账号登录后即可与手机便签云同步。\n为控制主程序内存占用，云便签将在按需独立窗口中运行。"
-                lineHeight: 1.75
-            }
-            Row {
-                anchors.horizontalCenter: parent.horizontalCenter
-                spacing: 12
-                OButton { text: backend.accountLoggedIn ? "打开云便签" : "登录并打开云便签"; primary: true; implicitWidth: 168; onClicked: backend.openNotes() }
-                OButton { text: backend.accountLoggedIn ? "切换账号" : "仅登录 OPPO 账号"; onClicked: backend.openNotesLogin() }
-                OButton { text: "浏览器打开"; quiet: true; onClicked: backend.openNotesBrowser() }
-            }
+        Loader {
+            id: notesPaneLoader
+            anchors.fill: parent
+            active: window.section === "notes"
+            visible: active
+            source: "NotesPane.qml"
         }
 
         ColumnLayout {
