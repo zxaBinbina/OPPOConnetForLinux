@@ -1,0 +1,2687 @@
+{
+  "schema_version": 1,
+  "analysis_date": "2026-12-20",
+  "scope": "Official OPPO Windows PC as the controlled receiver; static analysis only, no Linux feature implementation",
+  "sample": {
+    "version": "17.100.15",
+    "version_code": "261211201925",
+    "region": "domestic",
+    "installer": "OppoConnectSetup_17.100.15_domestic_261211201925_6f5af06.exe",
+    "installer_sha256": "eeb7351f09fcc8f1199f36285da5352e17e632ec624194499111f45f1dc4c82e",
+    "files_verified_against_installer": [
+      {
+        "path": "work/windows/resources/app.asar",
+        "size": 172856007,
+        "sha256": "d1d68d1068956aae81e4a973cf91577ef93a8deb8d9c71089d54f6308d27e18e",
+        "matches_installer": true
+      },
+      {
+        "path": "work/windows/resources/neon-bridge/index.node",
+        "size": 8176672,
+        "sha256": "a8cf0a7d13739eb6ff7bc4c0ded016571fffb56522676de7b37a04eba5eb9c08",
+        "matches_installer": true
+      },
+      {
+        "path": "work/windows/daemon/oplus_remote_service.exe",
+        "size": 5741080,
+        "sha256": "5690cf9c419db9e552113cd15f5be6cd1840c71889dcf11cbc09f986e3945fcf",
+        "matches_installer": true
+      },
+      {
+        "path": "work/windows/daemon/slsdk.dll",
+        "size": 22845376,
+        "sha256": "3410e89f7d19f63a05ec7d34af8064e5bd6b2ab74110c6386d83778b125378ed",
+        "matches_installer": true
+      },
+      {
+        "path": "work/windows/daemon/SLDesktopAgent.exe",
+        "size": 744896,
+        "sha256": "04ae30160840a0bd719b36650078edd6fc1cdbd8e32e7292f026879e5702248e",
+        "matches_installer": true
+      },
+      {
+        "path": "work/windows/daemon/oplus_remote_ui.exe",
+        "size": 5447704,
+        "sha256": "6bb27568f07aeb59b7df904fe814a5eb199d8356d32fc832ae74f0b26b9bef95",
+        "matches_installer": true
+      },
+      {
+        "path": "work/windows/daemon/plugins/sl-net-p2p.dll",
+        "size": 5604800,
+        "sha256": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2",
+        "matches_installer": true
+      },
+      {
+        "path": "work/windows/daemon/plugins/sl-client-desktop.dll",
+        "size": 4962240,
+        "sha256": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+        "matches_installer": true
+      },
+      {
+        "path": "work/windows/daemon/plugins/sl-control-desktop.dll",
+        "size": 5439936,
+        "sha256": "a9e03b6de6c9bc0988b041376b19f8287344469825d1b76108214d57160e4982",
+        "matches_installer": true
+      }
+    ]
+  },
+  "findings": {
+    "host_sdk": {
+      "vendor": "上海贝锐信息科技股份有限公司 / Oray",
+      "product": "向日葵SDK",
+      "version": "3.0.0.33205",
+      "agent_description": "SDK被控端桌面Agent程序",
+      "sl_export_count": 126
+    },
+    "production_routing_base": "https://remotedesktop-api-gl.allawntech.com",
+    "named_pipes": {
+      "rc": "\\\\.\\pipe\\dsprcipc",
+      "rc_ui": "\\\\.\\pipe\\dsprcuiipc",
+      "dsp": "\\\\.\\pipe\\dspipc",
+      "ex_separate_feature": "\\\\.\\pipe\\exipc"
+    },
+    "windows_service_name": "OplusRemoteService",
+    "password_derivation": "SHA256(SHA256(password + deviceIdCode) + deviceIdSalt)",
+    "request_signing": "HMAC-SHA256(value_string joined in insertion order, secret); input values include secret, no literal key exported here",
+    "wire_protocol_complete": false,
+    "runtime_verified": false,
+    "implementation_changed": false
+  },
+  "interfaces": [
+    {
+      "path": "/remote-desktop/pc/common/v1/region-info",
+      "method": "POST",
+      "plane": "cloud_rest",
+      "description": "Regional routing",
+      "parameters_observed": {
+        "accountRegisterLocation": "string; empty for anonymous routing"
+      },
+      "evidence": [
+        "E05",
+        "E06"
+      ],
+      "runtime_verified": false
+    },
+    {
+      "path": "/remote-desktop/pc/device/v1/generator-client-id",
+      "method": "POST",
+      "plane": "cloud_rest",
+      "description": "Persistent PC client identity",
+      "parameters_observed": {},
+      "evidence": [
+        "E05",
+        "E06"
+      ],
+      "runtime_verified": false,
+      "response_fields_observed_by_caller": {
+        "data.deviceClientId": "string"
+      }
+    },
+    {
+      "path": "/remote-desktop/pc/device/v1/generator-code",
+      "method": "POST",
+      "plane": "cloud_rest",
+      "description": "Displayed remote-control connection code",
+      "parameters_observed": {
+        "deviceIdCode": "string",
+        "deviceClientId": "string"
+      },
+      "evidence": [
+        "E05",
+        "E06"
+      ],
+      "runtime_verified": false,
+      "response_fields_observed_by_caller": {
+        "data.deviceIdCode": "string"
+      }
+    },
+    {
+      "path": "/remote-desktop/pc/device/v1/register",
+      "method": "POST",
+      "plane": "cloud_rest",
+      "description": "Register accepting PC and remote-control switches",
+      "parameters_observed": {
+        "remoteDeviceId": "string",
+        "deviceIdSalt": "string",
+        "deviceIdCode": "string",
+        "deviceClientId": "string",
+        "extraInfoData": "object: oafDeviceId, modelId, capabilities",
+        "deviceIdPassword": "string: derived password hash",
+        "userId": "string",
+        "deviceType": "platform type",
+        "deviceName": "string",
+        "region": "string",
+        "remoteControlSwitch": "y or n",
+        "allowPasswordConnect": "y or n",
+        "version": "string"
+      },
+      "evidence": [
+        "E05",
+        "E06"
+      ],
+      "runtime_verified": false,
+      "response_fields_observed_by_caller": {
+        "data.remoteDeviceId": "string"
+      }
+    },
+    {
+      "path": "/remote-desktop/pc/device/v1/xrk-server-addr",
+      "method": "POST",
+      "plane": "cloud_rest",
+      "description": "SDK login address and session bootstrap",
+      "parameters_observed": {},
+      "evidence": [
+        "E05",
+        "E06"
+      ],
+      "runtime_verified": false,
+      "response_fields_observed_by_caller": {
+        "data.loginAddr": "string",
+        "data.session": "string",
+        "data.regionName": "string"
+      }
+    },
+    {
+      "path": "/remote-desktop/pc/device/v1/update-device-name",
+      "method": "POST",
+      "plane": "cloud_rest",
+      "description": "Update PC name",
+      "parameters_observed": {
+        "deviceName": "string",
+        "remoteDeviceId": "string",
+        "deviceClientId": "string"
+      },
+      "evidence": [
+        "E05",
+        "E06"
+      ],
+      "runtime_verified": false
+    },
+    {
+      "path": "/ws-remote-desktop",
+      "method": "WebSocket",
+      "plane": "cloud_signaling",
+      "description": "Receive phone commands and return session status",
+      "parameters_observed": {
+        "query": [
+          "id",
+          "type",
+          "sign",
+          "appKey",
+          "timestamp",
+          "nonce",
+          "os",
+          "appVersion",
+          "wsAc",
+          "wsKey",
+          "connectAccessToken",
+          "connectBrand",
+          "clientId"
+        ]
+      },
+      "evidence": [
+        "E05",
+        "E09",
+        "E10",
+        "E11"
+      ],
+      "runtime_verified": false
+    },
+    {
+      "path": "/ping",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Service liveness",
+      "parameters_observed": {},
+      "evidence": [
+        "E30"
+      ],
+      "runtime_verified": false,
+      "params_encoding_at_callsite": "no params"
+    },
+    {
+      "path": "/init",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Initialize local receiver service",
+      "parameters_observed": {
+        "user_path": "string"
+      },
+      "evidence": [
+        "E04"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(JSON.stringify(logical_object))"
+    },
+    {
+      "path": "/accept_oppo_addr_session",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Pass cloud-provided bootstrap into native service",
+      "parameters_observed": {
+        "login_addr": "string",
+        "oppo_session": "string",
+        "region_name": "string"
+      },
+      "evidence": [
+        "E06"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(encodeURIComponent(JSON.stringify(logical_object)))"
+    },
+    {
+      "path": "/rc_and_rf_event",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Start/stop desktop, file or combined receiving session",
+      "parameters_observed": {
+        "event_num": "integer 1..6",
+        "device_id": "PC deviceIdCode for start/stop",
+        "device_name": "encodeURIComponent(phone device name) for start",
+        "heytap_account": "empty string at observed start callsite",
+        "mode_id": "empty string at observed start callsite",
+        "connect_method": "string; default deviceIDPassword",
+        "message_id": "string; phone request correlation ID"
+      },
+      "evidence": [
+        "E11",
+        "E12",
+        "E14"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(encodeURIComponent(JSON.stringify(logical_object)))",
+      "response_fields_observed_by_caller": {
+        "status": "business status; -101/-102 handled by caller"
+      }
+    },
+    {
+      "path": "/restart_session_opt",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Restart a receiving session",
+      "parameters_observed": {
+        "device_id": "string: PC deviceIdCode",
+        "message_id": "string",
+        "should_lock_screen": "boolean"
+      },
+      "evidence": [
+        "E13"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(encodeURIComponent(JSON.stringify(logical_object)))",
+      "response_fields_observed_by_caller": {
+        "status": "200 or rejection",
+        "data": "boolean true or string true accepted by caller"
+      }
+    },
+    {
+      "path": "/get_remote_control_active_state",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Query receiver activity",
+      "parameters_observed": {},
+      "evidence": [
+        "E13"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "no params",
+      "response_fields_observed_by_caller": {
+        "status": "200 checked by caller",
+        "data.is_active": "boolean; data may be JSON string"
+      }
+    },
+    {
+      "path": "/data_trans_session",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Send application-level messages through the active SDK session",
+      "parameters_observed": {
+        "data_string": "JSON string: dateTransEvent/dateTransType/dateTransMsgBody"
+      },
+      "evidence": [
+        "E18",
+        "E19",
+        "E22"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "UTF8_B64 in main-process helpers; btoa(JSON.stringify(...)) in observed ASCII-only renderer payloads"
+    },
+    {
+      "path": "/send_file",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Send PC files to phone via remote-control session",
+      "parameters_observed": {
+        "filepath": "encodeURIComponent(path to materialized willSend.txt)",
+        "resume": "boolean true at observed callsite"
+      },
+      "evidence": [
+        "E16",
+        "E17"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(JSON.stringify(logical_object))"
+    },
+    {
+      "path": "/cancel_file_task",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Cancel native file task",
+      "parameters_observed": {},
+      "evidence": [
+        "E19"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "empty params in main helper; renderer also contains encodeURIComponent('{}') variants"
+    },
+    {
+      "path": "/set_file_path",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Set receiving directory",
+      "parameters_observed": {
+        "p_opt_val": "string"
+      },
+      "evidence": [
+        "E25"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 1,
+      "params_encoding_at_callsite": "btoa(encodeURIComponent(JSON.stringify(logical_object)))"
+    },
+    {
+      "path": "/set_download_save_path",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Set download receiving directory",
+      "parameters_observed": {
+        "p_opt_val": "string"
+      },
+      "evidence": [
+        "E18"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 1,
+      "params_encoding_at_callsite": "btoa(encodeURIComponent(JSON.stringify(logical_object)))"
+    },
+    {
+      "path": "/get_history_list",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Read receiver connection history",
+      "parameters_observed": {},
+      "evidence": [
+        "E24"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "empty params",
+      "response_fields_observed_by_caller": {
+        "data": "JSON string array; start_time/end_time and device fields"
+      }
+    },
+    {
+      "path": "/delete_history_list",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Clear receiver history",
+      "parameters_observed": {
+        "device_id": "string: deviceClientId at observed renderer callsite"
+      },
+      "evidence": [
+        "E24"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(JSON.stringify(logical_object))"
+    },
+    {
+      "path": "/update_history_device_name",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Update phone name in connection history",
+      "parameters_observed": {
+        "device_name": "encodeURIComponent(phone name)"
+      },
+      "evidence": [
+        "E29"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(encodeURIComponent(JSON.stringify(logical_object)))"
+    },
+    {
+      "path": "/set_privacy_screen",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Change local privacy screen",
+      "parameters_observed": {
+        "status": "boolean"
+      },
+      "evidence": [
+        "E20"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(JSON.stringify(logical_object))"
+    },
+    {
+      "path": "/lock_screen",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Lock local desktop",
+      "parameters_observed": {},
+      "evidence": [
+        "E21"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "empty params"
+    },
+    {
+      "path": "/prevent_sleep_event",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Set sleep inhibition",
+      "parameters_observed": {
+        "prevent_flag": "boolean"
+      },
+      "evidence": [
+        "E23"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(encodeURIComponent(JSON.stringify(logical_object)))"
+    },
+    {
+      "path": "/query_lock_status",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Query local lock state",
+      "parameters_observed": {
+        "includeNoPassword": "boolean"
+      },
+      "evidence": [
+        "E22"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(encodeURIComponent(JSON.stringify(logical_object)))",
+      "response_fields_observed_by_caller": {
+        "data.isLocked": "boolean",
+        "data.isNoPasswordKnown": "optional boolean",
+        "data.isNoPassword": "optional boolean"
+      }
+    },
+    {
+      "path": "/unlock_screen",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Request credential-based local unlock",
+      "parameters_observed": {
+        "username": "string",
+        "password": "string"
+      },
+      "evidence": [
+        "E22"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(encodeURIComponent(JSON.stringify(logical_object)))",
+      "response_fields_observed_by_caller": {
+        "status": "200 checked by caller; request timeout 50000 ms"
+      }
+    },
+    {
+      "path": "/clear_state",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Clear receiver session state",
+      "parameters_observed": {
+        "device_id": "string",
+        "message_id": "string"
+      },
+      "evidence": [
+        "E13"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(encodeURIComponent(JSON.stringify(logical_object)))"
+    },
+    {
+      "path": "/silent_clear_state",
+      "method": "GET",
+      "plane": "local_rc_pipe",
+      "description": "Silently clear receiver session state",
+      "parameters_observed": {
+        "device_id": "string",
+        "message_id": "string"
+      },
+      "evidence": [
+        "E13"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(encodeURIComponent(JSON.stringify(logical_object)))"
+    },
+    {
+      "path": "/set_privacy_screen_user",
+      "method": "GET",
+      "plane": "local_rc_ui_pipe",
+      "description": "Reset privacy screen in user helper",
+      "parameters_observed": {
+        "status": "boolean"
+      },
+      "evidence": [
+        "E21"
+      ],
+      "runtime_verified": false,
+      "scope_observed": 5,
+      "params_encoding_at_callsite": "btoa(JSON.stringify(logical_object))"
+    }
+  ],
+  "phone_command_mapping": [
+    {
+      "command": "9001",
+      "event_num": 1,
+      "meaning": "start desktop"
+    },
+    {
+      "command": "9002",
+      "event_num": 2,
+      "meaning": "start remote file session"
+    },
+    {
+      "command": "9003",
+      "event_num": 3,
+      "meaning": "stop desktop"
+    },
+    {
+      "command": "9004",
+      "event_num": 4,
+      "meaning": "stop remote file session"
+    },
+    {
+      "command": "9005",
+      "event_num": 5,
+      "meaning": "start combined session"
+    },
+    {
+      "command": "1001",
+      "event_num": 5,
+      "meaning": "alias for start combined session"
+    },
+    {
+      "command": "9006",
+      "event_num": 6,
+      "meaning": "stop combined session"
+    },
+    {
+      "command": "1002",
+      "event_num": 6,
+      "meaning": "alias for stop combined session"
+    },
+    {
+      "command": "1003",
+      "meaning": "phone battery and name"
+    },
+    {
+      "command": "1004",
+      "event_num": 6,
+      "meaning": "cancel pending combined start"
+    },
+    {
+      "command": "1005",
+      "event_num": 4,
+      "meaning": "cancel pending file start"
+    },
+    {
+      "command": "1006",
+      "event_num": 6,
+      "meaning": "cancel pending combined start"
+    },
+    {
+      "command": "1020",
+      "meaning": "restart receiver session"
+    },
+    {
+      "command": "4001",
+      "meaning": "list PC directory",
+      "parameters": [
+        "dirPath"
+      ],
+      "evidence": [
+        "E11",
+        "E15"
+      ]
+    },
+    {
+      "command": "4002",
+      "meaning": "search PC files",
+      "parameters": [
+        "keyWord",
+        "pageNum",
+        "pageSize"
+      ],
+      "evidence": [
+        "E11",
+        "E15"
+      ]
+    },
+    {
+      "command": "4003",
+      "meaning": "read PC thumbnails",
+      "parameters": [
+        "thumbnailPath",
+        "width",
+        "height"
+      ],
+      "evidence": [
+        "E11",
+        "E15"
+      ]
+    },
+    {
+      "command": "4004",
+      "meaning": "read PC preview image",
+      "parameters": [
+        "thumbnailPath",
+        "width",
+        "height"
+      ],
+      "evidence": [
+        "E11",
+        "E15"
+      ]
+    }
+  ],
+  "binary_route_proof": {
+    "binary": "work/windows/daemon/oplus_remote_service.exe",
+    "image_base": "0x140000000",
+    "route": "/rc_and_rf_event",
+    "route_string_address": "0x1403b7100",
+    "route_compare_instruction": "0x1402616f6",
+    "match_branch": "0x140261707 -> 0x140261a60",
+    "vtable_address": "0x14047fcb8",
+    "vtable_file_offset": "0x47e4b8",
+    "handler_pointer_offset_in_vtable": 24,
+    "handler": "0x14024417c",
+    "handler_end": "0x14024837e",
+    "parameter_field_references": [
+      {
+        "name": "event_num",
+        "address": "0x1404802d8",
+        "file_offset": "0x47ead8",
+        "reference_instruction": "0x140247da1"
+      },
+      {
+        "name": "device_id",
+        "address": "0x140480118",
+        "file_offset": "0x47e918",
+        "reference_instruction": "0x140247e8d"
+      },
+      {
+        "name": "device_name",
+        "address": "0x140480121",
+        "file_offset": "0x47e921",
+        "reference_instruction": "0x140247de8"
+      },
+      {
+        "name": "heytap_account",
+        "address": "0x14048012c",
+        "file_offset": "0x47e92c",
+        "reference_instruction": "0x140247d5a"
+      },
+      {
+        "name": "mode_id",
+        "address": "0x14048013a",
+        "file_offset": "0x47e93a",
+        "reference_instruction": "0x140247ccc"
+      },
+      {
+        "name": "connect_method",
+        "address": "0x140480141",
+        "file_offset": "0x47e941",
+        "reference_instruction": "0x140247e4d"
+      },
+      {
+        "name": "message_id",
+        "address": "0x14048014f",
+        "file_offset": "0x47e94f",
+        "reference_instruction": "0x140247d13"
+      }
+    ],
+    "verified_with": [
+      "Craft Anything builtin",
+      "PE parser",
+      "Capstone disassembly"
+    ]
+  },
+  "native_host_function_leads": [
+    {
+      "function": "0x14022bd2f",
+      "purpose": "slsdk.dll loader",
+      "evidence_kind": "string reference"
+    },
+    {
+      "function": "0x14022b05f",
+      "purpose": "SLInitialize resolver",
+      "evidence_kind": "string reference and GetProcAddress disassembly"
+    },
+    {
+      "function": "0x1401cd40b",
+      "purpose": "SLCreateClientEx resolver",
+      "evidence_kind": "string reference and GetProcAddress disassembly"
+    },
+    {
+      "function": "0x1401f8103",
+      "purpose": "SLClientLoginWithLicense resolver",
+      "evidence_kind": "string reference and GetProcAddress disassembly"
+    },
+    {
+      "function": "0x1401d0a96",
+      "purpose": "SLCreateClientSession resolver",
+      "evidence_kind": "string reference"
+    },
+    {
+      "function": "0x1401987e2",
+      "purpose": "SDK client login callback handling",
+      "evidence_kind": "string reference"
+    },
+    {
+      "function": "0x140195b23",
+      "purpose": "SLClientSessionRecvData",
+      "evidence_kind": "string reference"
+    },
+    {
+      "function": "0x1402062c9",
+      "purpose": "SLClientSessionSendData",
+      "evidence_kind": "string reference"
+    }
+  ],
+  "sdk_sl_exports": [
+    {
+      "name": "SLBindWoiDevice",
+      "ordinal": 681,
+      "rva": "0x4ab4b0"
+    },
+    {
+      "name": "SLClientEnableControl",
+      "ordinal": 682,
+      "rva": "0x4ab570"
+    },
+    {
+      "name": "SLClientFileIsDone",
+      "ordinal": 683,
+      "rva": "0x4ab660"
+    },
+    {
+      "name": "SLClientFileIsKilled",
+      "ordinal": 684,
+      "rva": "0x4ab730"
+    },
+    {
+      "name": "SLClientFileIsTransfering",
+      "ordinal": 685,
+      "rva": "0x4ab800"
+    },
+    {
+      "name": "SLClientGetFileName",
+      "ordinal": 686,
+      "rva": "0x4ab8d0"
+    },
+    {
+      "name": "SLClientGetFileSize",
+      "ordinal": 687,
+      "rva": "0x4ab980"
+    },
+    {
+      "name": "SLClientGetFileTransfered",
+      "ordinal": 688,
+      "rva": "0x4aba30"
+    },
+    {
+      "name": "SLClientIsOnLoginned",
+      "ordinal": 689,
+      "rva": "0x4abae0"
+    },
+    {
+      "name": "SLClientKillFile",
+      "ordinal": 690,
+      "rva": "0x4abb80"
+    },
+    {
+      "name": "SLClientLoginWithLicense",
+      "ordinal": 691,
+      "rva": "0x4abc50"
+    },
+    {
+      "name": "SLClientLoginWithOpenID",
+      "ordinal": 692,
+      "rva": "0x4abd40"
+    },
+    {
+      "name": "SLClientLogout",
+      "ordinal": 693,
+      "rva": "0x4abe00"
+    },
+    {
+      "name": "SLClientRunDesktopAgent",
+      "ordinal": 694,
+      "rva": "0x4abe90"
+    },
+    {
+      "name": "SLClientRunDragServer",
+      "ordinal": 695,
+      "rva": "0x4ac080"
+    },
+    {
+      "name": "SLClientSendFile",
+      "ordinal": 696,
+      "rva": "0x4ac140"
+    },
+    {
+      "name": "SLClientSessionRecvData",
+      "ordinal": 697,
+      "rva": "0x4ac260"
+    },
+    {
+      "name": "SLClientSessionSendData",
+      "ordinal": 698,
+      "rva": "0x4ac310"
+    },
+    {
+      "name": "SLClientStartChat",
+      "ordinal": 699,
+      "rva": "0x4ac3c0"
+    },
+    {
+      "name": "SLClientStartLive",
+      "ordinal": 700,
+      "rva": "0x4ac4d0"
+    },
+    {
+      "name": "SLClientStartRecord",
+      "ordinal": 701,
+      "rva": "0x4ac610"
+    },
+    {
+      "name": "SLClientStopLive",
+      "ordinal": 702,
+      "rva": "0x4ac6d0"
+    },
+    {
+      "name": "SLClientStopRecord",
+      "ordinal": 703,
+      "rva": "0x4ac750"
+    },
+    {
+      "name": "SLConnectKVMRemoteSession",
+      "ordinal": 704,
+      "rva": "0x4b5d00"
+    },
+    {
+      "name": "SLConnectRemoteSession",
+      "ordinal": 705,
+      "rva": "0x4b5da0"
+    },
+    {
+      "name": "SLCreateClient",
+      "ordinal": 706,
+      "rva": "0x4ac7d0"
+    },
+    {
+      "name": "SLCreateClientEx",
+      "ordinal": 707,
+      "rva": "0x4ac8d0"
+    },
+    {
+      "name": "SLCreateClientSession",
+      "ordinal": 708,
+      "rva": "0x4ac9a0"
+    },
+    {
+      "name": "SLCreateRemote",
+      "ordinal": 709,
+      "rva": "0x4b5f00"
+    },
+    {
+      "name": "SLCreateRemoteEmptySession",
+      "ordinal": 710,
+      "rva": "0x4b5ff0"
+    },
+    {
+      "name": "SLCreateRemoteSession",
+      "ordinal": 711,
+      "rva": "0x4b6090"
+    },
+    {
+      "name": "SLDestroyClient",
+      "ordinal": 712,
+      "rva": "0x4aca50"
+    },
+    {
+      "name": "SLDestroyClientSession",
+      "ordinal": 713,
+      "rva": "0x4acb20"
+    },
+    {
+      "name": "SLDestroyRemote",
+      "ordinal": 714,
+      "rva": "0x4b61e0"
+    },
+    {
+      "name": "SLDestroyRemoteSession",
+      "ordinal": 715,
+      "rva": "0x4b6290"
+    },
+    {
+      "name": "SLDiscoverWoiDevice",
+      "ordinal": 716,
+      "rva": "0x4acbd0"
+    },
+    {
+      "name": "SLEnumClientSession",
+      "ordinal": 717,
+      "rva": "0x4acc70"
+    },
+    {
+      "name": "SLGetClientAddress",
+      "ordinal": 718,
+      "rva": "0x4acdb0"
+    },
+    {
+      "name": "SLGetClientSessionConnection",
+      "ordinal": 719,
+      "rva": "0x4ace30"
+    },
+    {
+      "name": "SLGetClientSessionName",
+      "ordinal": 720,
+      "rva": "0x4acee0"
+    },
+    {
+      "name": "SLGetClientSessionOpt",
+      "ordinal": 721,
+      "rva": "0x4acf70"
+    },
+    {
+      "name": "SLGetDesktopSessionOriginSize",
+      "ordinal": 722,
+      "rva": "0x4b6320"
+    },
+    {
+      "name": "SLGetErrorDesc",
+      "ordinal": 723,
+      "rva": "0x4a6430"
+    },
+    {
+      "name": "SLGetLastError",
+      "ordinal": 724,
+      "rva": "0x4a6520"
+    },
+    {
+      "name": "SLGetRemoteDesktopBuffer",
+      "ordinal": 725,
+      "rva": "0x4b6420"
+    },
+    {
+      "name": "SLGetRemoteDesktopCurState",
+      "ordinal": 726,
+      "rva": "0x4b6790"
+    },
+    {
+      "name": "SLGetRemoteDesktopDevList",
+      "ordinal": 727,
+      "rva": "0x4b6820"
+    },
+    {
+      "name": "SLGetRemoteDesktopFrameCount",
+      "ordinal": 728,
+      "rva": "0x4b6dd0"
+    },
+    {
+      "name": "SLGetRemoteSessionConnection",
+      "ordinal": 729,
+      "rva": "0x4b6e40"
+    },
+    {
+      "name": "SLGetRemoteSessionOpt",
+      "ordinal": 730,
+      "rva": "0x4b6eb0"
+    },
+    {
+      "name": "SLGetRemoteSysinfo",
+      "ordinal": 731,
+      "rva": "0x4b6f30"
+    },
+    {
+      "name": "SLGetScreenshot",
+      "ordinal": 732,
+      "rva": "0x4b7040"
+    },
+    {
+      "name": "SLHideRemoteDesktopToolbarItem",
+      "ordinal": 733,
+      "rva": "0x4b7280"
+    },
+    {
+      "name": "SLInitialize",
+      "ordinal": 734,
+      "rva": "0x4a6550"
+    },
+    {
+      "name": "SLLoginWithOpenID",
+      "ordinal": 735,
+      "rva": "0x4ad050"
+    },
+    {
+      "name": "SLOpenClientLog",
+      "ordinal": 736,
+      "rva": "0x4ad0e0"
+    },
+    {
+      "name": "SLOpenLog",
+      "ordinal": 737,
+      "rva": "0x4a6af0"
+    },
+    {
+      "name": "SLOpenRemoteLog",
+      "ordinal": 738,
+      "rva": "0x4b7330"
+    },
+    {
+      "name": "SLRemoteAddFolderShare",
+      "ordinal": 739,
+      "rva": "0x4b7390"
+    },
+    {
+      "name": "SLRemoteCameraBindSound",
+      "ordinal": 740,
+      "rva": "0x4b7540"
+    },
+    {
+      "name": "SLRemoteCameraClose",
+      "ordinal": 741,
+      "rva": "0x4b7670"
+    },
+    {
+      "name": "SLRemoteCameraGetList",
+      "ordinal": 742,
+      "rva": "0x4b7710"
+    },
+    {
+      "name": "SLRemoteCameraOpen",
+      "ordinal": 743,
+      "rva": "0x4b7a10"
+    },
+    {
+      "name": "SLRemoteCameraSetDefinition",
+      "ordinal": 744,
+      "rva": "0x4b7b50"
+    },
+    {
+      "name": "SLRemoteCameraShot",
+      "ordinal": 745,
+      "rva": "0x4b7c80"
+    },
+    {
+      "name": "SLRemoteCameraStartRecord",
+      "ordinal": 746,
+      "rva": "0x4b7e00"
+    },
+    {
+      "name": "SLRemoteCameraStopRecord",
+      "ordinal": 747,
+      "rva": "0x4b8000"
+    },
+    {
+      "name": "SLRemoteClipboardControl",
+      "ordinal": 748,
+      "rva": "0x4b80e0"
+    },
+    {
+      "name": "SLRemoteDesktopBindSound",
+      "ordinal": 749,
+      "rva": "0x4b8250"
+    },
+    {
+      "name": "SLRemoteDesktopScreenShot",
+      "ordinal": 750,
+      "rva": "0x4b8390"
+    },
+    {
+      "name": "SLRemoteDesktopStartRecord",
+      "ordinal": 751,
+      "rva": "0x4b8500"
+    },
+    {
+      "name": "SLRemoteDesktopStopRecord",
+      "ordinal": 752,
+      "rva": "0x4b8680"
+    },
+    {
+      "name": "SLRemoteEnableSendKeyEvent",
+      "ordinal": 753,
+      "rva": "0x4b87a0"
+    },
+    {
+      "name": "SLRemoteFileIsDone",
+      "ordinal": 754,
+      "rva": "0x4b8890"
+    },
+    {
+      "name": "SLRemoteFileIsKilled",
+      "ordinal": 755,
+      "rva": "0x4b8910"
+    },
+    {
+      "name": "SLRemoteFileIsTransfering",
+      "ordinal": 756,
+      "rva": "0x4b8990"
+    },
+    {
+      "name": "SLRemoteGetFileName",
+      "ordinal": 757,
+      "rva": "0x4b8a10"
+    },
+    {
+      "name": "SLRemoteGetFileSize",
+      "ordinal": 758,
+      "rva": "0x4b8a80"
+    },
+    {
+      "name": "SLRemoteGetFileTransfered",
+      "ordinal": 759,
+      "rva": "0x4b8af0"
+    },
+    {
+      "name": "SLRemoteKillFile",
+      "ordinal": 760,
+      "rva": "0x4b8b60"
+    },
+    {
+      "name": "SLRemoteMouseClick",
+      "ordinal": 761,
+      "rva": "0x4b8be0"
+    },
+    {
+      "name": "SLRemoteMouseMove",
+      "ordinal": 762,
+      "rva": "0x4b8d10"
+    },
+    {
+      "name": "SLRemoteMousewheel",
+      "ordinal": 763,
+      "rva": "0x4b8e10"
+    },
+    {
+      "name": "SLRemoteRemoveFolderShare",
+      "ordinal": 764,
+      "rva": "0x4b8f10"
+    },
+    {
+      "name": "SLRemoteSendFile",
+      "ordinal": 765,
+      "rva": "0x4b9040"
+    },
+    {
+      "name": "SLRemoteSessionRecvData",
+      "ordinal": 766,
+      "rva": "0x4b9110"
+    },
+    {
+      "name": "SLRemoteSessionSendData",
+      "ordinal": 767,
+      "rva": "0x4b91f0"
+    },
+    {
+      "name": "SLSendRemoteDesktopCommand",
+      "ordinal": 768,
+      "rva": "0x4b92d0"
+    },
+    {
+      "name": "SLSendRemoteDesktopKeyUpDown",
+      "ordinal": 769,
+      "rva": "0x4b9430"
+    },
+    {
+      "name": "SLSendWakeupCommand",
+      "ordinal": 770,
+      "rva": "0x4b9570"
+    },
+    {
+      "name": "SLSetCameraSessionPos",
+      "ordinal": 771,
+      "rva": "0x4b9650"
+    },
+    {
+      "name": "SLSetClientCallback",
+      "ordinal": 772,
+      "rva": "0x4ad160"
+    },
+    {
+      "name": "SLSetClientProxy",
+      "ordinal": 773,
+      "rva": "0x4ad200"
+    },
+    {
+      "name": "SLSetClientSessionOpt",
+      "ordinal": 774,
+      "rva": "0x4ad360"
+    },
+    {
+      "name": "SLSetClientWOICallback",
+      "ordinal": 775,
+      "rva": "0x4ad430"
+    },
+    {
+      "name": "SLSetCmdSessionPos",
+      "ordinal": 776,
+      "rva": "0x4b9650"
+    },
+    {
+      "name": "SLSetDesktopSessionPos",
+      "ordinal": 777,
+      "rva": "0x4b9650"
+    },
+    {
+      "name": "SLSetDesktopSessionVisible",
+      "ordinal": 778,
+      "rva": "0x4b96b0"
+    },
+    {
+      "name": "SLSetFileMgrSessionPos",
+      "ordinal": 779,
+      "rva": "0x4b9650"
+    },
+    {
+      "name": "SLSetLanguage",
+      "ordinal": 780,
+      "rva": "0x4a7170"
+    },
+    {
+      "name": "SLSetLastError",
+      "ordinal": 781,
+      "rva": "0x4a7290"
+    },
+    {
+      "name": "SLSetRemoteCallback",
+      "ordinal": 782,
+      "rva": "0x4b9740"
+    },
+    {
+      "name": "SLSetRemoteDesktopPlatform",
+      "ordinal": 783,
+      "rva": "0x4b97d0"
+    },
+    {
+      "name": "SLSetRemoteDesktopWatermark",
+      "ordinal": 784,
+      "rva": "0x4b9e70"
+    },
+    {
+      "name": "SLSetRemoteProxy",
+      "ordinal": 785,
+      "rva": "0x4b9ff0"
+    },
+    {
+      "name": "SLSetRemoteSessionOpt",
+      "ordinal": 786,
+      "rva": "0x4ba100"
+    },
+    {
+      "name": "SLSetRemoteSessionPos",
+      "ordinal": 787,
+      "rva": "0x4ba1c0"
+    },
+    {
+      "name": "SLSetRemoteWOICallback",
+      "ordinal": 788,
+      "rva": "0x4ba2b0"
+    },
+    {
+      "name": "SLSetRemoteWOIControl",
+      "ordinal": 789,
+      "rva": "0x4ba340"
+    },
+    {
+      "name": "SLSetSshSessionPos",
+      "ordinal": 790,
+      "rva": "0x4b9650"
+    },
+    {
+      "name": "SLSetWebServerFilter",
+      "ordinal": 791,
+      "rva": "0x4ad4d0"
+    },
+    {
+      "name": "SLStartWebServer",
+      "ordinal": 792,
+      "rva": "0x4ad580"
+    },
+    {
+      "name": "SLStopWebServer",
+      "ordinal": 793,
+      "rva": "0x4ad670"
+    },
+    {
+      "name": "SLTestClientPorxy",
+      "ordinal": 794,
+      "rva": "0x4ad710"
+    },
+    {
+      "name": "SLTestRemotePorxy",
+      "ordinal": 795,
+      "rva": "0x4ba410"
+    },
+    {
+      "name": "SLUnBindWoiDevice",
+      "ordinal": 796,
+      "rva": "0x4ad8e0"
+    },
+    {
+      "name": "SLUninitialize",
+      "ordinal": 797,
+      "rva": "0x4a72c0"
+    },
+    {
+      "name": "SLWebServerSend",
+      "ordinal": 798,
+      "rva": "0x4ad9a0"
+    },
+    {
+      "name": "SL_ConnectSession",
+      "ordinal": 799,
+      "rva": "0x4bf8a0"
+    },
+    {
+      "name": "SL_CreateSession",
+      "ordinal": 800,
+      "rva": "0x4bfd50"
+    },
+    {
+      "name": "SL_DestroySession",
+      "ordinal": 801,
+      "rva": "0x4c00f0"
+    },
+    {
+      "name": "SL_GetHint",
+      "ordinal": 802,
+      "rva": "0x4c02d0"
+    },
+    {
+      "name": "SL_Init",
+      "ordinal": 803,
+      "rva": "0x4c0470"
+    },
+    {
+      "name": "SL_ParseSession",
+      "ordinal": 804,
+      "rva": "0x4c0480"
+    },
+    {
+      "name": "SL_SetHint",
+      "ordinal": 805,
+      "rva": "0x4c0580"
+    },
+    {
+      "name": "SL_Uninit",
+      "ordinal": 806,
+      "rva": "0x4c0880"
+    }
+  ],
+  "native_version_resources": {
+    "work/windows/daemon/slsdk.dll": [
+      {
+        "CompanyName": "上海贝锐信息科技股份有限公司",
+        "FileDescription": "向日葵SDK",
+        "FileVersion": "3.0.0.33205",
+        "InternalName": "slsdk.dll",
+        "LegalCopyright": "上海贝锐 版权所有",
+        "OriginalFilename": "slsdk.dll",
+        "ProductName": "向日葵SDK",
+        "ProductVersion": "3.0.0.33205"
+      }
+    ],
+    "work/windows/daemon/SLDesktopAgent.exe": [
+      {
+        "CompanyName": "上海贝锐信息科技股份有限公司",
+        "FileDescription": "SDK被控端桌面Agent程序",
+        "FileVersion": "3.0.0.33205",
+        "InternalName": "SLDesktopAgent.exe",
+        "LegalCopyright": "Copyright (C) 2023 Oray. All rights reservered.",
+        "OriginalFilename": "SLDesktopAgent.exe",
+        "ProductName": "SDK被控端桌面Agent程序",
+        "ProductVersion": "3.0.0.33205"
+      }
+    ],
+    "work/windows/daemon/oplus_remote_ui.exe": [],
+    "work/windows/daemon/plugins/sl-net-p2p.dll": [
+      {
+        "CompanyName": "上海貝銳信息科技股份有限公司",
+        "FileDescription": "向日葵遠程控制",
+        "FileVersion": "2.0.0.32945",
+        "InternalName": "SunloginClient",
+        "LegalCopyright": "上海貝銳 版權所有",
+        "OriginalFilename": "",
+        "ProductName": "向日葵遠程控制",
+        "ProductVersion": "2.0.0.32945"
+      },
+      {
+        "CompanyName": "Shanghai Best Oray Information Technology Co., Ltd.",
+        "FileDescription": "SunloginClient",
+        "FileVersion": "2.0.0.32945",
+        "InternalName": "SunloginClient",
+        "LegalCopyright": "Shanghai Best Oray Information Technology Co., Ltd.",
+        "OriginalFilename": "",
+        "ProductName": "SunloginClient",
+        "ProductVersion": "2.0.0.32945"
+      },
+      {
+        "CompanyName": "上海贝锐信息科技股份有限公司",
+        "FileDescription": "向日葵远程控制",
+        "FileVersion": "2.0.0.32945",
+        "InternalName": "SunloginClient",
+        "LegalCopyright": "上海贝锐 版权所有",
+        "OriginalFilename": "",
+        "ProductName": "贝锐向日葵",
+        "ProductVersion": "2.0.0.32945"
+      }
+    ],
+    "work/windows/daemon/plugins/sl-client-desktop.dll": [
+      {
+        "CompanyName": "上海貝銳信息科技股份有限公司",
+        "FileDescription": "向日葵遠程控制",
+        "FileVersion": "2.0.0.33017",
+        "InternalName": "SunloginClient",
+        "LegalCopyright": "上海貝銳 版權所有",
+        "OriginalFilename": "",
+        "ProductName": "向日葵遠程控制",
+        "ProductVersion": "2.0.0.33017"
+      },
+      {
+        "CompanyName": "Shanghai Best Oray Information Technology Co., Ltd.",
+        "FileDescription": "SunloginClient",
+        "FileVersion": "2.0.0.33017",
+        "InternalName": "SunloginClient",
+        "LegalCopyright": "Shanghai Best Oray Information Technology Co., Ltd.",
+        "OriginalFilename": "",
+        "ProductName": "SunloginClient",
+        "ProductVersion": "2.0.0.33017"
+      },
+      {
+        "CompanyName": "上海贝锐信息科技股份有限公司",
+        "FileDescription": "向日葵远程控制",
+        "FileVersion": "2.0.0.33017",
+        "InternalName": "SunloginClient",
+        "LegalCopyright": "上海贝锐 版权所有",
+        "OriginalFilename": "",
+        "ProductName": "贝锐向日葵",
+        "ProductVersion": "2.0.0.33017"
+      }
+    ],
+    "work/windows/daemon/plugins/sl-control-desktop.dll": [
+      {
+        "CompanyName": "上海貝銳信息科技股份有限公司",
+        "FileDescription": "向日葵遠程控制",
+        "FileVersion": "2.0.0.27976",
+        "InternalName": "SunloginClient",
+        "LegalCopyright": "上海貝銳 版權所有",
+        "OriginalFilename": "",
+        "ProductName": "向日葵遠程控制",
+        "ProductVersion": "2.0.0.27976"
+      },
+      {
+        "CompanyName": "Shanghai Best Oray Information Technology Co., Ltd.",
+        "FileDescription": "SunloginClient",
+        "FileVersion": "2.0.0.27976",
+        "InternalName": "SunloginClient",
+        "LegalCopyright": "Shanghai Best Oray Information Technology Co., Ltd.",
+        "OriginalFilename": "",
+        "ProductName": "SunloginClient",
+        "ProductVersion": "2.0.0.27976"
+      },
+      {
+        "CompanyName": "上海贝锐信息科技股份有限公司",
+        "FileDescription": "向日葵远程控制",
+        "FileVersion": "2.0.0.27976",
+        "InternalName": "SunloginClient",
+        "LegalCopyright": "上海贝锐 版权所有",
+        "OriginalFilename": "",
+        "ProductName": "贝锐向日葵",
+        "ProductVersion": "2.0.0.27976"
+      }
+    ]
+  },
+  "selected_native_imports": {
+    "work/windows/daemon/slsdk.dll": {
+      "KERNEL32.dll": [
+        "IsDBCSLeadByteEx",
+        "InterlockedFlushSList",
+        "InterlockedPushEntrySList",
+        "InterlockedPopEntrySList",
+        "InitializeSListHead"
+      ],
+      "USER32.dll": [
+        "LockWorkStation",
+        "SendInput",
+        "GetCursorPos",
+        "OpenInputDesktop",
+        "SetCursorPos"
+      ],
+      "GDI32.dll": [
+        "BitBlt"
+      ],
+      "ADVAPI32.dll": [
+        "CreateProcessAsUserW"
+      ]
+    },
+    "work/windows/daemon/SLDesktopAgent.exe": {
+      "slsdk.dll": [
+        "SLInitialize",
+        "SLUninitialize",
+        "SLCreateClientEx",
+        "SLClientRunDesktopAgent",
+        "SLClientRunDragServer",
+        "SLOpenLog",
+        "SLDestroyClient"
+      ],
+      "KERNEL32.dll": [
+        "InitializeSListHead"
+      ]
+    },
+    "work/windows/daemon/oplus_remote_ui.exe": {
+      "kernel32.dll": [
+        "InitializeSListHead"
+      ],
+      "user32.dll": [
+        "LockWorkStation",
+        "OpenInputDesktop"
+      ]
+    },
+    "work/windows/daemon/plugins/sl-net-p2p.dll": {
+      "KERNEL32.dll": [
+        "InterlockedFlushSList",
+        "InitializeSListHead"
+      ]
+    },
+    "work/windows/daemon/plugins/sl-client-desktop.dll": {
+      "KERNEL32.dll": [
+        "InterlockedPushEntrySList",
+        "InterlockedPopEntrySList",
+        "InitializeSListHead",
+        "InterlockedFlushSList"
+      ],
+      "USER32.dll": [
+        "LockWorkStation",
+        "SendInput",
+        "GetCursorPos",
+        "OpenInputDesktop",
+        "SetCursorPos"
+      ],
+      "GDI32.dll": [
+        "BitBlt"
+      ],
+      "ADVAPI32.dll": [
+        "CreateProcessAsUserW"
+      ]
+    },
+    "work/windows/daemon/plugins/sl-control-desktop.dll": {
+      "KERNEL32.dll": [
+        "InitializeSListHead",
+        "InterlockedPopEntrySList",
+        "InterlockedPushEntrySList",
+        "InterlockedFlushSList"
+      ],
+      "USER32.dll": [
+        "SendInput",
+        "SetCursorPos",
+        "GetCursorPos",
+        "OpenInputDesktop"
+      ],
+      "GDI32.dll": [
+        "BitBlt"
+      ]
+    }
+  },
+  "protobuf": {
+    "binary": "work/windows/daemon/plugins/sl-net-p2p.dll",
+    "descriptors": [
+      {
+        "name": "p2p_cmd.proto",
+        "file_offset": "0x3ed720",
+        "size": 246,
+        "descriptor": {
+          "name": "p2p_cmd.proto",
+          "package": "oray_p2p_cmd",
+          "message_type": [
+            {
+              "name": "p2p_cmd_punch",
+              "field": [
+                {
+                  "name": "transid",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING"
+                },
+                {
+                  "name": "ips",
+                  "number": 2,
+                  "label": "LABEL_REPEATED",
+                  "type": "TYPE_STRING"
+                },
+                {
+                  "name": "ports",
+                  "number": 3,
+                  "label": "LABEL_REPEATED",
+                  "type": "TYPE_INT32"
+                },
+                {
+                  "name": "seed",
+                  "number": 4,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING"
+                },
+                {
+                  "name": "stunkey",
+                  "number": 5,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING"
+                },
+                {
+                  "name": "request_time",
+                  "number": 6,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING"
+                },
+                {
+                  "name": "reply_time",
+                  "number": 7,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING"
+                }
+              ]
+            },
+            {
+              "name": "p2p_cmd_pkg",
+              "field": [
+                {
+                  "name": "punch",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "type_name": ".oray_p2p_cmd.p2p_cmd_punch",
+                  "oneof_index": 0
+                }
+              ],
+              "oneof_decl": [
+                {
+                  "name": "identity"
+                }
+              ]
+            }
+          ],
+          "syntax": "proto3"
+        },
+        "address": "0x1803eeb20",
+        "descriptor_sha256": "965004a58378f9532c0f0cebb57a79b9f7ef15b82831035e4d08f9660385c704",
+        "runtime_use_verified": false
+      }
+    ]
+  },
+  "evidence": [
+    {
+      "id": "E01",
+      "description": "Windows named pipes",
+      "path": "work/private-reverse/main/5.pretty.js",
+      "sha256": "361de93c9e9a8882ac4b37481beedbc2591603b5d1098e0ce2b9cb52ffc77cd7",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 142,
+          "end_line": 156,
+          "text": "    getDspUrl() {\n      return s.a.isMac() ? \"/tmp/oplus-dsp-ipc\" : s.a.isWin() ? String.raw`\\\\.\\pipe\\dspipc` : void 0\n    }\n    getRcUrl() {\n      return s.a.isMac() ? \"/tmp/dsprc-ipc\" : s.a.isWin() ? String.raw`\\\\.\\pipe\\dsprcipc` : void 0\n    }\n    getCastUrl() {\n      return s.a.isMac() ? \"/tmp/oplus-cast-ipc\" : s.a.isWin() ? String.raw`\\\\.\\pipe\\castipc` : void 0\n    }\n    getRcUiUrl() {\n      return s.a.isMac() ? \"\" : s.a.isWin() ? String.raw`\\\\.\\pipe\\dsprcuiipc` : void 0\n    }\n    getEXUrl() {\n      return s.a.isMac() ? \"/tmp/oplus-ex-ipc\" : s.a.isWin() ? String.raw`\\\\.\\pipe\\exipc` : void 0\n    }"
+        }
+      ]
+    },
+    {
+      "id": "E02",
+      "description": "HTTP over socketPath and JSON response",
+      "path": "work/sources/common/utils/httpProxy.js",
+      "sha256": "8440b5536586734250c9906bac5f1ae07366a673e9a45f03fd6d74c2ee65b1ee",
+      "kind": "static_original_code",
+      "excerpts": [
+        {
+          "start_line": 27,
+          "end_line": 65,
+          "text": "function httpRequest(socketPath, method, path, params = {}, timeout = 3000, retry = 3, retryDelay = 1000) {\n  // 参数合法性校验，不合法时使用默认值\n  if (typeof timeout !== 'number' || timeout <= 0) {\n    timeout = 3000;\n  }\n  \n  if (typeof retry !== 'number' || retry < 0 || !Number.isInteger(retry)) {\n    retry = 3;\n  }\n  \n  if (typeof retryDelay !== 'number' || retryDelay < 0) {\n    retryDelay = 1000;\n  }\n  \n  if (!logger) {\n    if (process.type === 'renderer') {\n      logger = require('@/render/bridge/logger').default\n    } else {\n      logger = require('@/main/bridge/logger').logger\n    }\n  }\n  \n  let isRequestInProgress = false; // 防止并发重复请求\n  \n  return new Promise((resolve, reject) => {\n    const logPath = maskSensitivePath(path)\n    logger.info(\"httpRequest\",\"origin request: \" + JSON.stringify({socketPath, params, path: logPath, timeout}))\n    const options = {\n      socketPath,\n      path: Object.keys(params).length > 0 ? `${path}?${new URLSearchParams(params).toString()}` : path,\n      method: method.toUpperCase(),\n    };\n\n    const executeRequest = (retriesLeft) => { \n      if (isRequestInProgress) {\n        logger.warn(TAG, `Request already in progress, skipping retry. path = ${logPath}`);\n        return;\n      }\n      "
+        },
+        {
+          "start_line": 74,
+          "end_line": 110,
+          "text": "      \n      try {\n        const req = http.request(options, (res) => {\n          let data = '';\n          res.on('data', (chunk) => {\n            data += chunk;\n          });\n          res.on('end', () => {\n            finish(() => {\n            // 各自模块需要在自己的请求结果内调用，这个日志调用会导致部分长日志也被打印出来，影响日志排查\n            // logger.info(TAG, `http request end: ${data}`); \n            if (res.statusCode >= 200 && res.statusCode < 300) {\n              if (data !== '') {\n                resolve(JSON.parse(data));\n              } else {\n                resolve(null); // 如果响应没有数据，可以返回null\n              }\n            } else {\n              if (retriesLeft > 0) {\n                scheduleRetry(retriesLeft - 1); // 使用延迟重试\n              } else {\n                reject(new Error(`HTTP error ${res.statusCode}`));\n              }\n            }\n            })\n          });\n        });\n\n        req.on('error', (e) => {\n          isRequestInProgress = false;\n          logger.error(TAG, `http request error: path=${logPath}, error=${e}`);\n          if (isNamedPipeMissingError(e)) {\n            reject(e);\n            return;\n          }\n          if (retriesLeft > 0) {\n            scheduleRetry(retriesLeft - 1); // 使用延迟重试"
+        }
+      ]
+    },
+    {
+      "id": "E03",
+      "description": "Windows service repair and user helper",
+      "path": "work/private-reverse/main/81.pretty.js",
+      "sha256": "e7fe638eb5f249ec8228c53570d703707750dfe39ea2f9a0661025ca2154f5ba",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 98,
+          "end_line": 131,
+          "text": "      } else {\n        if (u) return i.logger.warn(l, `startRemoteControlService skipped: UAC blocked (failCount=${c}), will not trigger UAC again`), R(), {\n          ret: -1,\n          blocked: !0\n        };\n        if (await C(\"OplusRemoteService\")) e = {\n          ret: 0,\n          skipped: !0\n        };\n        else {\n          const t = o.a.join(a.default.getAppExePath(), \"OplusConnectUtils.exe\");\n          let n = 0;\n          await C(\"OplusRemoteService Dev\") ? (n = await _.default.ShellExecuteEx(t, o.a.dirname(t), \"/stopRcDevAndRepair\", \"runas\", !1), i.logger.info(l, \"stopRcDevAndRepair result:\" + n)) : (n = await _.default.ShellExecuteEx(t, o.a.dirname(t), \"/repairRcService\", \"runas\", !1), i.logger.info(l, \"repairRcService result:\" + n)), e = {\n            ret: n\n          }, -1223 === n ? (c++, i.logger.warn(l, `User cancelled RC service UAC, failCount=${c}/1`), c > 1 && (u = !0, i.logger.warn(l, \"RC service UAC blocked: exceeded max retry(1), no more UAC prompts\"))) : n < 0 ? (c++, i.logger.warn(l, `RC service UAC failed with code:${n}, failCount=${c}/1`), c > 1 && (u = !0, i.logger.warn(l, \"RC service UAC blocked: exceeded max retry(1) due to error\"))) : c = 0\n        }\n      }\n      return R(), e\n    }().finally((function() {\n      T = null\n    })), T)\n  }\n\n  function p() {\n    return !!T\n  }\n\n  function R() {\n    if (!m(\"oplus_remote_ui.exe\")) {\n      let e = o.a.resolve(__dirname, \"../../daemon/oplus_remote_ui.exe\");\n      if (a.default.isDev() && (e = o.a.resolve(__dirname, \"../../target/debug/oplus_remote_ui.exe\")), i.logger.info(l, \"oplus_remote_ui path:\" + e), E.existsSync(e)) {\n        const t = g(e, [], S);\n        i.logger.info(l, \"oplus_remote_ui start, pid=\" + (t && t.pid))\n      } else i.logger.error(l, \"file not found:\" + e)"
+        }
+      ]
+    },
+    {
+      "id": "E04",
+      "description": "RC local initialization",
+      "path": "work/private-reverse/main/423.pretty.js",
+      "sha256": "adc4d96138f5ad7dcfefb8d273510ddaa895867c6768a6ca106f158ad69d39f4",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 347,
+          "end_line": 358,
+          "text": "    }), Object(P.SubscribePermissionInit)(), t && Object(L.b)(), t && Object(L.c)(), Object(C.b)(), (async () => {\n      let e = null;\n      try {\n        const t = {\n          user_path: S.default.getHomeDir()\n        };\n        e = await Object(w.a)(S.default.getRcUrl(), \"GET\", \"/init?scope=5&params=\" + btoa(JSON.stringify(t)), {}, 2e4)\n      } catch (e) {\n        T.logger.error(\"rc-control\", \"/init error\" + e)\n      }\n      T.logger.info(\"rc-control\", \"init result: \" + JSON.stringify(e))\n    })(), \"undefined\" != typeof setTimeout && setTimeout(() => {"
+        }
+      ]
+    },
+    {
+      "id": "E05",
+      "description": "Cloud API paths and signed envelope",
+      "path": "work/private-reverse/main/152.pretty.js",
+      "sha256": "bbc93602181619e22bc46a594083dc072427bb5d7a11177fd03ef404299fe56e",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 124,
+          "end_line": 176,
+          "text": "  function u(e, t, n = {}) {\n    try {\n      let a = {\n          rsaPublicKey: r.default.getRsaPublicKey(),\n          appKey: r.default.getAppKey(),\n          secret: r.default.getSecret(),\n          os: r.default.getAppVersion(),\n          appVersion: r.default.getAppVersionCode()\n        },\n        o = Object(i.b)({\n          scene: a.scene,\n          content: t\n        }),\n        _ = o.realkey;\n      o.realkey && delete o.realkey;\n      let s = Object(i.d)(),\n        E = (new Date).getTime(),\n        l = Object(i.e)(3),\n        c = Object(i.c)({\n          appKey: a.appKey,\n          timestamp: E,\n          nonce: l,\n          path: e,\n          jsonStr: JSON.stringify(o),\n          stringA: s,\n          secret: a.secret\n        });\n      return {\n        headers: {\n          appKey: a.appKey,\n          sign: c,\n          timestamp: E,\n          nonce: l,\n          os: a.os,\n          appVersion: a.appVersion,\n          ...n\n        },\n        data: o,\n        realkey: _\n      }\n    } catch (e) {\n      o.logger.error(\"getDataAnHeader\", e)\n    }\n  }\n  const T = {\n      regionInfoPath: \"/remote-desktop/pc/common/v1/region-info\",\n      registerDevicePath: \"/remote-desktop/pc/device/v1/register\",\n      updateDeviceNamePath: \"/remote-desktop/pc/device/v1/update-device-name\",\n      generatorCodePath: \"/remote-desktop/pc/device/v1/generator-code\",\n      xrkServerPath: \"/remote-desktop/pc/device/v1/xrk-server-addr\",\n      wsPath: \"/ws-remote-desktop\",\n      genClientidPath: \"/remote-desktop/pc/device/v1/generator-client-id\"\n    },"
+        },
+        {
+          "start_line": 182,
+          "end_line": 204,
+          "text": "  function d(e, t = {}) {\n    try {\n      let {\n        data: n,\n        headers: a,\n        realkey: i\n      } = u(T.regionInfoPath, e, t);\n      return S({\n        url: T.regionInfoPath,\n        method: \"post\",\n        headers: a,\n        data: n,\n        _requestEncrypt: !1,\n        _responseEncrypt: !0,\n        _realkey: i\n      })\n    } catch (e) {\n      o.logger.error(\"getRegionInfoApi\", e)\n    }\n  }\n\n  function N(e, t = \"\", n = {}) {\n    let {"
+        }
+      ]
+    },
+    {
+      "id": "E06",
+      "description": "Regional routing, SDK bootstrap and registration",
+      "path": "work/private-reverse/main/64.pretty.js",
+      "sha256": "4ac2de9ee8e6970cb0a04041d9fef2b21b4fe0e47f9515e3b0aa78f309ebae39",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 318,
+          "end_line": 354,
+          "text": "  async function Ce() {\n    return new Promise((e, t) => {\n      let n = {\n        accountRegisterLocation: b ? B : \"\"\n      };\n      Ae(\"getRegionDomain\", () => Object(a.c)(n, q)).then(t => {\n        let n = \"\";\n        E.logger.info(p, \"get domain res: \" + JSON.stringify(t)), t && t.data && \"0\" == t.code && (b ? (n = t.data.accountRegisterDomain || \"\", B = t.data.accountServerRegion ? t.data.accountServerRegion : B, C.set(`deviceData${b}.region`, B), E.logger.info(p, \"get domain accountServerRegion: \" + B)) : (n = t.data.serverDomain || \"\", B = t.data.serverRegion ? t.data.serverRegion : B, C.set(`deviceData${b}.region`, B), E.logger.info(p, \"get domain serverRegion: \" + B)), j = {\n          userId: b,\n          url: n ? \"https://\" + n : \"\",\n          wsUrl: n ? `wss://${n}${a.d.wsPath}` : \"\",\n          region: B\n        }, C.set(\"serverInfo\", j), E.logger.info(p, \"get domain save serverInfo: \" + JSON.stringify(j))), e(t)\n      }).catch(t => {\n        e({\n          code: \"401\",\n          msg: t && t.msg ? t.msg : \"Failed to obtain regional domain name\"\n        })\n      })\n    })\n  }\n\n  function Me() {\n    return new Promise((e, t) => {\n      Ae(\"getXrkServer\", () => Object(a.g)({}, j.url, q)).then(t => {\n        if (E.logger.info(p, \"get xrk server: \" + JSON.stringify(t)), t && \"0\" == t.code) {\n          let e = t.data || {};\n          W = {\n            login_addr: e.loginAddr || \"\",\n            oppo_session: e.session || \"\",\n            region_name: e.regionName || \"\"\n          }, ke(W)\n        }\n        e(t)\n      }).catch(t => {\n        E.logger.error(p, \"get xrk server err: \" + t), e(t)\n      })"
+        },
+        {
+          "start_line": 420,
+          "end_line": 453,
+          "text": "            }\n            k = Object(i.f)(Object(i.f)(F + P) + D);\n            let n = V,\n              S = Y;\n            if (!n || \"000000\" === n) {\n              const e = (C.get(\"devicePublicData\") || {}).oafDeviceId || \"\";\n              e && \"000000\" !== e ? (n = e, V = e, E.logger.info(p, \"兜底从store读取有效oafDeviceId: \" + n)) : E.logger.warn(p, `oafDeviceId无效且store中也无有效值，当前值=\"${n}\"`)\n            }\n            if (!S) {\n              const e = (C.get(\"devicePublicData\") || {}).modelId || \"\";\n              e && (S = e, Y = e, E.logger.info(p, \"兜底从store读取有效modelId: \" + S))\n            }\n            const d = {\n              remoteDeviceId: f,\n              deviceIdSalt: D,\n              deviceIdCode: P,\n              deviceClientId: y,\n              extraInfoData: {\n                oafDeviceId: n,\n                modelId: S,\n                capabilities: Se\n              },\n              deviceIdPassword: k,\n              userId: b,\n              deviceType: G,\n              deviceName: w,\n              region: B,\n              remoteControlSwitch: U,\n              allowPasswordConnect: H,\n              version: _.default.getAppVersion()\n            };\n            E.logger.info(p, \"register device parameters: \" + JSON.stringify(d));\n            const O = await Ae(\"registerDeviceApi\", () => Object(a.e)(d, j.url, q));\n            if (E.logger.info(p, \"register device res: \" + JSON.stringify(O)), O && \"0\" == O.code) {"
+        },
+        {
+          "start_line": 497,
+          "end_line": 508,
+          "text": "                deviceIdCode: P,\n                deviceIdSalt: D,\n                deviceName: w,\n                cloudpassword: k,\n                headersParams: q,\n                isNetworkChanged: e,\n                isPasswordChange: \"用户密码更新\" === t || \"用户主动密码更新\" === t,\n                rebuildTrigger: n.rebuildTrigger,\n                skipAbnormalStateDetection: n.skipAbnormalStateDetection,\n                registerReasonText: n.registerReasonText\n              }), O\n            }"
+        },
+        {
+          "start_line": 706,
+          "end_line": 719,
+          "text": "  function fe(e = \"\") {\n    return new Promise((t, n) => {\n      const i = {\n        deviceIdCode: e,\n        deviceClientId: y\n      };\n      Object(a.b)(i, j.url, q).then(e => {\n        e && \"0\" == e.code && (P = e.data.deviceIdCode, E.logger.info(p, \"new deviceIdCode: \" + P), L[B] = P, C.set(\"deviceIdCodeData\", L), r.a.emit(o.RemoteControlDeviceEventType.DEVICE_ID_CODE, {\n          deviceIdCode: P\n        })), t(e)\n      }).catch(e => {\n        t({\n          code: \"4204\",\n          msg: e.msg ? e.msg : \"Failed to obtain unique device code\""
+        },
+        {
+          "start_line": 953,
+          "end_line": 961,
+          "text": "  async function ke(e = {}) {\n    try {\n      const t = btoa(encodeURIComponent(JSON.stringify({\n        ...e\n      })));\n      E.logger.info(p, \"request xrk info\");\n      let n = await Object(T.a)(_.default.getRcUrl(), \"GET\", \"/accept_oppo_addr_session?scope=5&params=\" + t);\n      E.logger.info(p, \"xrk info res: \" + JSON.stringify(n))\n    } catch (e) {"
+        }
+      ]
+    },
+    {
+      "id": "E07",
+      "description": "AES and HMAC helper",
+      "path": "work/private-reverse/main/77.pretty.js",
+      "sha256": "106bbb1637ae7ce58d31ac3bdbfb7b47e5863b8ca2c400b03891e034aab133b1",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 21,
+          "end_line": 66,
+          "text": "    let a, i;\n    return a = \"string\" == typeof t ? r.a.enc.Utf8.parse(t) : t, i = \"string\" == typeof n ? r.a.enc.Utf8.parse(n) : n, r.a.AES.encrypt(e, a, {\n      iv: i,\n      mode: r.a.mode.CBC,\n      padding: r.a.pad.Pkcs7\n    }).toString()\n  }\n\n  function _({\n    scene: e,\n    content: t,\n    aesKey: n = \"\"\n  }) {\n    n || (n = r.a.lib.WordArray.random(16).toString());\n    const i = n,\n      _ = r.a.lib.WordArray.random(8).toString(),\n      s = t ? JSON.stringify(t) : \"{}\";\n    return {\n      realkey: i,\n      key: Object(a.a)(e, i),\n      iv: _,\n      encryptContent: o(s, i, _)\n    }\n  }\n\n  function s(e, t, n) {\n    return function(e, t, n) {\n      let a, i;\n      return a = \"string\" == typeof t ? r.a.enc.Utf8.parse(t) : t, i = \"string\" == typeof n ? r.a.enc.Utf8.parse(n) : n, r.a.AES.decrypt(e, a, {\n        iv: i,\n        mode: r.a.mode.CBC,\n        padding: r.a.pad.Pkcs7\n      }).toString(r.a.enc.Utf8)\n    }(n, e, t)\n  }\n\n  function E(e) {\n    return function(e) {\n      return r.a.SHA256(e).toString()\n    }(e)\n  }\n\n  function l(e) {\n    return r.a.lib.WordArray.random(e).toString()\n  }\n  const c = e => {"
+        },
+        {
+          "start_line": 66,
+          "end_line": 83,
+          "text": "  const c = e => {\n      if (!e) return null;\n      let t = \"\";\n      for (let n in e) t += n.toLowerCase() + \"=\" + e[n] + \"&\";\n      return t = t.slice(0, t.length - 1), t\n    },\n    u = e => {\n      let t = \"\";\n      for (let n in e) t += e[n] + \"&\";\n      return t = t.slice(0, t.length - 1),\n        function(e, t) {\n          return function(e, t) {\n            var n = r.a.HmacSHA256(e, t);\n            return r.a.enc.Hex.stringify(n)\n          }(e, t)\n        }(t, e.secret)\n    }\n}"
+        }
+      ]
+    },
+    {
+      "id": "E08",
+      "description": "RSA-OAEP for remote-control envelope",
+      "path": "work/private-reverse/main/405.pretty.js",
+      "sha256": "bbc4f40ad0e17e39a18c717b401d70dd6bf4a3dea0ead2adc407673513357491",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 12,
+          "end_line": 26,
+          "text": "  }\n\n  function _(e, t) {\n    if (\"note\" === e) return function(e, t) {\n      const n = o(`-----BEGIN PUBLIC KEY-----\\n  ${r.default.getNoteRsaPublicKey()}\\n  -----END PUBLIC KEY-----`),\n        a = i.a.util.createBuffer(t, \"utf8\"),\n        _ = n.encrypt(a.getBytes(), \"RSAES-PKCS1-V1_5\");\n      return i.a.util.encode64(_)\n    }(0, t);\n    const n = o(`-----BEGIN PUBLIC KEY-----\\n  ${r.default.getRsaPublicKey()}\\n  -----END PUBLIC KEY-----`),\n      a = i.a.util.createBuffer(t, \"utf8\"),\n      _ = n.encrypt(a.getBytes(), \"RSA-OAEP\");\n    return i.a.util.encode64(_)\n  }\n}"
+        }
+      ]
+    },
+    {
+      "id": "E09",
+      "description": "WebSocket query and outgoing encryption",
+      "path": "work/private-reverse/main/90.pretty.js",
+      "sha256": "c418a90488c44abd55e96132cad7fd436269a221793c20a79234bfbad33e7cc9",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 434,
+          "end_line": 472,
+          "text": "          }, 5e3), m.logger.info(x, \"Active disconnect timer started, will reset in 5 seconds if no query received\")) : !1 === e.data && this.activeDisconnectTimer && (clearTimeout(this.activeDisconnectTimer), this.activeDisconnectTimer = null, m.logger.info(x, \"Active disconnect timer cleared due to manual reset\"))\n        }), R.a.off(\"get_current_connect_method\"), R.a.on(\"get_current_connect_method\", () => {\n          let e = \"deviceIDPassword\";\n          this.lastConnectMethod && (e = this.lastConnectMethod), m.logger.debug(x, \"返回当前连接方式:\" + e), this.getConnectMethod(e)\n        }), (!this.isReconnect || this.isReconnect && this.reconnectAttemptCount <= this.maxCount) && (this.state = 2, R.a.emit(C.RemoteControlDeviceEventType.WS_STATE, {\n          state: this.state\n        }), m.logger.info(x, \"WebSocket connecting state:\" + this.state)), this.remoteDeviceId = e.remoteDeviceId || \"\", this.remoteFileSessionId = `${this.remoteDeviceId||\"remote\"}-${Date.now()}-${Object(I.e)(8)}`, this.deviceIdCode = e.deviceIdCode || \"\", this.deviceIdSalt = e.deviceIdSalt || \"\", this.deviceName = e.deviceName || \"\", this.cloudpassword = e.cloudpassword || \"\", this.connectAccessToken = e.headersParams.connectAccessToken || \"\", this.connectBrand = e.headersParams.connectBrand || \"\", this.deviceClientId = e.headersParams.clientId || \"\", !this.connectAccessToken && global.isRemoteControl && (\"deviceIDPassword\" === this.lastConnectMethod ? m.logger.info(x, \"Active remote control session using deviceIDPassword (no account token)\") : m.logger.warn(x, \"connectAccessToken is empty during an active session (non-password mode)\")), m.logger.info(x, \"ws connectAccessToken: \" + B.a.maskSensitiveWord(this.connectAccessToken)), m.logger.info(x, \"ws connectBrand: \" + this.connectBrand), this.nonce = Object(I.e)(3), this.aesKey = Object(I.e)(16), this.wsKey = Object(A.a)(this.config.publicKey, this.aesKey), this.wsAc = Object(I.f)(this.cloudpassword + this.nonce), this.timestamp = (new Date).getTime();\n        let t = Object(I.c)({\n          appKey: this.config.appKey,\n          timestamp: this.timestamp,\n          nonce: this.nonce,\n          path: p.d.wsPath,\n          jsonStr: \"\",\n          stringA: null,\n          secret: this.config.secret\n        });\n        const a = {\n          url: this.wsUrl,\n          query: O({\n            id: this.remoteDeviceId,\n            type: this.type,\n            sign: t,\n            appKey: this.config.appKey,\n            timestamp: this.timestamp,\n            nonce: this.nonce,\n            os: this.config.os,\n            appVersion: this.config.appVersion,\n            wsAc: this.wsAc,\n            wsKey: this.wsKey,\n            connectAccessToken: this.connectAccessToken,\n            connectBrand: this.connectBrand,\n            clientId: this.deviceClientId\n          }),\n          greet: this.greet\n        };\n        this.socket = ((e = N) => {\n          const t = new S;\n          return new d(e, t, 0)\n        })(a), this.socket.subscribe(\"open\", () => {"
+        },
+        {
+          "start_line": 631,
+          "end_line": 650,
+          "text": "    sendMessage(e, t) {\n      try {\n        if (e && e.clientCode) {\n          const t = e.clientCode.toString();\n          (t.startsWith(\"4\") || t.startsWith(\"5\")) && (m.logger.warn(\"RC_ERROR_MESSAGE\", `Sending error message to mobile device - Code: ${t}, Message: ${e.clientMsg||\"Unknown error\"}, MessageId: ${e.messageId||\"Unknown\"}, RemoteDeviceId: ${e.remoteDeviceId||\"Unknown\"}`), m.logger.info(\"RC_ERROR_DETAIL\", \"Full error message content: \" + JSON.stringify(e)))\n        }\n        if (this.socket) {\n          if (t) return this.socket.sendMessage(e, {\n            transformJSON: !0\n          }), void m.logger.info(x, \"Sent message via WebSocket: \" + e.messageId);\n          let n = Object(I.b)({\n            aesKey: this.aesKey,\n            content: e\n          });\n          this.socket.sendMessage(n, {\n            transformJSON: !0\n          })\n        } else m.logger.info(x, \"socket instance,cannot send message\")\n      } catch (e) {\n        m.logger.error(x, \"socket send message error: \" + e)"
+        }
+      ]
+    },
+    {
+      "id": "E10",
+      "description": "Incoming WebSocket decrypt and dispatch",
+      "path": "work/private-reverse/main/90.pretty.js",
+      "sha256": "c418a90488c44abd55e96132cad7fd436269a221793c20a79234bfbad33e7cc9",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 517,
+          "end_line": 528,
+          "text": "        }), this.socket.subscribe(\"message\", e => {\n          let {\n            messageId: t,\n            iv: n,\n            encryptContent: a,\n            type: i\n          } = e, r = {};\n          a && (r = JSON.parse(Object(I.a)(this.aesKey, n, a))), r.body && \"string\" == typeof r.body && (r.body = JSON.parse(r.body)), m.logger.info(x, `WebSocket receive message: ${re(r)}, messageId: ${t}`), \"FORWARD_DATA\" == i ? this.forwardData(r, t) : \"NOTIFY_DATA\" == i ? this.notifyData(r) : m.logger.info(x, \"WS has received a message that has not been processed yet: \" + re(r))\n        }), this.socket.subscribe(\"error\", e => {\n          if (this.isAbandoned) m.logger.warn(x, \"WebSocket error ignored: instance is abandoned, sessionId=\" + this._managedSessionId);\n          else {\n            if (global.wsClient && global.wsClient !== this) return m.logger.warn(x, \"WebSocket error ignored: instance is not current global.wsClient, sessionId=\" + this._managedSessionId), void(this.isAbandoned = !0);"
+        }
+      ]
+    },
+    {
+      "id": "E11",
+      "description": "Remote-control command numbers",
+      "path": "work/private-reverse/main/90.pretty.js",
+      "sha256": "c418a90488c44abd55e96132cad7fd436269a221793c20a79234bfbad33e7cc9",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 734,
+          "end_line": 833,
+          "text": "    }\n    forwardData(e, t) {\n      if (Object(v.a)()) return void this.handleRcServiceUnavailableForward(e, t);\n      let n = \"\",\n        a = !1;\n      if (e.body && e.body.currentDevice && (!e.body.currentDevice.deviceId, n = e.body.currentDevice.deviceId || e.body.currentDevice.deviceName), m.logger.info(x, `设备ID比较: 本地存储设备id: ${this.phoneDeviceId}, 本次接收消息设备id: ${n}`), \"\" == this.phoneDeviceId || \"\" == n || n == this.phoneDeviceId)\n        if (\"PROB\" != e.command && (this.phoneDeviceIdCheck = n, m.logger.info(x, \"phone-deviceid-check: \" + this.phoneDeviceIdCheck)), \"1003\" == e.command) {\n          let n = e.body || {\n            devicePower: \"\",\n            deviceName: \"\"\n          };\n          this.devicePower(n);\n          let a = this.createResponse({\n            messageId: t,\n            remoteDeviceId: e.remoteDeviceId || this.remoteDeviceId,\n            clientCode: \"200\",\n            clientMsg: \"success\",\n            body: {}\n          });\n          this.sendMessage(a)\n        } else if (\"1004\" == e.command) this.cancelRemoteControl({\n        messageId: t,\n        content: e,\n        event_num: 6\n      });\n      else if (\"1005\" == e.command) this.cancelRemoteControl({\n        messageId: t,\n        content: e,\n        event_num: 4\n      });\n      else if (\"1006\" == e.command) this.cancelRemoteControl({\n        messageId: t,\n        content: e,\n        event_num: 6\n      });\n      else if (\"9001\" == e.command) {\n        let n = z.get(\"rm_link_sum\") || 0;\n        n += 1, z.set(\"rm_link_sum\", n), R.a.emit(\"rm-link-deplete-interval\"), this.startRemoteControl({\n          messageId: t,\n          content: e,\n          event_num: 1\n        })\n      } else if (\"9002\" == e.command) {\n        let n = e.body.currentDevice.opVersion,\n          a = g.a.isMac();\n        m.logger.info(x, `rm_remote_file_start: opVersion: ${n}, isMac: ${a}`), a && n && n >= 150150010 ? Object(D.j)().then(n => {\n          m.logger.info(x, \"rm_remote_file_start: hasPermission: \" + n), n ? this.startRemoteControl({\n            messageId: t,\n            content: e,\n            event_num: 2\n          }) : this.sendNoFullDiskPermissionMessage({\n            messageId: t,\n            content: e,\n            event_num: 2\n          })\n        }) : this.startRemoteControl({\n          messageId: t,\n          content: e,\n          event_num: 2\n        })\n      } else if (\"9003\" == e.command) this.stopRemoteControl({\n        messageId: t,\n        content: e,\n        event_num: 3\n      });\n      else if (\"9004\" == e.command) this.stopRemoteControl({\n        messageId: t,\n        content: e,\n        event_num: 4\n      });\n      else if (\"9005\" == e.command || \"1001\" == e.command) {\n        let n = z.get(\"rm_link_sum\") || 0;\n        n += 1, z.set(\"rm_link_sum\", n), R.a.emit(\"rm-link-deplete-interval\"), this.startRemoteControl({\n          messageId: t,\n          content: e,\n          event_num: 5\n        })\n      } else if (\"9006\" == e.command || \"1002\" == e.command) this.stopRemoteControl({\n        messageId: t,\n        content: e,\n        event_num: 6\n      });\n      else if (\"4001\" == e.command) Object(P.a)(this, {\n        messageId: t,\n        content: e\n      });\n      else if (\"4002\" == e.command) Object(P.c)(this, {\n        messageId: t,\n        content: e\n      });\n      else if (\"4003\" == e.command) Object(P.b)(this, {\n        messageId: t,\n        content: e\n      });\n      else if (\"4004\" == e.command) Object(P.f)(this, {\n        messageId: t,\n        content: e\n      });\n      else if (\"1020\" == e.command) this.getSessions({\n        messageId: t,"
+        }
+      ]
+    },
+    {
+      "id": "E12",
+      "description": "Local start and stop payloads",
+      "path": "work/private-reverse/main/90.pretty.js",
+      "sha256": "c418a90488c44abd55e96132cad7fd436269a221793c20a79234bfbad33e7cc9",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 1191,
+          "end_line": 1208,
+          "text": "      }, this.startMessageIdList.push(n), V && H.default.storeVolumeSnapshot();\n      try {\n        let e = \"deviceIDPassword\";\n        t && t.body && t.body.connectMethod && (e = t.body.connectMethod), this.lastConnectMethod = e, this.getConnectMethod(e), m.logger.info(x, \"start_remote_control url connectMethod: \" + e);\n        let r = this.deviceName;\n        t.body && t.body.currentDevice && (r = t.body.currentDevice.deviceName, this.lastConnectedDeviceName = r);\n        const o = JSON.stringify({\n          event_num: a,\n          device_id: this.deviceIdCode,\n          device_name: encodeURIComponent(r),\n          heytap_account: \"\",\n          mode_id: \"\",\n          connect_method: e,\n          message_id: n\n        });\n        m.logger.info(x, \"rc_and_rf_event url params: \" + o);\n        let _ = await Object(M.a)(f.default.getRcUrl(), \"GET\", \"/rc_and_rf_event?scope=5&params=\" + btoa(encodeURIComponent(o)), {}, this.timeout + 1e3);\n        if (m.logger.info(x, \"/rc_and_rf_event Response: \" + JSON.stringify(_)), _ && -101 == _.status) {"
+        },
+        {
+          "start_line": 1300,
+          "end_line": 1308,
+          "text": "      try {\n        const e = JSON.stringify({\n          event_num: a,\n          device_id: this.deviceIdCode,\n          message_id: n\n        });\n        m.logger.info(x, \"rc_and_rf_event url params: \" + e);\n        let t = await Object(M.a)(f.default.getRcUrl(), \"GET\", \"/rc_and_rf_event?scope=5&params=\" + btoa(encodeURIComponent(e)), {}, this.timeout + 1e3);\n        if (m.logger.info(x, \"/rc_and_rf_event Response: \" + JSON.stringify(t)), t && (-101 == t.status || -102 == t.status)) {"
+        }
+      ]
+    },
+    {
+      "id": "E13",
+      "description": "Restart, active-state query and cleanup",
+      "path": "work/private-reverse/main/90.pretty.js",
+      "sha256": "c418a90488c44abd55e96132cad7fd436269a221793c20a79234bfbad33e7cc9",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 967,
+          "end_line": 979,
+          "text": "      try {\n        const e = JSON.stringify({\n          device_id: this.deviceIdCode,\n          message_id: n,\n          should_lock_screen: void 0 === z.get(\"lockScreenAfterRemoteControl\") || z.get(\"lockScreenAfterRemoteControl\") || !1\n        });\n        m.logger.info(x, \"restart_session_opt url params: \" + e);\n        let t = await Object(M.a)(f.default.getRcUrl(), \"GET\", \"/restart_session_opt?scope=5&params=\" + btoa(encodeURIComponent(e)), {}, this.timeout + 1e3);\n        if (m.logger.info(x, \"/restart_session_opt Response: \" + JSON.stringify(t)), !t || 200 !== t.status || !0 !== t.data && \"true\" !== t.data) {\n          const e = t && 409 === t.status;\n          clearTimeout(i), this.clearStartControlData(n), this.startMessageIdList = this.startMessageIdList.filter(e => e !== n), this.startMessageId === n && (this.startMessageId = \"\"), this.clearGetSessionData(n);\n          const r = this.createResponse({\n            messageId: n,"
+        },
+        {
+          "start_line": 2149,
+          "end_line": 2168,
+          "text": "    async queryRemoteControlActiveState() {\n      try {\n        const e = await Object(M.a)(f.default.getRcUrl(), \"GET\", \"/get_remote_control_active_state?scope=5\", {}, 1e3, 0);\n        m.logger.info(x, \"/get_remote_control_active_state Response: \" + JSON.stringify(e));\n        const t = !!e && 200 === e.status;\n        let n = t && e.data || {};\n        return \"string\" == typeof n && (n = JSON.parse(n)), {\n          querySuccess: t,\n          isActive: t && !!n.is_active\n        }\n      } catch (e) {\n        return m.logger.error(x, \"Failed to query remote control active state: \" + e), {\n          querySuccess: !1,\n          isActive: !1\n        }\n      }\n    }\n    async detectAndCleanAbnormalState() {\n      try {\n        if (Object(w.a)()) return m.logger.warn(x, `detectAndCleanAbnormalState: network is offline (status=${globalThis.__dsNetworkStatus__}), skip detection`), !1;"
+        },
+        {
+          "start_line": 2181,
+          "end_line": 2209,
+          "text": "        this.startMessageId = \"\", this.stopMessageId = \"\", this.phoneDeviceId = \"\", this.startMessageIdList = [], this.clearStartControlData(), this.clearStopControlData();\n        const e = JSON.stringify({\n          device_id: this.deviceIdCode,\n          message_id: this._generateUniqueMessageId(\"state_recovery_\")\n        });\n        await Object(M.a)(f.default.getRcUrl(), \"GET\", \"/clear_state?scope=5&params=\" + btoa(encodeURIComponent(e)), {}, 3e3), m.logger.info(x, \"State recovery completed using clear_state\")\n      } catch (e) {\n        m.logger.error(x, \"State recovery failed: \" + e)\n      }\n    }\n    async clearBackendStatesAsync() {\n      try {\n        const e = JSON.stringify({\n          device_id: this.deviceIdCode,\n          message_id: this._generateUniqueMessageId(\"cleanup_\")\n        });\n        await Object(M.a)(f.default.getRcUrl(), \"GET\", \"/clear_state?scope=5&params=\" + btoa(encodeURIComponent(e)), {}, 3e3), m.logger.info(x, \"Backend states cleared successfully using clear_state\")\n      } catch (e) {\n        m.logger.error(x, \"Failed to clear backend states: \" + e)\n      }\n    }\n    async silentClearBackendStatesAsync() {\n      try {\n        const e = JSON.stringify({\n          device_id: this.deviceIdCode,\n          message_id: this._generateUniqueMessageId(\"silent_cleanup_\")\n        });\n        await Object(M.a)(f.default.getRcUrl(), \"GET\", \"/silent_clear_state?scope=5&params=\" + btoa(encodeURIComponent(e)), {}, 3e3), m.logger.info(x, \"Backend states cleared silently using silent_clear_state\")\n      } catch (e) {"
+        }
+      ]
+    },
+    {
+      "id": "E14",
+      "description": "RC/RF subscriptions and exact callback spellings",
+      "path": "work/private-reverse/main/113.pretty.js",
+      "sha256": "147808c20d26fda1a9ead8171ce0b8f7a7d1a61e1067940745cf99cb55eacc2f",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 125,
+          "end_line": 137,
+          "text": "  function v() {\n    u.logger.info(R, \"SubscribeConnectionInit: 开始订阅IPC事件\"), i.default.subscribeRc(o.RemoteControlConnectEventType.REMOTE_CONTROL_CALLBACK, e => {\n      try {\n        if (u.logger.info(R, \"REMOTE_CONTROL_CALLBACK success message :\" + e), \"[remote_control] message\" == e) return;\n        const {\n          event: t,\n          ...n\n        } = JSON.parse(e);\n        \"OnRCStateChange\" === t ? ((e => {\n          if (u.logger.info(R, \"远程桌面业务的状态：\" + e.error), \"RC_Start_Sucessful\" === e.error) u.logger.info(R, \"RC_Start_Sucessful: \" + JSON.stringify(e)), Object(s.e)(!0, 1), g = 1, y(\"start\", e), r.a.emit(\"rm-link-deplete-timeout\", {\n            status: \"success\"\n          }), console.log(o.RightClickType.GET_REMOTE_CONNECTION_STATE, e), Object(I.d)({\n            requestId: global.currentLinkRequestId || e.messageId,"
+        },
+        {
+          "start_line": 164,
+          "end_line": 173,
+          "text": "    }), i.default.subscribeRc(o.RemoteControlConnectEventType.REMOTE_FILE_CALLBACK, e => {\n      try {\n        if (\"[remote_control] message\" == e) return;\n        u.logger.info(R, \"REMOTE_FILE_CALLBACK success message: \" + e);\n        const {\n          event: t,\n          ...n\n        } = JSON.parse(e);\n        \"OnRFStateChange\" === t ? ((e => {\n          if (u.logger.info(R, \"远程文件业务的状态：\" + e.error), \"RF_Start_Sucessful\" === e.error) global.wsClient && (global.wsClient.activeConnectEventNum = 2, global.wsClient.startMessageId = \"\", u.logger.info(R, \"文件业务连接成功，设置 activeConnectEventNum=2\")), y(\"start\", e);"
+        },
+        {
+          "start_line": 182,
+          "end_line": 199,
+          "text": "    }), i.default.subscribeRc(o.RemoteControlConnectEventType.REMOTE_ALL_CALLBACK, e => {\n      try {\n        if (u.logger.info(R, \"REMOTE_ALL_CALLBACK success message:\" + e), \"[remote_control] message\" == e) return;\n        const {\n          event: t,\n          ...n\n        } = JSON.parse(e);\n        \"OnRCAndRFStateChange\" === t ? \"RCAndRF_Start_Error_Timeout\" === n.error ? (p.emit(o.RemoteControlConnectEventType.REMOTE_CONTROL_CALLBACK, JSON.parse(e)), F(n).catch(e => u.logger.error(R, \"OnRcAndRfStateChange async error: \" + e))) : (F(n).catch(e => u.logger.error(R, \"OnRcAndRfStateChange async error: \" + e)), \"RCAndRF_Stop_Sucessful\" !== n.error && \"RCAndRF_Stop_Error_Unkown\" !== n.error && \"RCAndRF_Stop_Error_Timeout\" !== n.error || p.emit(o.RemoteControlConnectEventType.REMOTE_CONTROL_CALLBACK_STOP, JSON.parse(e))) : \"OnRCAndRFLogInStateChange\" === t && (\"RCAndRF_LogIn_Sucessful\" !== n.error && \"RCAndRF_LogIn_Error_Failed\" !== n.error || (p.emit(o.RemoteControlConnectEventType.REMOTE_CONTROL_CALLBACK, JSON.parse(e)), Object(I.b)({\n          stateType: \"login\",\n          stateResult: \"RCAndRF_LogIn_Sucessful\" === n.error ? \"success\" : \"failed\",\n          errorCode: \"RCAndRF_LogIn_Error_Failed\" === n.error ? A : void 0,\n          errorMsg: \"RCAndRF_LogIn_Error_Failed\" === n.error ? \"rc-daemon 登录 sunf 失败\" : void 0,\n          previousState: \"connecting\",\n          currentState: \"RCAndRF_LogIn_Sucessful\" === n.error ? \"logged_in\" : \"login_failed\"\n        })))\n      } catch (e) {\n        u.logger.error(R, \"REMOTE_ALL_CALLBACK error\" + e)\n      }"
+        }
+      ]
+    },
+    {
+      "id": "E15",
+      "description": "Remote file browsing native calls",
+      "path": "work/private-reverse/main/142.pretty.js",
+      "sha256": "ae81a49d4e85265cd3196aeb31b17c4375863481f975fb0a6dc10200f57d5b73",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 61,
+          "end_line": 122,
+          "text": "        remoteDeviceId: n.remoteDeviceId || e.remoteDeviceId,\n        clientCode: \"80101\",\n        clientMsg: \"The dirPath parameter is required and cannot be empty.\",\n        body: []\n      }), !0);\n      if (\"HOME_DIR\" === i) {\n        const a = Object(r.isWindows)() ? [{\n          name: \"THIS_PC\",\n          path: \"/THIS_PC\"\n        }] : [{\n          name: T,\n          path: T\n        }];\n        return e.sendMessage(d({\n          messageId: t,\n          remoteDeviceId: n.remoteDeviceId || e.remoteDeviceId,\n          body: a\n        }), !0)\n      }\n      if (\"DEFAULT_SAVE_PATH\" === i) {\n        const i = Object(o.getLocalStorePath)();\n        return a.logger.info(u, \"getLocalStorePath: \" + i), e.sendMessage(d({\n          messageId: t,\n          remoteDeviceId: n.remoteDeviceId || e.remoteDeviceId,\n          body: [{\n            name: E.basename(i),\n            path: i\n          }]\n        }), !0)\n      }\n      let _;\n      if (\"RECENT_USE_DIR\" === i) _ = await N(\"searchRemoteRecentFiles\");\n      else {\n        const e = Object(r.isWindows)() && \"/THIS_PC\" === i,\n          t = !Object(r.isWindows)() && E.normalize(i) === E.normalize(T),\n          n = [e ? N(\"searchWindowsDrives\") : N(\"searchRemoteFiles\", {\n            folderPath: i,\n            shouldWatch: !1\n          })];\n        t && !Object(r.isWindows)() && n.unshift(N(\"searchRecentDirectoris\")), _ = (await Promise.all(n)).flat(1)\n      }\n      a.logger.info(u, `getFileList result, ${i}, ${_}`);\n      const s = _.map(e => ({\n        ...e,\n        lastOpenedDate: S(e.lastOpenedDate),\n        modificationDate: S(e.modificationDate),\n        creationDate: S(e.creationDate)\n      }));\n      a.logger.info(u, \"远程文件获取文件文件列表: \" + JSON.stringify(function e(t) {\n        try {\n          return Array.isArray(t) ? t.map(t => Array.isArray(t) ? e(t) : {\n            name: t.name,\n            fileNums: t.fileNums\n          }) : \"notArray:\" + typeof t\n        } catch (e) {\n          return a.logger.error(u, \"summarizeDealResultForLog error: \" + e), \"error:\" + e\n        }\n      }(s))), e.sendMessage(d({\n        messageId: t,\n        remoteDeviceId: n.remoteDeviceId || e.remoteDeviceId,\n        body: s\n      }), !0)"
+        },
+        {
+          "start_line": 161,
+          "end_line": 184,
+          "text": "        ...e,\n        lastOpenedDate: S(e.lastOpenedDate),\n        modificationDate: S(e.modificationDate),\n        creationDate: S(e.creationDate)\n      }));\n      e.sendMessage(d({\n        messageId: t,\n        remoteDeviceId: n.remoteDeviceId || e.remoteDeviceId,\n        body: E\n      }), !0)\n    } catch (i) {\n      const r = \"searchFilesByName error: \" + i;\n      a.logger.error(u, r), e.sendMessage(d({\n        messageId: t,\n        remoteDeviceId: n.remoteDeviceId || e.remoteDeviceId,\n        clientCode: \"80106\",\n        clientMsg: r,\n        body: []\n      }), !0)\n    }\n  }\n  async function O({\n    filePath: e,\n    thumbnailPath: t"
+        },
+        {
+          "start_line": 208,
+          "end_line": 231,
+          "text": "        width: r,\n        height: o\n      } = n.body;\n      if (!Array.isArray(i)) throw new Error(\"thumbnailPath must be an array\");\n      if (0 === i.length) throw new Error(\"thumbnailPath must not be empty.\");\n      const _ = {\n          filePaths: i,\n          width: r || 1,\n          height: o || 1,\n          deviceId: e.remoteFileSessionId || n.remoteDeviceId || e.remoteDeviceId\n        },\n        s = await N(\"searchThumbnails\", _);\n      a.logger.info(u, \"getThumbnailImages result length: \" + s.length);\n      const E = await Promise.all(s.map(e => O(e)));\n      e.sendMessage(d({\n        messageId: t,\n        remoteDeviceId: n.remoteDeviceId || e.remoteDeviceId,\n        body: E\n      }), !0)\n    } catch (i) {\n      const r = \"get thumbnail image error: \" + i;\n      a.logger.error(u, r), e.sendMessage(d({\n        messageId: t,\n        remoteDeviceId: n.remoteDeviceId || e.remoteDeviceId,"
+        },
+        {
+          "start_line": 250,
+          "end_line": 264,
+          "text": "      const _ = {\n          filePaths: i[0],\n          width: r || 1,\n          height: o || 1,\n          deviceId: e.remoteFileSessionId || n.remoteDeviceId || e.remoteDeviceId\n        },\n        s = await N(\"searchBigthumbnails\", _),\n        E = await O(s);\n      e.sendMessage(d({\n        messageId: t,\n        remoteDeviceId: n.remoteDeviceId || e.remoteDeviceId,\n        body: E\n      }), !0)\n    } catch (i) {\n      const r = \"get preview image error: \" + i;"
+        }
+      ]
+    },
+    {
+      "id": "E16",
+      "description": "File-path list and /send_file payload",
+      "path": "work/sources/render/components/MiniWindows/DragWindowRMC/index.vue",
+      "sha256": "0771525c02c3c1adfb0b24b1f6a77299fff062b47b1ad1f942dc65eec1a0713b",
+      "kind": "static_original_code",
+      "excerpts": [
+        {
+          "start_line": 68,
+          "end_line": 74,
+          "text": "    pendingCrossScreenPaths.length = 0\n  }\n\n  // 将路径列表编码后用逗号拼接，写入 willSend.txt 供 send_file 解析\n  const encodePathsForSendFile = (paths) => paths.map((path) => encodeURIComponent(path)).join(',')\n  // 示例：encodePathsForSendFile(['/a,b.pdf', '/c.pdf']) => '%2Fa%2Cb.pdf,%2Fc.pdf'\n"
+        },
+        {
+          "start_line": 2498,
+          "end_line": 2523,
+          "text": "\n  const sendFile = (filePath) => {\n    ipcManager.emit('rmc-send-file-to-main', {\n      data: filePath,\n      async success(res) {\n        logger.info(Tag, '文件写入成功地址是:' + res)\n\n        // 发文件地址\n        try {\n          const paramsOrigen = JSON.stringify({\n            filepath: encodeURIComponent(res),\n            resume: true,\n          })\n          logger.info(Tag, 'paramsOrigen:' + paramsOrigen)\n          const params = btoa(paramsOrigen)\n          const data = await httpRequest(appinfo.getRcUrl(), 'GET', `/send_file?scope=5&params=${params}`)\n          store.commit('rmcprogressor/taskNumPlus')\n          logger.info(Tag + '/send_file Response:' + JSON.stringify(data))\n        } catch (error) {\n          logger.info(Tag, 'error:' + error)\n        }\n      },\n    })\n  }\n\n  watch(taskArr,(newVal,oldVal)=>{"
+        }
+      ]
+    },
+    {
+      "id": "E17",
+      "description": "Remote-control file list materialization",
+      "path": "work/private-reverse/main/423.pretty.js",
+      "sha256": "adc4d96138f5ad7dcfefb8d273510ddaa895867c6768a6ca106f158ad69d39f4",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 203,
+          "end_line": 225,
+          "text": "    }), Object(u.a)(), o.a.on(\"rmc-send-file-to-main\", ({\n      data: e,\n      success: t,\n      error: n,\n      complete: a\n    }) => {\n      T.logger.info(N, \"\" + JSON.stringify(e));\n      const i = S.default.getUserDataPath(),\n        r = I.join(i, \"willSend.txt\"),\n        o = I.dirname(r);\n      A.mkdir(o, {\n        recursive: !0\n      }, n => {\n        if (n) T.logger.error(N, \"创建文件夹出错: \" + n);\n        else {\n          T.logger.info(N, \"文件夹创建成功\");\n          const n = e.data;\n          A.writeFile(r, n, e => {\n            e ? T.logger.error(N, \"写入文件出错: \" + e) : (T.logger.info(N, \"文件已在特定位置成功写入\"), t && t(r))\n          })\n        }\n      })\n    }), o.a.on(\"writeFileOpenFinder\", ({"
+        }
+      ]
+    },
+    {
+      "id": "E18",
+      "description": "Phone-to-PC file acceptance negotiation",
+      "path": "work/sources/render/components/MiniWindows/RMCProgressor/download.vue",
+      "sha256": "0cbfdc111e635472756086555c035584718a8ba2beb8191a70c8ab0c6a5ccb65",
+      "kind": "static_original_code",
+      "excerpts": [
+        {
+          "start_line": 826,
+          "end_line": 834,
+          "text": "\n  async function setDownloadSavePath(fileSavePath) {\n    const path = await resolveDownloadSavePath(fileSavePath)\n    logger.info(TAG, `setDownloadSavePath: fileSavePath=${path || '(empty)'}`)\n    const params = btoa(encodeURIComponent(JSON.stringify({ p_opt_val: path })))\n    try {\n      const result = await httpRequest(appinfo.getRcUrl(), 'GET', `/set_download_save_path?scope=1&params=${params}`)\n      logger.info(TAG, `/set_download_save_path Response: ${JSON.stringify(result)}`)\n      return result && result.data === 'true'"
+        },
+        {
+          "start_line": 892,
+          "end_line": 911,
+          "text": "    lastProgressData = { progress: 0, sentSize: 0, fileName: '' }\n    const trashparam = JSON.stringify({\n      data_string: JSON.stringify({\n        dateTransEvent: '3002',\n        dateTransType: 'fileNeg',\n        isSend: 1000,\n        dateTransMsgBody: {\n          taskId,\n          totalFiles: 0, //总数\n          totalSize: 0, //总大小\n          isAllPic: false, //是否全是图片\n          fileSavePath: '',\n        },\n      }),\n    })\n    logger.info(TAG, `transConfrimData ${trashparam}`)\n    const trash = btoa(trashparam)\n    logger.info(TAG, `transDataToASC ${trash}`)\n    const trashresponse = await httpRequest(appinfo.getRcUrl(), 'GET', `/data_trans_session?scope=5&params=${trash}`)\n    logger.info(TAG, `/data_trans_session Response: transConfrimResponse: ${JSON.stringify(trashresponse)}`)"
+        }
+      ]
+    },
+    {
+      "id": "E19",
+      "description": "Remote file cancel and phone notification",
+      "path": "work/private-reverse/main/421.pretty.js",
+      "sha256": "40aea12181e01c6f27f49782911286704207ab76f991cc4a9144784fd48d3101",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 13,
+          "end_line": 25,
+          "text": "  function E(e) {\n    const t = JSON.stringify({\n      data_string: JSON.stringify({\n        dateTransEvent: \"2001\",\n        dateTransType: \"fileNeg\",\n        dateTransMsgBody: {\n          action: \"cancelSend\",\n          taskId: e\n        }\n      })\n    });\n    return Buffer.from(t, \"utf8\").toString(\"base64\")\n  }"
+        },
+        {
+          "start_line": 52,
+          "end_line": 64,
+          "text": "    a.logger.info(s, \"cancel rc transfer count=\" + e.length);\n    const t = await l(\"/cancel_file_task?scope=5&params=\");\n    t.ok || a.logger.warn(s, \"/cancel_file_task failed: \" + t.error);\n    const n = [];\n    for (const t of e) {\n      if (null == t.taskId) continue;\n      const e = E(t.taskId),\n        i = await l(\"/data_trans_session?scope=5&params=\" + e);\n      n.push({\n        taskId: t.taskId,\n        requestId: t.requestId,\n        ...i\n      }), i.ok || a.logger.warn(s, `data_trans_session cancelSend taskId=${t.taskId} failed: ${i.error}`)"
+        }
+      ]
+    },
+    {
+      "id": "E20",
+      "description": "Privacy screen",
+      "path": "work/private-reverse/main/406.pretty.js",
+      "sha256": "2d146f48649341c9a8ae2a703a8614fa9f55617b31df12bf329715ca0e98fd98",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 22,
+          "end_line": 38,
+          "text": "\n  function d() {\n    a.a.off(\"open-privacy-window\", T), a.a.off(\"shut-down-window\", S), a.a.on(\"open-privacy-window\", T), a.a.on(\"shut-down-window\", S)\n  }\n  async function N(e, t) {\n    try {\n      const t = JSON.stringify({\n        status: e\n      });\n      i.logger.info(c, \"privacy-screnn-status: \" + t);\n      const n = await Object(_.a)(o.default.getRcUrl(), \"GET\", \"/set_privacy_screen?scope=5&params=\" + btoa(t));\n      i.logger.info(c, \"privacy-screnn-status: \" + JSON.stringify(n))\n    } catch (e) {\n      i.logger.error(c, \"privacy-screnn-status error: \" + JSON.stringify(e))\n    }\n  }\n}"
+        }
+      ]
+    },
+    {
+      "id": "E21",
+      "description": "Lock-after-control and UI privacy reset",
+      "path": "work/private-reverse/main/287.pretty.js",
+      "sha256": "382566cb820397fdb44ac81e3ed921e883898299c0d3c55fcdc92107c3b136aa",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 15,
+          "end_line": 34,
+          "text": "  const l = () => {\n    if (o.logger.info(\"lockScreenAfterRemoteControl\", s.get(\"lockScreenAfterRemoteControl\")), o.logger.info(\"commandLockScreen 39\", s.get(\"localConnectStopState\"), 0 == s.get(\"localConnectStopState\") || null == s.get(\"localConnectStopState\")), 0 == s.get(\"localConnectStopState\") || null == s.get(\"localConnectStopState\")) {\n      if (console.log(\"lockScreenAfterRemoteControl 42\", s.get(\"lockScreenAfterRemoteControl\")), s.get(\"lockScreenAfterRemoteControl\") || null == s.get(\"lockScreenAfterRemoteControl\")) {\n        s.set(\"localConnectStopState\", !1);\n        try {\n          if (Object(a.a)(_.default.getRcUrl(), \"GET\", \"/lock_screen?scope=5&params=\"), E) {\n            const e = JSON.stringify({\n              status: !1\n            });\n            o.logger.info(\"privacy-screnn-status\", e), Object(a.a)(_.default.getRcUiUrl(), \"GET\", \"/set_privacy_screen_user?scope=5&params=\" + btoa(e))\n          }\n        } catch (e) {\n          o.logger.error(\"commandLockScreen error\", JSON.stringify(e))\n        }\n      }\n    } else s.set(\"localConnectStopState\", !1)\n  };\n\n  function c() {\n    i.a.on(r.RemoteControlSettingsEventType.LOCAL_CONNECT_STOP_STATE, async ({"
+        }
+      ]
+    },
+    {
+      "id": "E22",
+      "description": "Lock query and credential unlock",
+      "path": "work/private-reverse/main/90.pretty.js",
+      "sha256": "c418a90488c44abd55e96132cad7fd436269a221793c20a79234bfbad33e7cc9",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 1553,
+          "end_line": 1570,
+          "text": "        m.logger.info(x, \"handleQueryLockStatus: requestMessageId=\" + a);\n        const t = await this.callRemoteControlProcessor(\"query_lock_status\", {\n          includeNoPassword: !1\n        }, 1e3);\n        m.logger.info(x, \"query_lock_status fast response: \" + JSON.stringify(t));\n        const _ = t && \"\" + t.status == \"200\";\n        let s = !1;\n        if (_ && t.data) try {\n          s = !!(\"string\" == typeof t.data ? JSON.parse(t.data) : t.data).isLocked\n        } catch (e) {\n          m.logger.warn(x, \"handleQueryLockStatus parse data failed: \" + e)\n        }\n        o.result = _ ? \"success\" : \"failed\", o.code = _ ? 0 : 1, o.msg = _ ? \"success\" : t && t.msg || \"query failed\", o.isLocked = s;\n        const E = this._getNoPasswordProbeSnapshot(r);\n        if (Object.assign(o, E), _ || (o.errorCode = 1, o.errorReason = \"QUERY_LOCK_STATUS_FAILED\"), i) try {\n          m.logger.info(x, `handleQueryLockStatus: send query lock status result via data_trans_session, requestMessageId=${a}, result=${o.result}, isLocked=${o.isLocked}, isNoPassword=${o.isNoPassword}`), await this.sendQueryLockStatusResultReport(o)\n        } catch (e) {\n          m.logger.error(x, \"sendQueryLockStatusResultReport error: \" + e)"
+        },
+        {
+          "start_line": 1607,
+          "end_line": 1615,
+          "text": "        i = (\"\" + (t.type || \"\")).toLowerCase();\n      return n === Z || a === Z || i === Z\n    }\n    async callRemoteControlProcessor(e, t, n) {\n      const a = t || {},\n        i = btoa(encodeURIComponent(JSON.stringify(a))),\n        r = n || this.timeout + 1e3;\n      return await Object(M.a)(f.default.getRcUrl(), \"GET\", `/${e}?scope=5&params=${i}`, {}, r)\n    }"
+        },
+        {
+          "start_line": 1781,
+          "end_line": 1808,
+          "text": "        r = null,\n        o = !1;\n      try {\n        r = this.getQuickLoginPayload(e);\n        const {\n          username: t,\n          password: _\n        } = r;\n        m.logger.info(x, `handleQuickLoginRequest: requestMessageId=${a}, remoteDeviceId=${n}, hasPassword=${!!_}, hasUsername=${!!t}`);\n        const s = await this._queryCurrentLockStatusForQuickLogin(a);\n        if (s.success && s.isLocked) {\n          _ || m.logger.info(x, \"handleQuickLoginRequest: password is empty, let unlock_screen verify no-password state, requestMessageId=\" + a), m.logger.info(x, \"handleQuickLoginRequest: unlock_screen start, requestMessageId=\" + a);\n          const e = await this.callRemoteControlProcessor(\"unlock_screen\", {\n            username: t,\n            password: _\n          }, 5e4);\n          m.logger.info(x, \"unlock_screen response: \" + JSON.stringify(e)), o = e && \"\" + e.status == \"200\";\n          const n = o ? null : this._parseUnlockErrorDetail(e),\n            r = o ? te.SUCCESS : _e(n && n.errorCode);\n          i = se({\n            requestId: a,\n            success: o,\n            errorCode: r,\n            errorReason: n && n.errorReason,\n            msg: o ? \"unlock success\" : e && e.msg || \"unlock failed\"\n          }), o || m.logger.info(x, `handleQuickLoginRequest: code=${i.code}, errorReason=${i.errorReason}`)\n        } else i = se({\n          requestId: a,"
+        }
+      ]
+    },
+    {
+      "id": "E23",
+      "description": "Prevent sleep",
+      "path": "work/private-reverse/main/258.pretty.js",
+      "sha256": "20d92610382e0753f71cb8983d6bae542a9f77227d4861678df6e7c4fa454b33",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 4163,
+          "end_line": 4184,
+          "text": "    } catch (e) {\n      return u.logger.warn(\"genericAgent/gaSleepPrevent\", \"isRemoteControlSleepBlocking: \" + (e && e.message)), !1\n    }\n  }\n  async function Ai(e, t = {}) {\n    const n = !!e,\n      a = JSON.stringify({\n        prevent_flag: n\n      }),\n      i = \"number\" == typeof t.timeout && t.timeout > 0 ? t.timeout : 15e3,\n      r = Number.isInteger(t.retry) && t.retry >= 0 ? t.retry : 3;\n    u.logger.info(\"genericAgent/gaSleepPrevent\", \"prevent sleep params: \" + a);\n    try {\n      const e = await Object(L.a)(c.default.getRcUrl(), \"GET\", \"/prevent_sleep_event?scope=5&params=\" + btoa(encodeURIComponent(a)), {}, i, r);\n      return u.logger.info(\"genericAgent/gaSleepPrevent\", \"prevent_sleep response: \" + JSON.stringify(e)), {\n        ok: !0\n      }\n    } catch (e) {\n      const t = e && e.message ? e.message : String(e);\n      return u.logger.error(\"genericAgent/gaSleepPrevent\", \"prevent_sleep failed: \" + t), {\n        ok: !1,\n        error: t"
+        }
+      ]
+    },
+    {
+      "id": "E24",
+      "description": "History list and deletion",
+      "path": "work/sources/render/views/remotecontrol/components/HistoricalConnectionDialog.vue",
+      "sha256": "70cf39a0a5d0ea687f471ba88013ffed42036c4f8e4d0434e542ac6000524829",
+      "kind": "static_original_code",
+      "excerpts": [
+        {
+          "start_line": 133,
+          "end_line": 143,
+          "text": "    const params = btoa(\n      JSON.stringify({\n        device_id: store.state.deviceClientId,\n      })\n    )\n    console.log('store.state.deviceCode', store.state.deviceClientId)\n    const res = await httpRequest(appinfo.getRcUrl(), 'GET', `/delete_history_list?scope=5&params=${params}`)\n    console.log('清除历史数据返回 103', res)\n    logger.info('/delete_history_list Response:', res)\n    const resData = JSON.parse(res.data).map((obj) => {\n      let newObj = {}"
+        },
+        {
+          "start_line": 176,
+          "end_line": 195,
+          "text": "  async function getTableData() {\n    try {\n      const res = await httpRequest(appinfo.getRcUrl(), 'GET', `/get_history_list?scope=5&params=`)\n      // 请求工具函数有输出结果，这里可以不输出\n      logger.debug(TAG, `[getTableData] get_history_list response: ${JSON.stringify(res)}`)\n      const resData = JSON.parse(res.data).map((obj) => {\n        let newObj = {}\n        for (let key in obj) {\n          if (obj.hasOwnProperty(key)) {\n            // 将带下划线的属性名转换为驼峰命名\n            let newKey = key.replace(/_([a-z])/g, (match, letter) => letter.toUpperCase())\n            newObj[newKey] = obj[key]\n            newObj['startTime'] = obj.start_time ? numberToTimer(Number(obj.start_time)) : '-'\n            newObj['endTime'] = obj.end_time ? numberToTimer(Number(obj.end_time)) : '-'\n          }\n        }\n        return newObj\n      })\n      logger.info(TAG, `[getTableData] log result list: ${JSON.stringify(resData)}`)\n      return resData"
+        }
+      ]
+    },
+    {
+      "id": "E25",
+      "description": "Receive path synchronization",
+      "path": "work/private-reverse/main/319.pretty.js",
+      "sha256": "528e4fd5fa63b4088bf043dde1338f70b1e7d908f7ef69455306d7bad0283e94",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 264,
+          "end_line": 282,
+          "text": "      H = null, j(e)\n    }, 300)\n  }\n  async function j(e = \"unspecified\") {\n    if (w) return G = e, o.logger.info(S, \"syncSavePathToDaemon queued, reason=\" + e), !1;\n    const t = U();\n    if (!t || \"string\" != typeof t || !t.trim()) return o.logger.error(S, \"syncSavePathToDaemon skip empty path, reason=\" + e), !1;\n    w = !0;\n    try {\n      o.logger.info(S, `syncSavePathToDaemon start, reason=${e}, path=${t}`);\n      const n = function(e) {\n          return Buffer.from(encodeURIComponent(JSON.stringify({\n            p_opt_val: e\n          })), \"utf8\").toString(\"base64\")\n        }(t),\n        a = await Object(u.a)(r.default.getRcUrl(), \"GET\", \"/set_file_path?scope=1&params=\" + n);\n      return o.logger.info(S, \"syncSavePathToDaemon result: \" + JSON.stringify(a)),\n        function(e) {\n          if (!e) return !1;"
+        }
+      ]
+    },
+    {
+      "id": "E26",
+      "description": "Separate EX screen-sharing service",
+      "path": "work/private-reverse/main/104.pretty.js",
+      "sha256": "51cee22b9b1c5d89a9f2fd3bf711a406e3e0b5a5585940a5a60e6ece59d46d74",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 121,
+          "end_line": 150,
+          "text": "      }(e) ? (i.logger.info(p, \"[hdr-config-warning] block screenshare start before requestExStart\"), Object(S.c)(), {\n        code: \"HDR_ENABLED\",\n        message: \"hdr enabled, start blocked.\"\n      }) : await async function(e) {\n        try {\n          const t = e && e.data && e.data.remote_device_id,\n            n = await Object(s.getLocalIp)(t);\n          let o = O.get(\"localDeviceInfo\");\n          o || (o = await Object(u.b)());\n          const _ = o.oafDeviceId,\n            l = o.deviceName;\n          i.logger.info(p, \"requestExStart obj:\" + JSON.stringify(e));\n          const c = E.deviceInfoManager.getDeviceInfo(t),\n            T = {\n              ...e.data || {},\n              remote_device_type: c.device_type,\n              remote_device_name: c.device_name,\n              remote_device_ip: c.device_address,\n              connection_type: c.connectionInfo.connect_type,\n              local_device_type: R ? 0 : 1,\n              local_device_id: _,\n              local_device_name: l,\n              local_ip: n\n            },\n            S = JSON.stringify(T);\n          i.logger.info(p, \"requestExStart params: \" + S);\n          const d = h(T),\n            N = await Object(a.a)(r.default.getEXUrl(), \"GET\", \"/start_screen_sharing?scope=1&params=\" + d);\n          return i.logger.info(p, \"requestExStart res: \" + JSON.stringify(N)), N\n        } catch (e) {"
+        }
+      ]
+    },
+    {
+      "id": "E27",
+      "description": "Separate screen-sharing modes",
+      "path": "work/sources/common/enums/screenShareEnums.js",
+      "sha256": "e423e9b3abe46d2285003b3a4ea3b5060c3c637ca735addff60e8110c3e879cc",
+      "kind": "static_original_code",
+      "excerpts": [
+        {
+          "start_line": 1,
+          "end_line": 20,
+          "text": "/** 屏幕协同模式 */\nexport const screenShareMode = {\n  /** 0 - 共享键鼠 */\n  SHARE_INPUT_DEVICE: 0,\n  /** 1 - 扩展电脑屏幕 */\n  EXTEND_SCREEN: 1,\n  /** 2 - 镜像电脑屏幕 */\n  MIRROR_SCREEN: 2,\n};\n\n/** 屏幕协同状态 */\nexport const screenShareStatus = {\n  /** 0 - 未开启 */\n  OFF: 0,\n  /** 1 - 正在开启 */\n  STARTING: 1,\n  /** 2 - 已开启 */\n  ON: 2,\n};\n"
+        }
+      ]
+    },
+    {
+      "id": "E28",
+      "description": "Original IPC names",
+      "path": "work/sources/common/ipcmanager/IpcChannel.js",
+      "sha256": "c7aa16a04ee755c01bf304286ea19a0c841416df51e594cd242e46120024ab4f",
+      "kind": "static_original_code",
+      "excerpts": [
+        {
+          "start_line": 266,
+          "end_line": 303,
+          "text": "export const RemoteControlDeviceEventType = {\n  UPDATE_DEVICE: 'update_device', // 注册设备事件\n  PULL_PHONE_DATA: 'pull_phone_data', // 手机电量和名称\n  HISTORY_DEVICE_NAME_UPDATED: 'history_device_name_updated', // 历史记录当前会话设备名已更新\n  WS_STATE: 'ws_state', // 信令服务状态\n  GET_WS_STATE: 'get_ws_state', // 取信令服务状态\n  DEVICE_ID_CODE: 'device_id_code', // 取设备ID\n  GET_CONNECT_METHOD: 'get_connect_method', // 取连接方式\n  CONTROL_STATE: 'control_state', // 远控进程状态\n  PC_DEVICE_NAME: 'pc_device_name', // 设备名称\n  GET_SCREEN_LOCK_RUNTIME_STATE: 'get_screen_lock_runtime_state', // 获取当前锁屏运行态\n  SERVICE_PERMISSION_BLOCKED: 'service_permission_blocked', // 远控服务被权限阻断\n}\n\n// 定义远程控制连接的事件名称\nexport const RemoteControlConnectEventType = {\n  CONNECT_STOP: 'remote_control_connect_stop',\n  CONNECT_START: 'remote_control_connect_start',\n  CONNECT_INIT: 'remote_control_connect_init',\n  CONNECT_TIMEOUT: 'remote_control_connect_timeout', // 连接超时\n  REMOTE_CONTROL_CALLBACK: 'remote_control_callback', // 远控状态开始\n  REMOTE_CONTROL_CALLBACK_STOP: 'remote_control_callback_stop', // 远控状态结束\n  REMOTE_FILE_CALLBACK: 'remote_file_callback', // 远程文件业务\n  REMOTE_FILE_CALLBACK_STOP: 'remote_file_callback_stop', // 远程文件业务\n  REMOTE_ALL_CALLBACK: 'remote_control_and_remote_file_callback', // 所有远程业务\n  REMOTE_ALL_CALLBACK_STOP: 'remote_control_and_remote_file_callback_stop', // 所有远程业务\n  FILE_TRANSFER_CALLBACK: 'file_transfer_callback', // 远控文件传输状态\n  FILE_TASK_TRANSFER_CALLBACK: 'file_task_transfer_callback', // 远控文件任务传输状态\n  DATA_TRANSFER_CALLBACK: 'data_transfer_callback', // 远控消息传输\n  AUXILIARY_PERMISSION_CALLBACK: 'auxiliary_permission_callback', // 远控进程授权\n  DELETE_CACHES: 'delete_caches', // 删除缓存\n  DELETE_ICON: 'delete_icon', // 删除缩略图文件\n  RECORD_SCREEN_PERMISSION_CALLBACK: 'record_screen_permission_callback', // 获取屏幕录制权限\n  RESTART_SESSION_CALL: 'restart_session_call', // 获取\n  PREVENT_SLEEP: 'prevent_sleep', // 防休眠\n}\n\n// 定义远程控制连接的事件名称"
+        }
+      ]
+    },
+    {
+      "id": "E29",
+      "description": "History device name encoding",
+      "path": "work/private-reverse/main/90.pretty.js",
+      "sha256": "c418a90488c44abd55e96132cad7fd436269a221793c20a79234bfbad33e7cc9",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 910,
+          "end_line": 921,
+          "text": "    async syncHistoryDeviceName(e) {\n      if (e && e !== this.lastHistoryDeviceName) {\n        this.lastHistoryDeviceName = e;\n        try {\n          const t = JSON.stringify({\n              device_name: encodeURIComponent(e)\n            }),\n            n = await Object(M.a)(f.default.getRcUrl(), \"GET\", \"/update_history_device_name?scope=5&params=\" + btoa(encodeURIComponent(t)), {}, 3e3);\n          m.logger.info(x, \"[history] update_history_device_name Response: \" + JSON.stringify(n)), n && 200 === n.status ? R.a.emit(C.RemoteControlDeviceEventType.HISTORY_DEVICE_NAME_UPDATED, {\n            deviceName: e\n          }) : this.lastHistoryDeviceName === e && (this.lastHistoryDeviceName = \"\")\n        } catch (t) {"
+        }
+      ]
+    },
+    {
+      "id": "E30",
+      "description": "Read-only service ping callsite",
+      "path": "work/private-reverse/main/550.pretty.js",
+      "sha256": "5a93cff0fed3ede8bee4099b7ec7681040f332e73f4e4eeaacf5622a28fe67bb",
+      "kind": "static_formatted_original_module",
+      "excerpts": [
+        {
+          "start_line": 24,
+          "end_line": 38,
+          "text": "      c.logger.info(S, \"The permission triggered restart start\");\n      try {\n        await Object(l.b)(), await ((e = 500, t = 60) => new Promise(async (n, i) => {\n          let r = 0;\n          const _ = setInterval(async () => {\n            try {\n              const e = await Object(o.a)(a.default.getRcUrl(), \"GET\", \"/ping\", {}, 100);\n              e && 200 === e.status && (n(e), clearInterval(_))\n            } catch (e) {\n              c.logger.error(S, \"rc ping error: \" + e)\n            }\n            r++, r > t && (clearInterval(_), i(new Error(\"rc ping timeout\")))\n          }, e)\n        }))(500, 60), Object(u.a)(!0), c.logger.info(S, \"The permission triggered restart is complete\")\n      } catch (e) {"
+        }
+      ]
+    }
+  ],
+  "original_module_provenance": [
+    {
+      "module_id": 5,
+      "raw_path": "work/private-reverse/main/5.js",
+      "pretty_path": "work/private-reverse/main/5.pretty.js",
+      "background_byte_offset": 54741,
+      "byte_size": 7715,
+      "code_sha256": "465bae64f3b099ab3d989539d54fd2ec871b20c485799c6114329e514415eb6a"
+    },
+    {
+      "module_id": 64,
+      "raw_path": "work/private-reverse/main/64.js",
+      "pretty_path": "work/private-reverse/main/64.pretty.js",
+      "background_byte_offset": 683222,
+      "byte_size": 37244,
+      "code_sha256": "dee9580d14e36ce2c3f6da9a20129c5855623eeee076e9bebeeeab35b94cdb0f"
+    },
+    {
+      "module_id": 77,
+      "raw_path": "work/private-reverse/main/77.js",
+      "pretty_path": "work/private-reverse/main/77.pretty.js",
+      "background_byte_offset": 820349,
+      "byte_size": 1382,
+      "code_sha256": "e1a36ac9c2a02597744fc68109182e69e4a4557d54a0a44a74c529974ad93609"
+    },
+    {
+      "module_id": 81,
+      "raw_path": "work/private-reverse/main/81.js",
+      "pretty_path": "work/private-reverse/main/81.pretty.js",
+      "background_byte_offset": 823032,
+      "byte_size": 5556,
+      "code_sha256": "67ec74f84a63d348cf94f7a2e29da22770012ff2d1d1fdc43f916423dece73a8"
+    },
+    {
+      "module_id": 90,
+      "raw_path": "work/private-reverse/main/90.js",
+      "pretty_path": "work/private-reverse/main/90.pretty.js",
+      "background_byte_offset": 847661,
+      "byte_size": 94846,
+      "code_sha256": "36431e8b7f7e1a0e620bd5ed86890bda7c4edeee09454fc38027f1d5d9b2ae46"
+    },
+    {
+      "module_id": 104,
+      "raw_path": "work/private-reverse/main/104.js",
+      "pretty_path": "work/private-reverse/main/104.pretty.js",
+      "background_byte_offset": 1026229,
+      "byte_size": 6756,
+      "code_sha256": "06150590fc1e54f23a11cfbb406d2bafdbaacbc200ae9b8a77c50fb79bc5bd0a"
+    },
+    {
+      "module_id": 113,
+      "raw_path": "work/private-reverse/main/113.js",
+      "pretty_path": "work/private-reverse/main/113.pretty.js",
+      "background_byte_offset": 1053493,
+      "byte_size": 20101,
+      "code_sha256": "14304f8df69c0c0b5b5f37e0228787407f4a297155cd0862601c225e7b31fd39"
+    },
+    {
+      "module_id": 142,
+      "raw_path": "work/private-reverse/main/142.js",
+      "pretty_path": "work/private-reverse/main/142.pretty.js",
+      "background_byte_offset": 1152782,
+      "byte_size": 5971,
+      "code_sha256": "a706317a72f5d5cd0d36b345cc01a5d78db5a38ac73098404605ee801ff4861a"
+    },
+    {
+      "module_id": 152,
+      "raw_path": "work/private-reverse/main/152.js",
+      "pretty_path": "work/private-reverse/main/152.pretty.js",
+      "background_byte_offset": 1187571,
+      "byte_size": 4267,
+      "code_sha256": "5a4fd357626212936aa93c5c706825179771350d8af5db81536cad51c9f48c08"
+    },
+    {
+      "module_id": 258,
+      "raw_path": "work/private-reverse/main/258.js",
+      "pretty_path": "work/private-reverse/main/258.pretty.js",
+      "background_byte_offset": 1642406,
+      "byte_size": 137143,
+      "code_sha256": "02da88738d308c46fc368d45497338f883ad87792476c0ece98d2714a625d7e3"
+    },
+    {
+      "module_id": 287,
+      "raw_path": "work/private-reverse/main/287.js",
+      "pretty_path": "work/private-reverse/main/287.pretty.js",
+      "background_byte_offset": 1859951,
+      "byte_size": 1557,
+      "code_sha256": "d28c2d2156688693df707d16c7107adf7613237cf9b1ec31c9202cfd9c3f2484"
+    },
+    {
+      "module_id": 319,
+      "raw_path": "work/private-reverse/main/319.js",
+      "pretty_path": "work/private-reverse/main/319.pretty.js",
+      "background_byte_offset": 1969411,
+      "byte_size": 7697,
+      "code_sha256": "d4789b3264055a870f4ab49d174dc529e3c0194e437bf170b919affc973e3f4a"
+    },
+    {
+      "module_id": 405,
+      "raw_path": "work/private-reverse/main/405.js",
+      "pretty_path": "work/private-reverse/main/405.pretty.js",
+      "background_byte_offset": 2168119,
+      "byte_size": 613,
+      "code_sha256": "35fbc3e6521a8e9d3f469374e3f9c78fd0ca9aa42f905adec5f747ba78ba7812"
+    },
+    {
+      "module_id": 406,
+      "raw_path": "work/private-reverse/main/406.js",
+      "pretty_path": "work/private-reverse/main/406.pretty.js",
+      "background_byte_offset": 2168733,
+      "byte_size": 992,
+      "code_sha256": "99eb6aea6d7497e72d9e91b4f09698d45bdf6eb2a7a17155acb7cc9b08df37e2"
+    },
+    {
+      "module_id": 421,
+      "raw_path": "work/private-reverse/main/421.js",
+      "pretty_path": "work/private-reverse/main/421.pretty.js",
+      "background_byte_offset": 2199237,
+      "byte_size": 1638,
+      "code_sha256": "5d30e53a297317e28277b043c37a5035f17cd098e62c733db8e3634f04cb45fb"
+    },
+    {
+      "module_id": 423,
+      "raw_path": "work/private-reverse/main/423.js",
+      "pretty_path": "work/private-reverse/main/423.pretty.js",
+      "background_byte_offset": 2201198,
+      "byte_size": 10851,
+      "code_sha256": "2168fb0f065d9aba3f774c4ec6992955c1c5bc667a61ea1b033aa46483860e0e"
+    },
+    {
+      "module_id": 550,
+      "raw_path": "work/private-reverse/main/550.js",
+      "pretty_path": "work/private-reverse/main/550.pretty.js",
+      "background_byte_offset": 2593220,
+      "byte_size": 2870,
+      "code_sha256": "f718564dade4a7c4a444ef88eac324fb1237047383d83bf034fcd9c3243066c9"
+    }
+  ],
+  "source_map_verification": {
+    "render/views/remotecontrol/components/HistoricalConnectionDialog.vue": {
+      "map": "js/6010.5592cf4a.js.map",
+      "matches_original": true,
+      "sha256": "70cf39a0a5d0ea687f471ba88013ffed42036c4f8e4d0434e542ac6000524829"
+    },
+    "render/views/remotecontrol/index.vue": {
+      "map": "js/6010.5592cf4a.js.map",
+      "matches_original": true,
+      "sha256": "94990bc8f9047b32281d74238b3fcc4e692858dc45dc5833a17cec0f3390b68c"
+    },
+    "render/components/MiniWindows/DragWindowRMC/index.vue": {
+      "map": "js/miniwindow.c55852d5.js.map",
+      "matches_original": true,
+      "sha256": "0771525c02c3c1adfb0b24b1f6a77299fff062b47b1ad1f942dc65eec1a0713b"
+    },
+    "render/components/MiniWindows/RMCProgressor/upload.vue": {
+      "map": "js/miniwindow.c55852d5.js.map",
+      "matches_original": true,
+      "sha256": "5c95b1c02ce116b74c7e35a5ff9f4e9acb92d986fb98fd55e892dbf6f58142ad"
+    },
+    "common/enums/screenShareEnums.js": {
+      "map": "js/chunk-common.9f89b8e6.js.map",
+      "matches_original": true,
+      "sha256": "e423e9b3abe46d2285003b3a4ea3b5060c3c637ca735addff60e8110c3e879cc"
+    },
+    "common/utils/httpProxy.js": {
+      "map": "js/chunk-common.9f89b8e6.js.map",
+      "matches_original": true,
+      "sha256": "8440b5536586734250c9906bac5f1ae07366a673e9a45f03fd6d74c2ee65b1ee"
+    },
+    "render/store/modules/remoteControl.js": {
+      "map": "js/chunk-common.9f89b8e6.js.map",
+      "matches_original": true,
+      "sha256": "1dc9b08f84ae9852d69520b7aade1648be32d44bbd36a2a921dd0388786634c3"
+    }
+  },
+  "craft_anything": {
+    "version": "0.7.0",
+    "records": [
+      {
+        "path": "work/private-reverse/craft-sdk-exports.json",
+        "id": "ev_149790c6c6afa9d3401ce9e91301540810b1876cc6b509b4c10416d437f1df8e",
+        "operation": "native_offered_symbols_list",
+        "confidence": "observed",
+        "engine": "builtin",
+        "limitations": []
+      },
+      {
+        "path": "work/private-reverse/craft-service-strings.json",
+        "id": "ev_f9922ca87762b3174bce5520ea7748abd504ef2df8d49ab222e61ac012a3af2b",
+        "operation": "native_strings_find",
+        "confidence": "observed",
+        "engine": "builtin",
+        "limitations": [
+          {
+            "code": "data_sections_only",
+            "message": "only strings stored in the file are searched (absence is not proof)"
+          }
+        ]
+      },
+      {
+        "path": "work/private-reverse/craft-host-sdk-strings.json",
+        "id": "ev_58b7a890e47c67c042945ece0e23620aabf8a23248105c717d4da6550ee0c35b",
+        "operation": "native_strings_find",
+        "confidence": "observed",
+        "engine": "builtin",
+        "limitations": [
+          {
+            "code": "data_sections_only",
+            "message": "only strings stored in the file are searched (absence is not proof)"
+          }
+        ]
+      },
+      {
+        "path": "work/private-reverse/craft-p2p-strings.json",
+        "id": "ev_7b77f892130135fb3a9f2d4471c7ae5aea776685f453a38eb27f9d6376fd75e2",
+        "operation": "native_strings_find",
+        "confidence": "observed",
+        "engine": "builtin",
+        "limitations": [
+          {
+            "code": "data_sections_only",
+            "message": "only strings stored in the file are searched (absence is not proof)"
+          }
+        ]
+      },
+      {
+        "path": "work/private-reverse/craft-service-dispatch-pseudocode.json",
+        "id": "ev_e27a4fece3964f61059eb809fd8f57dff60877768a581c2ab4033feece38bac5",
+        "operation": "native_function_pseudocode",
+        "confidence": "inferred",
+        "engine": "builtin",
+        "limitations": [
+          {
+            "code": "register_level",
+            "message": "variables are machine registers and stack slots; types are not recovered"
+          },
+          {
+            "code": "calling_convention_assumed",
+            "message": "call arguments follow the usual x86_64 convention and may be wrong for unusual functions"
+          },
+          {
+            "code": "conditions_from_flags",
+            "message": "branch conditions are rebuilt from the last compare and may be approximate"
+          },
+          {
+            "code": "unstructured_flow",
+            "message": "1 gotos remain where the control flow isn't a simple if/loop"
+          },
+          {
+            "code": "inline_asm",
+            "message": "105 instructions have no C rule and are shown as __asm(...)"
+          },
+          {
+            "code": "deep_engine_unavailable",
+            "message": "Deep mode is on, but Ghidra isn't installed. The person can get Ghidra from Settings → Engines. So this came from the built-in decompiler, which is less exact."
+          }
+        ]
+      },
+      {
+        "path": "work/private-reverse/craft-rc-handler-pseudocode.json",
+        "id": "ev_740422c737f022bd01ec3667ebfbbf3e1bfded868a87787c45f606919cc99453",
+        "operation": "native_function_pseudocode",
+        "confidence": "inferred",
+        "engine": "builtin",
+        "limitations": [
+          {
+            "code": "register_level",
+            "message": "variables are machine registers and stack slots; types are not recovered"
+          },
+          {
+            "code": "calling_convention_assumed",
+            "message": "call arguments follow the usual x86_64 convention and may be wrong for unusual functions"
+          },
+          {
+            "code": "conditions_from_flags",
+            "message": "branch conditions are rebuilt from the last compare and may be approximate"
+          },
+          {
+            "code": "unstructured_flow",
+            "message": "81 gotos remain where the control flow isn't a simple if/loop"
+          },
+          {
+            "code": "inline_asm",
+            "message": "56 instructions have no C rule and are shown as __asm(...)"
+          },
+          {
+            "code": "deep_engine_unavailable",
+            "message": "Deep mode is on, but Ghidra isn't installed. The person can get Ghidra from Settings → Engines. So this came from the built-in decompiler, which is less exact."
+          }
+        ]
+      },
+      {
+        "path": "work/private-reverse/craft-host-start-pseudocode.json",
+        "id": "ev_047dc6d7d4e416a70583045c10dcbb1bc8402e57e19f6007d68108d891dbdb3b",
+        "operation": "native_function_pseudocode",
+        "confidence": "inferred",
+        "engine": "builtin",
+        "limitations": [
+          {
+            "code": "register_level",
+            "message": "variables are machine registers and stack slots; types are not recovered"
+          },
+          {
+            "code": "calling_convention_assumed",
+            "message": "call arguments follow the usual x86_64 convention and may be wrong for unusual functions"
+          },
+          {
+            "code": "conditions_from_flags",
+            "message": "branch conditions are rebuilt from the last compare and may be approximate"
+          },
+          {
+            "code": "unstructured_flow",
+            "message": "5 gotos remain where the control flow isn't a simple if/loop"
+          },
+          {
+            "code": "inline_asm",
+            "message": "23 instructions have no C rule and are shown as __asm(...)"
+          },
+          {
+            "code": "deep_engine_unavailable",
+            "message": "Deep mode is on, but Ghidra isn't installed. The person can get Ghidra from Settings → Engines. So this came from the built-in decompiler, which is less exact."
+          }
+        ]
+      },
+      {
+        "path": "work/private-reverse/craft-create-client-ex-pseudocode.json",
+        "id": "ev_054fcba363bb4b9abfe8eb6be441596f512c4430b56bcd92aa145359e42e4086",
+        "operation": "native_function_pseudocode",
+        "confidence": "inferred",
+        "engine": "builtin",
+        "limitations": [
+          {
+            "code": "register_level",
+            "message": "variables are machine registers and stack slots; types are not recovered"
+          },
+          {
+            "code": "calling_convention_assumed",
+            "message": "call arguments follow the usual x86_64 convention and may be wrong for unusual functions"
+          },
+          {
+            "code": "conditions_from_flags",
+            "message": "branch conditions are rebuilt from the last compare and may be approximate"
+          },
+          {
+            "code": "unstructured_flow",
+            "message": "5 gotos remain where the control flow isn't a simple if/loop"
+          },
+          {
+            "code": "inline_asm",
+            "message": "23 instructions have no C rule and are shown as __asm(...)"
+          },
+          {
+            "code": "deep_engine_unavailable",
+            "message": "Deep mode is on, but Ghidra isn't installed. The person can get Ghidra from Settings → Engines. So this came from the built-in decompiler, which is less exact."
+          }
+        ]
+      },
+      {
+        "path": "work/private-reverse/craft-client-login-pseudocode.json",
+        "id": "ev_2f0a88158b9c12b8fa74e310d106eadba20bc895ba68a166167d0fc7cf335b20",
+        "operation": "native_function_pseudocode",
+        "confidence": "inferred",
+        "engine": "builtin",
+        "limitations": [
+          {
+            "code": "register_level",
+            "message": "variables are machine registers and stack slots; types are not recovered"
+          },
+          {
+            "code": "calling_convention_assumed",
+            "message": "call arguments follow the usual x86_64 convention and may be wrong for unusual functions"
+          },
+          {
+            "code": "conditions_from_flags",
+            "message": "branch conditions are rebuilt from the last compare and may be approximate"
+          },
+          {
+            "code": "unstructured_flow",
+            "message": "1 gotos remain where the control flow isn't a simple if/loop"
+          },
+          {
+            "code": "inline_asm",
+            "message": "14 instructions have no C rule and are shown as __asm(...)"
+          },
+          {
+            "code": "deep_engine_unavailable",
+            "message": "Deep mode is on, but Ghidra isn't installed. The person can get Ghidra from Settings → Engines. So this came from the built-in decompiler, which is less exact."
+          }
+        ]
+      }
+    ],
+    "sdk_export_crosscheck": {
+      "count": 126,
+      "matches_pe_parser": true
+    }
+  },
+  "limitations": [
+    "No live phone-to-Windows control session was run in this analysis.",
+    "Request schemas describe observed callsites, not a complete server-side validation contract.",
+    "The built-in pseudocode fallback is register-level and has unknown coverage; Ghidra was not installed.",
+    "Oray transport handshake, encryption, media framing and input-event wire format are not fully recovered.",
+    "Recovered P2P protobuf schema does not establish use in a particular OPPO phone session.",
+    "Linux SDK availability, version compatibility and authorization model remain to be established."
+  ],
+  "verification": {
+    "installer_files_match": true,
+    "original_module_bodies_match": true,
+    "source_map_content_match": true,
+    "all_api_references_found": true,
+    "all_seven_native_parameter_xrefs_match": true,
+    "sdk_sl_exports_match": true,
+    "documented_proto_matches_embedded_descriptor": true,
+    "runtime_control_session_verified": false
+  }
+}

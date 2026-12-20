@@ -1,0 +1,22 @@
+// Recovered protocol documentation; no client/server implementation.
+// Source: OPPO Connect Windows 17.100.15, daemon/plugins/sl-net-p2p.dll.
+// Embedded FileDescriptorProto: file offset 0x3ed720, 246 bytes.
+// Original filename: p2p_cmd.proto. Live session usage remains unverified.
+syntax = "proto3";
+package oray_p2p_cmd;
+
+message p2p_cmd_punch {
+  string transid = 1;
+  repeated string ips = 2;
+  repeated int32 ports = 3;
+  string seed = 4;
+  string stunkey = 5;
+  string request_time = 6;
+  string reply_time = 7;
+}
+
+message p2p_cmd_pkg {
+  oneof identity {
+    p2p_cmd_punch punch = 1;
+  }
+}
