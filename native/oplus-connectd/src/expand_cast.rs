@@ -126,6 +126,180 @@ impl ExpandCastSession {
         let _ = self.stop_tx.send(true);
         let _ = std::fs::write("/tmp/oplus-connect-expand.flag", "0");
     }
+
+    pub async fn stop_and_wait(mut self) {
+        self.stop();
+        let _ = tokio::time::timeout(Duration::from_millis(1200), &mut self.task).await;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KscreenOutput {
+    pub name: String,
+    pub enabled: bool,
+    pub priority: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for nc in chars.by_ref() {
+                if nc.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn parse_kscreen_outputs(raw: &str) -> Vec<KscreenOutput> {
+    let clean = strip_ansi(raw);
+    let mut outputs = Vec::new();
+    let mut current: Option<KscreenOutput> = None;
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Output:") {
+            if let Some(cur) = current.take() {
+                outputs.push(cur);
+            }
+            let mut parts = rest.split_whitespace();
+            let _id = parts.next();
+            let name = parts.next().unwrap_or("").to_string();
+            if !name.is_empty() {
+                current = Some(KscreenOutput {
+                    name,
+                    enabled: false,
+                    priority: 99,
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                });
+            }
+            continue;
+        }
+        if let Some(ref mut cur) = current {
+            if trimmed == "enabled" {
+                cur.enabled = true;
+            } else if let Some(p) = trimmed.strip_prefix("priority ") {
+                if let Ok(v) = p.trim().parse::<u32>() {
+                    cur.priority = v;
+                }
+            } else if let Some(g) = trimmed.strip_prefix("Geometry:") {
+                let mut parts = g.split_whitespace();
+                if let (Some(pos), Some(size)) = (parts.next(), parts.next()) {
+                    if let Some((xs, ys)) = pos.split_once(',') {
+                        if let (Ok(x), Ok(y)) = (xs.parse::<i32>(), ys.parse::<i32>()) {
+                            cur.x = x;
+                            cur.y = y;
+                        }
+                    }
+                    if let Some((ws, hs)) = size.split_once('x') {
+                        if let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>()) {
+                            cur.width = w;
+                            cur.height = h;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(cur) = current {
+        outputs.push(cur);
+    }
+    outputs
+}
+
+async fn query_kscreen_outputs() -> Vec<KscreenOutput> {
+    let out = match tokio::process::Command::new("kscreen-doctor")
+        .arg("-o")
+        .output()
+        .await
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    parse_kscreen_outputs(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub async fn query_primary_logical_size() -> (u32, u32) {
+    let outputs = query_kscreen_outputs().await;
+    if let Some(primary) = outputs
+        .iter()
+        .filter(|o| o.enabled && o.width > 0 && o.height > 0)
+        .min_by_key(|o| o.priority)
+    {
+        return (primary.width, primary.height);
+    }
+    (1920, 1080)
+}
+
+fn outputs_overlap(a: &KscreenOutput, b: &KscreenOutput) -> bool {
+    if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
+        return false;
+    }
+    let ax2 = a.x + a.width as i32;
+    let ay2 = a.y + a.height as i32;
+    let bx2 = b.x + b.width as i32;
+    let by2 = b.y + b.height as i32;
+    a.x < bx2 && ax2 > b.x && a.y < by2 && ay2 > b.y
+}
+
+async fn position_new_virtual_output(before: &[KscreenOutput]) {
+    let before_names: std::collections::HashSet<&str> =
+        before.iter().map(|o| o.name.as_str()).collect();
+    let right_edge = before
+        .iter()
+        .filter(|o| o.enabled && o.width > 0)
+        .map(|o| o.x + o.width as i32)
+        .max()
+        .unwrap_or(1920);
+    for attempt in 0..5 {
+        tokio::time::sleep(Duration::from_millis(if attempt == 0 { 250 } else { 300 })).await;
+        let now = query_kscreen_outputs().await;
+        if now.is_empty() {
+            return;
+        }
+        let new_outs: Vec<&KscreenOutput> = now
+            .iter()
+            .filter(|o| o.enabled && !before_names.contains(o.name.as_str()))
+            .collect();
+        if new_outs.is_empty() {
+            continue;
+        }
+        info!("ExpandCast virtual display detected via kscreen-doctor: {new_outs:?}");
+        for virt in new_outs {
+            let overlaps_existing = before
+                .iter()
+                .any(|orig| orig.enabled && outputs_overlap(orig, virt));
+            if overlaps_existing {
+                let arg = format!("output.{}.position.{},0", virt.name, right_edge);
+                info!(
+                    "ExpandCast virtual output {} overlaps primary at ({},{} {}x{}) -> relocating with `kscreen-doctor {arg}`",
+                    virt.name, virt.x, virt.y, virt.width, virt.height
+                );
+                let _ = tokio::process::Command::new("kscreen-doctor")
+                    .arg(&arg)
+                    .output()
+                    .await;
+            }
+        }
+        let after = query_kscreen_outputs().await;
+        info!("ExpandCast kscreen outputs after virtual placement: {after:?}");
+        return;
+    }
+    let now = query_kscreen_outputs().await;
+    info!("ExpandCast kscreen outputs (no new output detected): {now:?}");
 }
 
 pub fn dbs_msg(
@@ -506,24 +680,64 @@ impl SourceMedia {
             info!("  *** ExpandCast OdmfDataChannel OPEN ***");
             Box::pin(async {})
         }));
-        let touch_tx_dc = touch_tx.clone();
-        dc.on_message(Box::new(move |msg| {
-            let touch_tx = touch_tx_dc.clone();
-            Box::pin(async move {
-                if let Some(ev) = parse_touch_frame(&msg.data) {
-                    info!("  <- ExpandCast touch {:?} ({},{})", ev.action, ev.x, ev.y);
-                    let _ = touch_tx.send(ev).await;
-                } else {
-                    let preview: String = String::from_utf8_lossy(&msg.data).chars().take(160).collect();
-                    info!("  ExpandCast DataChannel non-touch ({}B, str={}): {preview}", msg.data.len(), msg.is_string);
-                }
-            })
+        let attach_dc_handler = |ch: &Arc<RTCDataChannel>, tag: &'static str, tx: mpsc::Sender<TouchEvent>| {
+            ch.on_message(Box::new(move |msg| {
+                let touch_tx = tx.clone();
+                Box::pin(async move {
+                    if let Some(ev) = parse_touch_frame(&msg.data) {
+                        info!("  <- ExpandCast [{tag}] touch {:?} ({},{})", ev.action, ev.x, ev.y);
+                        let _ = touch_tx.send(ev).await;
+                    } else {
+                        let hex_head = hex::encode(&msg.data[..msg.data.len().min(64)]);
+                        let preview: String = String::from_utf8_lossy(&msg.data).chars().take(160).collect();
+                        info!(
+                            "  ExpandCast [{tag}] DataChannel non-touch ({}B, str={}): hex={hex_head} txt={preview}",
+                            msg.data.len(),
+                            msg.is_string
+                        );
+                    }
+                })
+            }));
+        };
+        attach_dc_handler(&dc, "local", touch_tx.clone());
+
+        let touch_tx_remote = touch_tx.clone();
+        pc.on_data_channel(Box::new(move |rdc: Arc<RTCDataChannel>| {
+            let label = rdc.label().to_string();
+            info!("  *** ExpandCast REMOTE DataChannel received: label={label:?} ***");
+            let label_open = label.clone();
+            rdc.on_open(Box::new(move || {
+                info!("  *** ExpandCast REMOTE DataChannel OPEN: label={label_open:?} ***");
+                Box::pin(async {})
+            }));
+            attach_dc_handler(&rdc, "remote", touch_tx_remote.clone());
+            Box::pin(async {})
         }));
 
         let pc_state = Arc::downgrade(&pc);
         pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
             info!("  ExpandCast WebRTC state -> {s}");
-            let _ = &pc_state;
+            if s == RTCPeerConnectionState::Connected {
+                let pc_weak = pc_state.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if let Some(pc_s) = pc_weak.upgrade() {
+                        let report = pc_s.get_stats().await;
+                        for (id, stat) in &report.reports {
+                            let dbg = format!("{stat:?}");
+                            if dbg.contains("bytes_received")
+                                || dbg.contains("bytes_sent")
+                                || dbg.contains("DataChannel")
+                            {
+                                info!(
+                                    "  ExpandCast STAT [{id}]: {}",
+                                    &dbg[..dbg.len().min(300)]
+                                );
+                            }
+                        }
+                    }
+                });
+            }
             Box::pin(async {})
         }));
 
@@ -582,7 +796,25 @@ impl SourceMedia {
                     .get("sdp")
                     .and_then(|x| x.as_str())
                     .ok_or_else(|| anyhow!("missing answer sdp"))?;
-                info!("  <- ExpandCast phone SDP Answer ({}B)", sdp.len());
+                let summary: Vec<&str> = sdp
+                    .lines()
+                    .map(|l| l.trim_end_matches('\r'))
+                    .filter(|l| {
+                        l.starts_with("m=")
+                            || l.starts_with("a=mid:")
+                            || l.starts_with("a=rtpmap:")
+                            || l.starts_with("a=fmtp:")
+                            || matches!(
+                                *l,
+                                "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive"
+                            )
+                    })
+                    .collect();
+                info!(
+                    "  <- ExpandCast phone SDP Answer ({}B):\n{}",
+                    sdp.len(),
+                    summary.join("\n")
+                );
                 self.pc
                     .set_remote_description(RTCSessionDescription::answer(sdp.to_string())?)
                     .await?;
@@ -779,6 +1011,11 @@ where
 }
 
 async fn acquire_portal(mode: u8) -> Result<PortalSession> {
+    let before_outputs = if mode == 1 {
+        query_kscreen_outputs().await
+    } else {
+        Vec::new()
+    };
     let conn = zbus::Connection::session().await.context("session D-Bus")?;
 
     // CreateSession on RemoteDesktop (shared session for input + screencast).
@@ -881,6 +1118,9 @@ async fn acquire_portal(mode: u8) -> Result<PortalSession> {
     info!(
         "ExpandCast portal stream: node={node} size={lw}x{lh} devices={devices} mode={mode}"
     );
+    if mode == 1 {
+        position_new_virtual_output(&before_outputs).await;
+    }
     Ok(PortalSession {
         conn,
         session_path: session_handle,
@@ -982,24 +1222,23 @@ struct Geometry {
     render_h: u32,
 }
 
-fn compute_geometry(logical_w: u32, logical_h: u32, phone: Option<(u32, u32)>) -> Geometry {
-    let (pw, ph) = phone.filter(|(w, h)| *w > 0 && *h > 0).unwrap_or((logical_w, logical_h));
-    let max_dim = 1280.0f64;
-    let scale = (max_dim / pw.max(ph) as f64).min(1.0);
-    let out_w = ((pw as f64 * scale) as u32 & !1).max(2);
-    let out_h = ((ph as f64 * scale) as u32 & !1).max(2);
-    let src_aspect = logical_w as f64 / logical_h as f64;
-    let out_aspect = out_w as f64 / out_h as f64;
-    let (render_w, render_h) = if out_aspect > src_aspect {
-        let h = out_h;
-        let w = ((h as f64 * src_aspect) as u32 & !1).max(2);
-        (w.min(out_w), h)
-    } else {
-        let w = out_w;
-        let h = ((w as f64 / src_aspect) as u32 & !1).max(2);
-        (w, h.min(out_h))
-    };
-    Geometry { out_w, out_h, render_w, render_h }
+fn compute_geometry(logical_w: u32, logical_h: u32, _phone: Option<(u32, u32)>) -> Geometry {
+    // Preserve the desktop's native aspect ratio without pillarbox padding:
+    // ColorOS ExpandCast scales the incoming video stream to fit the display surface,
+    // so embedding black bars inside an ultrawide phone canvas causes double-scaling
+    // and horizontal squishing on the phone.
+    let src_w = logical_w.max(2);
+    let src_h = logical_h.max(2);
+    let max_dim = 1600.0f64;
+    let scale = (max_dim / src_w.max(src_h) as f64).min(1.0);
+    let out_w = ((src_w as f64 * scale) as u32 & !1).max(2);
+    let out_h = ((src_h as f64 * scale) as u32 & !1).max(2);
+    Geometry {
+        out_w,
+        out_h,
+        render_w: out_w,
+        render_h: out_h,
+    }
 }
 
 fn spawn_pipeline(
@@ -1314,6 +1553,35 @@ async fn run_media(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_geometry_preserves_source_aspect_ratio_without_padding() {
+        let g1610 = compute_geometry(1920, 1200, Some((2800, 1272)));
+        assert_eq!((g1610.out_w, g1610.out_h), (1600, 1000));
+        assert_eq!((g1610.render_w, g1610.render_h), (1600, 1000));
+
+        let g169 = compute_geometry(1920, 1080, Some((2800, 1272)));
+        assert_eq!((g169.out_w, g169.out_h), (1600, 900));
+        assert_eq!((g169.render_w, g169.render_h), (1600, 900));
+    }
+
+    #[test]
+    fn parse_kscreen_outputs_extracts_geometry_and_detects_overlap() {
+        let sample = "\x1b[01;32mOutput: \x1b[0;0m1 eDP-1 uuid-1\n\
+            \tenabled\n\
+            \tpriority 1\n\
+            \tGeometry: 0,0 1920x1200\n\
+            Output: 2 Virtual-1 uuid-2\n\
+            \tenabled\n\
+            \tpriority 2\n\
+            \tGeometry: 0,0 1920x1080\n";
+        let outs = parse_kscreen_outputs(sample);
+        assert_eq!(outs.len(), 2);
+        assert_eq!(outs[0].name, "eDP-1");
+        assert_eq!((outs[0].x, outs[0].y, outs[0].width, outs[0].height), (0, 0, 1920, 1200));
+        assert_eq!(outs[1].name, "Virtual-1");
+        assert!(outputs_overlap(&outs[0], &outs[1]));
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires interactive XDG Desktop Portal approval"]

@@ -555,6 +555,15 @@ pub fn current_audio_output_path() -> &'static str {
     }
 }
 
+/// Numeric `audioPath` code for `pc_devicetype_supportodmf` (0=PC, 1=Phone, 2=Both).
+pub fn current_audio_path_code() -> u32 {
+    match audio_mode_channel().borrow().as_str() {
+        "phone" => 1,
+        "both" => 2,
+        _ => 0,
+    }
+}
+
 /// Update the active cast audio output mode (`"pc"`, `"phone"`, or `"both"`).
 pub fn set_audio_output_mode(mode: &str) {
     let norm = match mode.trim() {
@@ -663,35 +672,55 @@ impl OdmfWebRtcSession {
         let mut m = MediaEngine::default();
         // Official O+ Connect offers both a video and an audio section on each ODMF
         // connection; the phone answers one active and the other `inactive`.
-        m.register_codec(
-            RTCRtpCodecParameters {
-                capability: RTCRtpCodecCapability {
-                    mime_type: MIME_TYPE_H264.to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line:
-                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-                            .to_owned(),
-                    rtcp_feedback: vec![
-                        RTCPFeedback {
-                            typ: "nack".to_owned(),
-                            parameter: "".to_owned(),
-                        },
-                        RTCPFeedback {
-                            typ: "nack".to_owned(),
-                            parameter: "pli".to_owned(),
-                        },
-                        RTCPFeedback {
-                            typ: "ccm".to_owned(),
-                            parameter: "fir".to_owned(),
-                        },
-                    ],
-                },
-                payload_type: 96,
-                ..Default::default()
+        // Register common H.264 profiles (Constrained Baseline, Baseline, High) so
+        // different ColorOS hardware encoders always negotiate a compatible payload type.
+        let video_fb = vec![
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: "".to_owned(),
             },
-            RTPCodecType::Video,
-        )?;
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: "pli".to_owned(),
+            },
+            RTCPFeedback {
+                typ: "ccm".to_owned(),
+                parameter: "fir".to_owned(),
+            },
+        ];
+        for (pt, fmtp) in [
+            (
+                96u8,
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+            ),
+            (
+                97u8,
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+            ),
+            (
+                98u8,
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f",
+            ),
+            (
+                99u8,
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032",
+            ),
+        ] {
+            m.register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_H264.to_owned(),
+                        clock_rate: 90000,
+                        channels: 0,
+                        sdp_fmtp_line: fmtp.to_owned(),
+                        rtcp_feedback: video_fb.clone(),
+                    },
+                    payload_type: pt,
+                    ..Default::default()
+                },
+                RTPCodecType::Video,
+            )?;
+        }
         m.register_codec(
             RTCRtpCodecParameters {
                 capability: RTCRtpCodecCapability {
@@ -777,7 +806,7 @@ impl OdmfWebRtcSession {
             );
             Box::pin(async {})
         }));
-        let data_channel = Some(dc);
+        let data_channel = Some(dc.clone());
 
         if !is_audio {
             ensure_audio_supervisor();
@@ -797,9 +826,93 @@ impl OdmfWebRtcSession {
             });
         }
         let pc_for_state = Arc::downgrade(&pc);
+        let odmf_tx_state = odmf_tx.clone();
+        let dc_for_remote = Arc::downgrade(&dc);
+        let odmf_tx_remote = odmf_tx.clone();
+        pc.on_data_channel(Box::new(move |rdc: Arc<RTCDataChannel>| {
+            let label = rdc.label().to_string();
+            info!("  *** WEBRTC REMOTE DataChannel received! (audio={is_audio}, label={label:?}) ***");
+            let label_msg = label.clone();
+            let dc_local = dc_for_remote.clone();
+            let rdc_reply = Arc::downgrade(&rdc);
+            let tx_sig = odmf_tx_remote.clone();
+            rdc.on_message(Box::new(move |msg| {
+                let text = String::from_utf8_lossy(&msg.data).into_owned();
+                let preview: String = text.chars().take(160).collect();
+                info!(
+                    "  -> WebRTC Remote DC RX (audio={is_audio}, label={label_msg:?}, {}B, str={}): {preview}",
+                    msg.data.len(),
+                    msg.is_string
+                );
+                if !is_audio && text.contains("\"interaction\"") {
+                    let (raw_w, raw_h, fps) = *quality_preset_channel().borrow();
+                    let (w, h) = if client_id > 0 && raw_w > 720 {
+                        (720u32, 1600u32)
+                    } else {
+                        (raw_w, raw_h)
+                    };
+                    let params_json = json!({
+                        "COMMAND": "SET_PARAMETER",
+                        "width": w,
+                        "height": h,
+                        "fps": fps,
+                        "rotatesWithContent": true,
+                        "foldRotatesWithContent": true,
+                    })
+                    .to_string();
+                    let dc_l = dc_local.clone();
+                    let rdc_w = rdc_reply.clone();
+                    let tx_s = tx_sig.clone();
+                    tokio::spawn(async move {
+                        if let Some(ch) = dc_l.upgrade() {
+                            match ch.send_text(params_json.clone()).await {
+                                Ok(n) => info!("  <- TX SET_PARAMETER over OdmfDataChannel ({n}B) in reply to `interaction`: {params_json}"),
+                                Err(e) => warn!("  TX SET_PARAMETER over OdmfDataChannel failed: {e}"),
+                            }
+                        }
+                        if let Some(rch) = rdc_w.upgrade() {
+                            if let Err(e) = rch.send_text(params_json.clone()).await {
+                                warn!("  TX SET_PARAMETER over remote DC failed: {e}");
+                            }
+                        }
+                        let cb_msg = json!({
+                            "cmd": "customBroadcast",
+                            "data": serde_json::from_str::<Value>(&params_json).unwrap_or(Value::Null),
+                        })
+                        .to_string();
+                        let _ = tx_s.send(("customBroadcast".to_string(), cb_msg, true));
+                    });
+                }
+                Box::pin(async {})
+            }));
+            Box::pin(async {})
+        }));
         pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
             info!("  WebRTC (cid={client_id}, audio={is_audio}) state -> {s}");
-            if is_audio && s == RTCPeerConnectionState::Connected {
+            if s == RTCPeerConnectionState::Connected {
+                if !is_audio {
+                    // Re-send SET_PARAMETER once Connected in case the phone dropped the pre-ICE one.
+                    let (raw_w, raw_h, fps) = *quality_preset_channel().borrow();
+                    let (w, h) = if client_id > 0 && raw_w > 720 {
+                        (720u32, 1600u32)
+                    } else {
+                        (raw_w, raw_h)
+                    };
+                    let cb_msg = json!({
+                        "cmd": "customBroadcast",
+                        "data": {
+                            "COMMAND": "SET_PARAMETER",
+                            "width": w,
+                            "height": h,
+                            "fps": fps,
+                            "rotatesWithContent": true,
+                            "foldRotatesWithContent": true,
+                        },
+                    })
+                    .to_string();
+                    let _ = odmf_tx_state.send(("customBroadcast".to_string(), cb_msg, true));
+                    info!("  <- WebRTC Connected: re-sent SET_PARAMETER ({w}x{h} @ {fps}fps, cid={client_id})");
+                }
                 let pc_weak = pc_for_state.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -807,8 +920,14 @@ impl OdmfWebRtcSession {
                         let report = pc_s.get_stats().await;
                         for (id, stat) in &report.reports {
                             let dbg = format!("{stat:?}");
-                            if dbg.contains("bytes_received") || dbg.contains("packets_received") {
-                                info!("  WebRTC (audio=true) STAT [{id}]: {}", &dbg[..dbg.len().min(300)]);
+                            if dbg.contains("bytes_received")
+                                || dbg.contains("packets_received")
+                                || dbg.contains("InboundRTP")
+                            {
+                                info!(
+                                    "  WebRTC (audio={is_audio}) STAT [{id}]: {}",
+                                    &dbg[..dbg.len().min(320)]
+                                );
                             }
                         }
                     }
@@ -1119,6 +1238,9 @@ impl OdmfWebRtcSession {
                                                 if pkt_count == 1 || pkt_count % 500 == 0 {
                                                     info!("  *** WebRTC Opus AUDIO RX -> PipeWire *** pkts={pkt_count}");
                                                 }
+                                                if audio_mode_channel().borrow().as_str() == "phone" {
+                                                    continue;
+                                                }
                                                 if stdin.write_all(&len.to_be_bytes()).await.is_err()
                                                     || stdin.write_all(&raw_rtp).await.is_err()
                                                 {
@@ -1179,6 +1301,7 @@ impl OdmfWebRtcSession {
             let mut q_rx = quality_preset_channel().subscribe();
             let mut active_rx = audio_active_channel().subscribe();
             let tx_q = odmf_tx.clone();
+            let dc_q = data_channel.as_ref().map(Arc::downgrade);
             let mut stop_q = shutdown_rx.clone();
             let mut last_sent = (init_w, init_h, init_fps);
             tokio::spawn(async move {
@@ -1203,14 +1326,20 @@ impl OdmfWebRtcSession {
                         continue;
                     }
                     last_sent = (w, h, fps);
+                    let reconfig_payload = json!({
+                        "COMMAND": "RECONFIG",
+                        "width": w,
+                        "height": h,
+                        "fps": fps,
+                    });
+                    if let Some(ref wdc) = dc_q {
+                        if let Some(ch) = wdc.upgrade() {
+                            let _ = ch.send_text(reconfig_payload.to_string()).await;
+                        }
+                    }
                     let reconfig = json!({
                         "cmd": "customBroadcast",
-                        "data": {
-                            "COMMAND": "RECONFIG",
-                            "width": w,
-                            "height": h,
-                            "fps": fps,
-                        },
+                        "data": reconfig_payload,
                     })
                     .to_string();
                     info!("  <- ODMF TX RECONFIG (cid={client_id}, active={active_cnt}): {w}x{h} @ {fps}fps");
@@ -1267,30 +1396,29 @@ impl OdmfWebRtcSession {
                     .get("sdp")
                     .and_then(|x| x.as_str())
                     .ok_or_else(|| anyhow!("missing sdp in answer"))?;
-                if self.is_audio {
-                    let summary: Vec<&str> = sdp
-                        .lines()
-                        .map(|l| l.trim_end_matches('\r'))
-                        .filter(|l| {
-                            l.starts_with("m=")
-                                || l.starts_with("a=mid:")
-                                || l.starts_with("a=rtpmap:111")
-                                || l.starts_with("a=fmtp:111")
-                                || l.starts_with("a=extmap:")
-                                || matches!(
-                                    *l,
-                                    "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive"
-                                )
-                        })
-                        .collect();
-                    info!(
-                        "  -> WebRTC (audio=true) SDP Answer ({}B) media:\n{}",
-                        sdp.len(),
-                        summary.join("\n")
-                    );
-                } else {
-                    info!("  -> WebRTC (audio=false) applying remote SDP Answer ({}B)", sdp.len());
-                }
+                let summary: Vec<&str> = sdp
+                    .lines()
+                    .map(|l| l.trim_end_matches('\r'))
+                    .filter(|l| {
+                        l.starts_with("m=")
+                            || l.starts_with("a=mid:")
+                            || l.starts_with("a=rtpmap:")
+                            || l.starts_with("a=fmtp:")
+                            || l.starts_with("a=ssrc:")
+                            || l.starts_with("a=msid:")
+                            || l.starts_with("a=extmap:")
+                            || matches!(
+                                *l,
+                                "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive"
+                            )
+                    })
+                    .collect();
+                info!(
+                    "  -> WebRTC (audio={}) SDP Answer ({}B) media:\n{}",
+                    self.is_audio,
+                    sdp.len(),
+                    summary.join("\n")
+                );
                 let desc = RTCSessionDescription::answer(sdp.to_string())?;
                 self.pc.set_remote_description(desc).await?;
             }

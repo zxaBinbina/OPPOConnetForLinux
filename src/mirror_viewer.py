@@ -73,6 +73,7 @@ class MirrorCanvas(QWidget):
         self.frame_w = 1220
         self.frame_h = 2712
         self.dragging = False
+        self._last_move_ts = 0.0
         self.setMinimumSize(360, 680)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.frameReady.connect(self._on_frame)
@@ -118,12 +119,38 @@ class MirrorCanvas(QWidget):
 
     def mouseMoveEvent(self, event):
         if self.dragging:
-            self._send_touch("move", event.position())
+            now = time.monotonic()
+            if now - self._last_move_ts >= 0.012:
+                self._last_move_ts = now
+                self._send_touch("move", event.position())
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.dragging:
             self.dragging = False
             self._send_touch("up", event.position())
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        mapped = map_widget_to_phone(
+            event.position().x(), event.position().y(),
+            self.width(), self.height(), self.frame_w, self.frame_h,
+        )
+        if not mapped:
+            return
+        px, py = mapped
+        step = int(self.frame_h * 0.12)
+        dy = step if delta > 0 else -step
+        y1 = max(20, min(self.frame_h - 20, py))
+        y2 = max(20, min(self.frame_h - 20, py + dy))
+        ym = (y1 + y2) // 2
+        try:
+            send_control(self.paths, f"touch down {px} {y1} {self.frame_w} {self.frame_h} {self.cid}")
+            send_control(self.paths, f"touch move {px} {ym} {self.frame_w} {self.frame_h} {self.cid}")
+            send_control(self.paths, f"touch up {px} {y2} {self.frame_w} {self.frame_h} {self.cid}")
+        except OSError:
+            pass
 
     def keyPressEvent(self, event):
         code = KEY_MAP.get(event.key())

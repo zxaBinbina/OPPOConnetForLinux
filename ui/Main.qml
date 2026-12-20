@@ -664,8 +664,8 @@ ApplicationWindow {
                         spacing: 10
                         OText { text: "清晰度："; color: "#666666"; anchors.verticalCenter: parent.verticalCenter }
                         OButton { text: "流畅"; primary: backend.qualityMode === "smooth"; onClicked: backend.setQualityMode("smooth") }
-                        OButton { text: "标准"; primary: backend.qualityMode === "standard"; onClicked: backend.setQualityMode("standard") }
-                        OButton { text: "高清"; primary: backend.qualityMode === "hd"; onClicked: backend.setQualityMode("hd") }
+                        OButton { text: "高清"; primary: backend.qualityMode === "hd" || backend.qualityMode === "standard"; onClicked: backend.setQualityMode("hd") }
+                        OButton { text: "超清"; primary: backend.qualityMode === "uhd"; onClicked: backend.setQualityMode("uhd") }
                     }
                 }
             }

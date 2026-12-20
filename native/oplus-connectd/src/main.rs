@@ -623,8 +623,8 @@ async fn run_datatrans_server(
                                         if let (Some(cipher), Some(peer_id)) =
                                             (app_cipher.as_mut(), peer_dev_id)
                                         {
-                                            if let Some(mut old) = expand_session.take() {
-                                                old.stop();
+                                            if let Some(old) = expand_session.take() {
+                                                old.stop_and_wait().await;
                                             }
                                             let local_ip = stream
                                                 .local_addr()
@@ -633,6 +633,8 @@ async fn run_datatrans_server(
                                             let peer_ip = peer.ip().to_string();
                                             let pc_id = paths::device_id_bytes();
                                             let remote_id_hex = hex::encode(peer_id).to_uppercase();
+                                            let (screen_w, screen_h) =
+                                                expand_cast::query_primary_logical_size().await;
                                             match expand_cast::ExpandCastSession::start(
                                                 local_ip.clone(),
                                                 peer_ip.clone(),
@@ -691,16 +693,16 @@ async fn run_datatrans_server(
                                                             "local_device_name": &friendly_name,
                                                             "local_device_type": 1,
                                                             "local_ip": &local_ip,
-                                                            "mode": 1,
+                                                            "mode": mode,
                                                             "remote_device_id": &remote_id_hex,
                                                             "remote_device_ip": &peer_ip,
                                                             "remote_device_name": "Phone",
                                                             "remote_device_type": 10,
                                                             "rotation_type": 0,
-                                                            "screen_height": 1080,
-                                                            "screen_ratio": 22526776u64,
+                                                            "screen_height": screen_h,
+                                                            "screen_ratio": 0,
                                                             "screen_setting": 0,
-                                                            "screen_width": 1920,
+                                                            "screen_width": screen_w,
                                                             "version": "17.20.3"
                                                         }),
                                                         now_ms + 2,
@@ -738,9 +740,9 @@ async fn run_datatrans_server(
                                         }
                                     }
                                     "stop" => {
-                                        if let Some(mut sess) = expand_session.take() {
+                                        if let Some(sess) = expand_session.take() {
                                             let mode = sess.mode();
-                                            sess.stop();
+                                            sess.stop_and_wait().await;
                                             if let (Some(cipher), Some(peer_id)) =
                                                 (app_cipher.as_mut(), peer_dev_id)
                                             {
@@ -749,23 +751,35 @@ async fn run_datatrans_server(
                                                     .duration_since(std::time::UNIX_EPOCH)
                                                     .map(|d| d.as_millis() as u64)
                                                     .unwrap_or(1);
-                                                let close = expand_cast::dbs_msg(
+                                                let close_official = expand_cast::dbs_msg(
+                                                    pc_id,
+                                                    peer_id,
+                                                    "pc_close_extend_window",
+                                                    serde_json::json!({"close": true}),
+                                                    now_ms,
+                                                );
+                                                let close_legacy = expand_cast::dbs_msg(
                                                     pc_id,
                                                     peer_id,
                                                     "close_extend_window",
                                                     serde_json::json!({}),
-                                                    now_ms,
+                                                    now_ms + 1,
                                                 );
-                                                if let Ok(enc) = cipher.encrypt_frame(&close.encode()) {
-                                                    let frame = oaf::frame_tl_data(
-                                                        oaf::session_id::DATABUS_8,
-                                                        &enc,
-                                                    );
-                                                    let _ = stream.write_all(&frame).await;
-                                                    info!(
-                                                        "  <- TX Oplus_ExpandCast `close_extend_window` (mode={mode}, {}B)",
-                                                        frame.len()
-                                                    );
+                                                for (lbl, msg) in [
+                                                    ("pc_close_extend_window", close_official),
+                                                    ("close_extend_window", close_legacy),
+                                                ] {
+                                                    if let Ok(enc) = cipher.encrypt_frame(&msg.encode()) {
+                                                        let frame = oaf::frame_tl_data(
+                                                            oaf::session_id::DATABUS_8,
+                                                            &enc,
+                                                        );
+                                                        let _ = stream.write_all(&frame).await;
+                                                        info!(
+                                                            "  <- TX Oplus_ExpandCast `{lbl}` (mode={mode}, {}B)",
+                                                            frame.len()
+                                                        );
+                                                    }
                                                 }
                                             }
                                             write_screen_state(&cast_servers, &usb_casts, &expand_session);

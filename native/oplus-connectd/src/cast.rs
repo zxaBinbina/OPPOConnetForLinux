@@ -263,7 +263,7 @@ pub fn build_cast_send_parameters(
         "pc_support_odmf": true,
         "mirageFrom": 0,
         "notifyKey": "",
-        "audioPath": 0,
+        "audioPath": cast_webrtc::current_audio_path_code(),
         "castMode": 0,
         "version": "17.100.15",
     })
