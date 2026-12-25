@@ -48,12 +48,16 @@ def main():
     events = queue.Queue()
     counts = {}
     state = {"bytes": 0, "samples": 0, "module_verified": {}, "errors": []}
+    agent_errors = []
     sessions, agents = {}, {}
     device = frida.get_local_device()
 
     def receive(pid, message, data):
         if message.get("type") == "error":
             state["errors"].append("agent_error")
+            # Preserve useful diagnostics locally; never print them to the console.
+            agent_errors.append({key: message.get(key) for key in
+                                 ("description", "stack", "fileName", "lineNumber", "columnNumber")})
             return
         if message.get("type") != "send" or not isinstance(message.get("payload"), dict):
             return
@@ -127,6 +131,9 @@ def main():
                      errors=sorted(set(state["errors"])))
         summary = destination / "summary.json"
         summary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        if agent_errors:
+            (destination / "agent-errors.json").write_text(
+                json.dumps(agent_errors[:100], ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps({"saved": str(destination), "samples": state["samples"], "bytes": state["bytes"],
                           "errors": state["errors"]}, ensure_ascii=False), flush=True)
     if not state["samples"]:

@@ -14,7 +14,7 @@ function sample(module, operation, data, extra) {
 function cryptoHook(module, rva, operation, decrypt) {
     Interceptor.attach(module.base.add(rva), {
         onEnter(args) {
-            this.context = args[0].toString();
+            this.cryptoContext = args[0].toString();
             this.output = args[3];
             this.capacity = args[2].toInt32();
             if (this.capacity < 0 || this.capacity > MAX_BUFFER) {
@@ -24,7 +24,7 @@ function cryptoHook(module, rva, operation, decrypt) {
             if (!decrypt) {
                 try {
                     sample(module.name, operation, args[1].readByteArray(this.capacity),
-                           { direction: "encrypt_input", length: this.capacity, context: this.context });
+                           { direction: "encrypt_input", length: this.capacity, context: this.cryptoContext });
                 } catch (_) {}
             }
         },
@@ -34,7 +34,7 @@ function cryptoHook(module, rva, operation, decrypt) {
             if (length < 0 || length > this.capacity || length > MAX_BUFFER) return;
             try {
                 sample(module.name, operation, this.output.readByteArray(length),
-                       { direction: "decrypt_output", length, context: this.context });
+                       { direction: "decrypt_output", length, context: this.cryptoContext });
             } catch (_) {}
         }
     });
