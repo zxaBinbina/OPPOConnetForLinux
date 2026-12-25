@@ -33,6 +33,7 @@ from oppo_account import (
 from notes_client import build_bridge_script
 from account_bridge import AccountBridge
 from remote_control import detect_remote_control_status, open_krdp_settings, set_krdp_running
+from remote_bridge import RemoteBridge
 
 
 
@@ -97,6 +98,18 @@ class NativeController(QObject):
     frameRate = value_property("frameRate", int, screenChanged)
     krdpActive = value_property("krdpActive", bool, remoteChanged)
     rdpAddress = value_property("rdpAddress", str, remoteChanged)
+    remoteEnabled = value_property("remoteEnabled", bool, remoteChanged)
+    remoteBusy = value_property("remoteBusy", bool, remoteChanged)
+    remoteReady = value_property("remoteReady", bool, remoteChanged)
+    remoteActive = value_property("remoteActive", bool, remoteChanged)
+    remoteStatus = value_property("remoteStatus", str, remoteChanged)
+    remoteMessage = value_property("remoteMessage", str, remoteChanged)
+    remoteDeviceCode = value_property("remoteDeviceCode", str, remoteChanged)
+    remotePassword = value_property("remotePassword", str, remoteChanged)
+    remoteAllowPassword = value_property("remoteAllowPassword", bool, remoteChanged)
+    remoteLockAfterEnd = value_property("remoteLockAfterEnd", bool, remoteChanged)
+    remotePeer = value_property("remotePeer", str, remoteChanged)
+    remoteHistory = value_property("remoteHistory", "QVariantList", remoteChanged)
     logs = value_property("logs", str, logsChanged)
 
     def __init__(self, paths: NativePaths, *, attach=False, parent=None):
@@ -125,7 +138,14 @@ class NativeController(QObject):
                          accountBusy=False, accountMessage="",
                          castActive=False, expandActive=False, expandMode=0, audioMode="pc", qualityMode="standard", frameRate=60,
                          krdpActive=False, rdpAddress=f"{interface.address}:3389" if interface else "本机局域网IP:3389",
+                         remoteEnabled=False, remoteBusy=False, remoteReady=False, remoteActive=False,
+                         remoteStatus="disabled", remoteMessage="", remoteDeviceCode="", remotePassword="",
+                         remoteAllowPassword=True, remoteLockAfterEnd=True, remotePeer="", remoteHistory=[],
                          notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True, logs="")
+        self._remote_bridge = RemoteBridge(paths, attach=attach, parent=self)
+        self._remote_bridge.changed.connect(self._sync_remote_state)
+        self._remote_bridge.message.connect(self.toast.emit)
+        self._sync_remote_state()
         try:
             config = json.loads((paths.config / "config.json").read_text())
             preferences = config.get("castScreenSettingMap", {}).get("linux", {})
@@ -170,6 +190,7 @@ class NativeController(QObject):
 
     @Slot()
     def start(self):
+        self._remote_bridge.start_if_enabled()
         if self.attach:
             try:
                 send_control(self.paths, "help")
@@ -590,6 +611,7 @@ class NativeController(QObject):
         if self.data["running"] and revision != self._account_revision:
             if self.command("account sync"):
                 self._account_revision = revision
+                self._remote_bridge.account_changed()
 
     @Slot()
     def openAccount(self):
@@ -706,9 +728,45 @@ class NativeController(QObject):
     @Slot()
     def refreshRemoteStatus(self):
         self.last_remote_check = time.monotonic()
-        local_ip = self.interfaces[0].address if self.interfaces else ""
-        info = detect_remote_control_status(local_ip)
-        self.update(self.remoteChanged, krdpActive=bool(info["krdp_active"]), rdpAddress=info["rdp_address"])
+        self._remote_bridge.refresh()
+        self._sync_remote_state()
+
+    def _sync_remote_state(self):
+        state, settings = self._remote_bridge.state, self._remote_bridge.values
+        self.update(self.remoteChanged, remoteEnabled=settings["enabled"], remoteBusy=bool(state["busy"]),
+                    remoteReady=bool(state["ready"]), remoteActive=bool(state["active"]),
+                    remoteStatus=state["status"], remoteMessage=state["message"],
+                    remoteDeviceCode=state["device_code"], remotePassword=settings["password"],
+                    remoteAllowPassword=settings["allow_password"], remoteLockAfterEnd=settings["lock_after_end"],
+                    remotePeer=state["peer_name"], remoteHistory=state["history"])
+
+    @Slot(bool)
+    def setRemoteEnabled(self, enabled):
+        self._remote_bridge.configure(enabled=enabled)
+
+    @Slot(bool)
+    def setRemoteAllowPassword(self, enabled):
+        self._remote_bridge.configure(allow_password=enabled)
+
+    @Slot(bool)
+    def setRemoteLockAfterEnd(self, enabled):
+        self._remote_bridge.configure(lock_after_end=enabled)
+
+    @Slot(str)
+    def setRemotePassword(self, password):
+        self._remote_bridge.configure(password=password)
+
+    @Slot()
+    def retryRemote(self):
+        self._remote_bridge.retry()
+
+    @Slot()
+    def stopRemote(self):
+        self._remote_bridge.send("disconnect")
+
+    @Slot()
+    def clearRemoteHistory(self):
+        self._remote_bridge.send("clear_history")
 
     @Slot(bool)
     def toggleKrdp(self, enable):
@@ -729,6 +787,7 @@ class NativeController(QObject):
     def shutdown(self):
         self.timer.stop()
         self._notes_bridge.close()
+        self._remote_bridge.close()
         self.restart_pending = False
         self.oshare.abort()
         if not self.attach and self.process.state() != QProcess.ProcessState.NotRunning:

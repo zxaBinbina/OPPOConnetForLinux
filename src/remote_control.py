@@ -4,6 +4,52 @@ from __future__ import annotations
 import shutil
 import socket
 import subprocess
+from pathlib import Path
+import json
+import os
+import secrets
+import tempfile
+
+
+REMOTE_DEFAULTS = {"enabled": False, "allow_password": True, "lock_after_end": True, "password": ""}
+
+
+class RemoteSettingsStore:
+    """Remote settings do not share a file with phone cast preferences."""
+
+    def __init__(self, config_dir: Path):
+        self.path = config_dir / "remote-control.json"
+
+    def load(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("settings object")
+        except (OSError, ValueError):
+            data = {}
+        return {key: data.get(key, value) if isinstance(data.get(key, value), type(value)) else value
+                for key, value in REMOTE_DEFAULTS.items()}
+
+    def save(self, **changes) -> dict:
+        data = self.load()
+        for key, value in changes.items():
+            if key not in REMOTE_DEFAULTS or not isinstance(value, type(REMOTE_DEFAULTS[key])):
+                raise ValueError("invalid remote setting")
+            data[key] = value
+        if data["enabled"] and not data["password"]:
+            data["password"] = "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(8))
+        if data["password"] and (not 6 <= len(data["password"]) <= 32
+                                 or not data["password"].isascii() or not data["password"].isalnum()):
+            raise ValueError("连接密码须为 6–32 位字母或数字")
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, temporary = tempfile.mkstemp(prefix=self.path.name + ".", dir=self.path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(data, ensure_ascii=False))
+            os.replace(temporary, self.path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        return data
 
 
 def _systemd_user_active(unit: str) -> bool:
