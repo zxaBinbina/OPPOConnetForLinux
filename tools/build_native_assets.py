@@ -16,6 +16,14 @@ names = {
     "file.png": source / "icon/file.png",
     "xiaobu.png": source / "icon/xiaobu.png",
 }
+for name, original in {
+    "rc-off": "rc_computer_illustration_off",
+    "rc-connectable": "rc_computer_illustration_connectable",
+    "rc-connected": "rc_computer_illustration_connected",
+    "rc-copy": "copy", "rc-edit": "edit_pen",
+    "rc-password-view": "password_view", "rc-password-hidden": "password_hidden",
+}.items():
+    names[f"{name}.png"] = source / "rcicon" / f"{original}.png"
 for name in ["sidebar_device_manager", "sidebar_sticky_notes", "sidebar_remote_control",
              "sidebar_file_management", "sidebar_screen_mirroring", "sidebar_screen_extension",
              "sidebar_ai_search", "sidebar_little_cloth", "sidebar_group_collapse", "sidebar_group_expand",
