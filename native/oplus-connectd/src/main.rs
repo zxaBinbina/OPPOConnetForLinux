@@ -4,6 +4,7 @@ mod ble_adv;
 mod cast;
 mod cast_webrtc;
 mod expand_cast;
+mod remote_media;
 mod discovery;
 mod usb_cast;
 mod usb_tun;
@@ -40,6 +41,9 @@ static DATABUS_REPLAY_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> 
 #[derive(Parser, Debug)]
 #[command(name = "oplus-connectd", about = "Clean-room Linux O+ Connect daemon")]
 struct Args {
+    /// Isolated Portal/PipeWire remote media worker (JSON over stdin/stdout)
+    #[arg(long)]
+    remote_media: bool,
     /// Local LAN IPv4 address reachable by the ColorOS phone (auto-detected when empty)
     #[arg(long, default_value = "")]
     ip: String,
@@ -3205,6 +3209,11 @@ fn write_screen_state(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut args = Args::parse();
+    if args.remote_media {
+        tracing_subscriber::fmt().with_writer(std::io::stderr).init();
+        return remote_media::run().await;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -3213,7 +3222,6 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     paths::initialize()?;
-    let mut args = Args::parse();
     if args.ctl_sock.is_empty() {
         args.ctl_sock = paths::runtime_file("oplus-connectd.sock").to_string_lossy().into_owned();
     }

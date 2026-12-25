@@ -156,10 +156,14 @@ class TransportCrypto:
         if len(key) != 32 or kind not in (1, 2):
             raise ProtocolError("unsupported Oray cipher or key length")
         if kind == 2 and (nonce is None or len(nonce) != 12):
-            # The report did not recover the IV initialization rule. Callers
-            # must supply it from a validated transport profile.
+            # IV initialization belongs to a versioned transport profile.
             raise ProtocolError("ChaCha IV initialization must be established")
         self._key, self.kind, self._nonce = key, kind, nonce
+
+    @classmethod
+    def oppo_17_100_15(cls, key: bytes, kind: int) -> "TransportCrypto":
+        """Pinned SDK 3.0.0.33205: EVP resets/zero-allocates cipher data each call."""
+        return cls(key, kind, nonce=bytes(12) if kind == 2 else None)
 
     def encrypt(self, data: bytes) -> bytes:
         if self.kind == 2:

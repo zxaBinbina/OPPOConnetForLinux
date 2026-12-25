@@ -3,6 +3,7 @@ set -euo pipefail
 project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$project_dir"
 python3 tools/prepare_native_deps.py
+python3 tools/prepare_remote_deps.py
 
 # A local Fedora devel RPM sysroot is optional; no administrator access needed.
 native_sysroot="$project_dir/work/native-sysroot"

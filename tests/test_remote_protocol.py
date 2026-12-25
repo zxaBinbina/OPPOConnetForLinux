@@ -67,6 +67,13 @@ class OrayWireTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             cipher.decrypt(encrypted[:-1] + bytes([encrypted[-1] ^ 1]))
 
+    def test_pinned_official_chacha_profile_resets_iv_for_each_message(self):
+        cipher = TransportCrypto.oppo_17_100_15(bytes(range(32)), 2)
+        expected = TransportCrypto(bytes(range(32)), 2, nonce=bytes(12))
+        for data in (b"first", b"second", b"first"):
+            self.assertEqual(cipher.encrypt(data), expected.encrypt(data))
+            self.assertEqual(cipher.decrypt(cipher.encrypt(data)), data)
+
     def test_rtun_captured_branch_has_mixed_endianness(self):
         probe = rtun_probe("192.168.122.192", 15152)
         self.assertEqual(len(probe), 116)

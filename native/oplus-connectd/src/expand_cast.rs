@@ -874,7 +874,7 @@ fn parse_touch_frame(frame: &[u8]) -> Option<TouchEvent> {
     })
 }
 
-struct PortalSession {
+pub(crate) struct PortalSession {
     conn: zbus::Connection,
     session_path: String,
     session_obj: OwnedObjectPath,
@@ -882,6 +882,7 @@ struct PortalSession {
     fd: OwnedFd,
     logical_w: u32,
     logical_h: u32,
+    devices: u32,
 }
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
@@ -1010,7 +1011,7 @@ where
     Ok(results)
 }
 
-async fn acquire_portal(mode: u8) -> Result<PortalSession> {
+pub(crate) async fn acquire_portal(mode: u8) -> Result<PortalSession> {
     let before_outputs = if mode == 1 {
         query_kscreen_outputs().await
     } else {
@@ -1129,11 +1130,27 @@ async fn acquire_portal(mode: u8) -> Result<PortalSession> {
         fd,
         logical_w: lw,
         logical_h: lh,
+        devices,
     })
 }
 
 impl PortalSession {
-    async fn notify_pointer_motion_absolute(&self, x: f64, y: f64) -> Result<()> {
+    pub(crate) fn remote_geometry(&self) -> (u32, u32, u32, u32) {
+        (self.node, self.logical_w, self.logical_h, self.devices)
+    }
+
+    pub(crate) fn duplicate_pipewire_fd(&self) -> std::io::Result<OwnedFd> {
+        self.fd.try_clone()
+    }
+
+    pub(crate) async fn close_remote(&self) {
+        let _ = self.conn.call_method(
+            Some(PORTAL_DEST), self.session_path.as_str(),
+            Some("org.freedesktop.portal.Session"), "Close", &(),
+        ).await;
+    }
+
+    pub(crate) async fn notify_pointer_motion_absolute(&self, x: f64, y: f64) -> Result<()> {
         let opts: HashMap<&str, ZValue> = HashMap::new();
         self.conn
             .call_method(
@@ -1148,7 +1165,7 @@ impl PortalSession {
         Ok(())
     }
 
-    async fn notify_pointer_button(&self, button: i32, pressed: bool) -> Result<()> {
+    pub(crate) async fn notify_pointer_button(&self, button: i32, pressed: bool) -> Result<()> {
         let opts: HashMap<&str, ZValue> = HashMap::new();
         let state: u32 = if pressed { 1 } else { 0 };
         self.conn
@@ -1165,7 +1182,7 @@ impl PortalSession {
     }
 
     #[allow(dead_code)]
-    async fn notify_pointer_axis_discrete(&self, axis: u32, steps: i32) -> Result<()> {
+    pub(crate) async fn notify_pointer_axis_discrete(&self, axis: u32, steps: i32) -> Result<()> {
         let opts: HashMap<&str, ZValue> = HashMap::new();
         self.conn
             .call_method(
@@ -1181,7 +1198,7 @@ impl PortalSession {
     }
 
     #[allow(dead_code)]
-    async fn notify_keyboard_keycode(&self, keycode: i32, pressed: bool) -> Result<()> {
+    pub(crate) async fn notify_keyboard_keycode(&self, keycode: i32, pressed: bool) -> Result<()> {
         let opts: HashMap<&str, ZValue> = HashMap::new();
         let state: u32 = if pressed { 1 } else { 0 };
         self.conn
@@ -1198,7 +1215,7 @@ impl PortalSession {
     }
 
     #[allow(dead_code)]
-    async fn notify_keyboard_keysym(&self, keysym: i32, pressed: bool) -> Result<()> {
+    pub(crate) async fn notify_keyboard_keysym(&self, keysym: i32, pressed: bool) -> Result<()> {
         let opts: HashMap<&str, ZValue> = HashMap::new();
         let state: u32 = if pressed { 1 } else { 0 };
         self.conn
