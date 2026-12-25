@@ -1,0 +1,145 @@
+"""Remote receiver command/state management, independent of cloud transport."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+import json
+import time
+
+from remote_cloud import private_json, response_message
+from remote_protocol import ProtocolError
+
+START_COMMANDS = {"9001": 1, "9002": 2, "9005": 5, "1001": 5}
+STOP_COMMANDS = {"9003": 3, "9004": 4, "9006": 6, "1002": 6,
+                 "1004": 6, "1005": 4, "1006": 6}
+
+
+class ProtocolGap(ProtocolError):
+    pass
+
+
+class SdkSessionBoundary:
+    """Explicit boundary for the still-unrecovered SDK login/multiplexer.
+
+    Cloud SDK bootstrap is not an Oray UDP peer credential. Until a validated
+    SDK adapter exists, this boundary opens no network port and grants no input.
+    """
+    ready = False
+    missing = ("SDK client login/session authorization", "SDK business multiplexing",
+               "desktop frame metadata/feedback", "ORTC business signaling")
+
+    def start(self, registration: dict, command: dict, event: int):
+        raise ProtocolGap("SDKSessionProfileNotRecovered")
+
+    def stop(self):
+        pass
+
+
+@dataclass
+class ReceiverSession:
+    backend: object = field(default_factory=SdkSessionBoundary, repr=False)
+    history_path: Path | None = None
+    enabled: bool = False
+    remote_id: str = ""
+    registration: dict = field(default_factory=dict, repr=False)
+    active: bool = False
+    owner: str = ""
+    peer_name: str = ""
+    request_id: str = ""
+    started_at: float = 0.0
+    _recent: dict = field(default_factory=dict, repr=False)
+
+    @property
+    def ready(self):
+        return bool(self.backend.ready)
+
+    def history(self) -> list:
+        if self.history_path:
+            try:
+                value = json.loads(self.history_path.read_text())
+                if isinstance(value, list):
+                    return value[-100:]
+            except (OSError, ValueError):
+                pass
+        return []
+
+    def clear_history(self):
+        if self.history_path:
+            private_json(self.history_path, [])
+
+    def stop(self, *, record=True):
+        try:
+            self.backend.stop()
+        finally:
+            if self.active and record and self.history_path:
+                history = self.history()
+                history.append({"device_name": self.peer_name,
+                                "connected_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.started_at)),
+                                "disconnected_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+                private_json(self.history_path, history[-100:])
+            self.active = False
+            self.owner = self.peer_name = self.request_id = ""
+            self.started_at = 0
+
+    def command(self, command: dict, message_id: str) -> dict:
+        if not isinstance(command, dict) or not isinstance(message_id, str) or len(message_id) > 256:
+            raise ProtocolError("invalid receiver command")
+        now = time.monotonic()
+        self._recent = {key: value for key, value in self._recent.items() if now - value[0] < 60}
+        if message_id in self._recent:
+            old = self._recent[message_id]
+            if old[1] != command:
+                return response_message(message_id, self.remote_id, code="409", message="messageId conflict")
+            return old[2]
+        if len(self._recent) >= 256:
+            raise ProtocolError("receiver request queue full")
+        response = self._command(command, message_id)
+        if message_id:
+            self._recent[message_id] = (now, command, response)
+        return response
+
+    def _command(self, command: dict, message_id: str) -> dict:
+        def response(code="200", message="success", body=None):
+            return response_message(message_id, self.remote_id, code=code, message=message, body=body)
+        remote_id = str(command.get("remoteDeviceId") or self.remote_id)
+        if remote_id != self.remote_id:
+            return response("401", "remoteDeviceId mismatch")
+        action = str(command.get("command") or "")
+        body = command.get("body") or {}
+        if not isinstance(body, dict):
+            raise ProtocolError("invalid command body")
+        peer = body.get("currentDevice") or {}
+        if not isinstance(peer, dict):
+            raise ProtocolError("invalid controlling device")
+        owner = str(peer.get("deviceId") or "")
+        if self.active and owner and owner != self.owner:
+            return response("500", "The device is being remotely controlled")
+        if action in START_COMMANDS:
+            if not self.enabled or not self.ready:
+                return response("80009", "Remote control service unavailable")
+            if self.active:
+                return response("409", "remote session already active")
+            if not owner:
+                return response("401", "missing controlling device ID")
+            try:
+                self.backend.start(self.registration, command, START_COMMANDS[action])
+            except ProtocolGap:
+                return response("80009", "Remote control service unavailable")
+            except Exception:
+                self.stop(record=False)
+                return response("500", "Remote control session failed")
+            self.owner, self.peer_name = owner, str(peer.get("deviceName") or "手机")[:128]
+            self.request_id, self.started_at, self.active = message_id, time.time(), True
+            return response()
+        if action in STOP_COMMANDS:
+            self.stop()
+            return response()
+        if action == "1003":
+            if self.active and isinstance(body.get("deviceName"), str):
+                self.peer_name = body["deviceName"][:128]
+            return response()
+        if action == "2050":
+            return response(body={"isActiveDisconnect": False})
+        if action == "PROB":
+            return response(body={"isActive": self.active})
+        return response("404", "command not found")
