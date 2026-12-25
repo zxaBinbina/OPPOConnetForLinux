@@ -15,98 +15,158 @@ class NativeDesktopCapture:
         self.paths = paths
         self.process = None
         self.thread = None
-        self.frames = queue.Queue(maxsize=1)
+        # H.264 access units depend on earlier frames. Never discard an encoded
+        # frame to make room for a newer one; end an overloaded session instead.
+        self.frames = queue.Queue(maxsize=4)
         self.started = threading.Event()
+        self.failed = threading.Event()
+        self.state_lock = threading.RLock()
+        self.send_lock = threading.Lock()
         self.info = {}
         self.error = ""
         self.closing = False
         self.input = InputDispatcher(self._input)
 
     def _send(self, command):
-        if not self.process or not self.process.stdin or self.process.poll() is not None:
-            raise ProtocolError("native desktop worker is not running")
-        self.process.stdin.write((json.dumps(command, separators=(",", ":")) + "\n").encode())
-        self.process.stdin.flush()
+        data = (json.dumps(command, separators=(",", ":")) + "\n").encode()
+        if len(data) > 4097:
+            raise ProtocolError("native desktop IPC command too large")
+        with self.send_lock:
+            if not self.process or not self.process.stdin or self.process.poll() is not None:
+                raise ProtocolError("native desktop worker is not running")
+            self.process.stdin.write(data)
+            self.process.stdin.flush()
 
     def _input(self, operation):
         self._send({"action": "input", **operation})
 
     def start(self, *, authorized: bool, fps=30, bitrate=4000, timeout=30):
-        if not authorized:
+        if authorized is not True:
             raise ProtocolError("SDK session authorization required before desktop capture")
-        if self.process is not None or not 1 <= fps <= 60 or not 256 <= bitrate <= 20000:
+        if (self.process is not None or type(fps) is not int or type(bitrate) is not int
+                or not 1 <= fps <= 60 or not 256 <= bitrate <= 20000):
             raise ProtocolError("invalid desktop capture state or settings")
+        self.closing, self.error, self.info = False, "", {}
+        self.started.clear()
+        self.failed.clear()
+        self.frames = queue.Queue(maxsize=4)
         self.process = subprocess.Popen([str(self.paths.binary), "--remote-media"],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, env=self.paths.environment())
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
-        self._send({"action": "start", "fps": fps, "bitrate": bitrate})
-        if not self.started.wait(timeout) or self.error or not self.info:
+        try:
+            self._send({"action": "start", "fps": fps, "bitrate": bitrate})
+            if not self.started.wait(timeout):
+                raise ProtocolError("desktop authorization/capture timed out")
+            with self.state_lock:
+                if self.error or not self.info:
+                    raise ProtocolError(self.error or "desktop capture did not start")
+                self.input.authorize(self.info["logical_width"], self.info["logical_height"])
+                return dict(self.info)
+        except Exception:
             self.close()
-            raise ProtocolError(self.error or "desktop authorization/capture timed out")
-        self.input.authorize(self.info["logical_width"], self.info["logical_height"])
-        return self.info
+            raise
+
+    def _fail(self, message):
+        with self.state_lock:
+            self.error = self.error or message
+            self.input.authorized = False
+            self.failed.set()
+            self.started.set()
 
     def _read(self):
+        process = self.process
         try:
-            while self.process and self.process.stdout and not self.closing:
-                line = self.process.stdout.readline(3 * 1024 * 1024 + 1)
+            while process and process.stdout:
+                line = process.stdout.readline(3 * 1024 * 1024 + 1)
                 if not line:
                     break
+                if self.closing:
+                    continue  # Drain stdout while the native process releases input.
                 if len(line) > 3 * 1024 * 1024:
                     raise ProtocolError("native media IPC frame too large")
                 event = json.loads(line)
+                if not isinstance(event, dict):
+                    raise ProtocolError("invalid native media event")
                 if event.get("event") == "started":
-                    if any(not isinstance(event.get(key), int) or not 1 <= event[key] <= 16384
+                    if self.info or any(type(event.get(key)) is not int or not 1 <= event[key] <= 16384
                            for key in ("width", "height", "logical_width", "logical_height")):
                         raise ProtocolError("invalid native capture geometry")
-                    if int(event.get("devices", 0)) & 3 != 3:
+                    if type(event.get("devices")) is not int or event["devices"] & 3 != 3:
                         raise ProtocolError("native capture did not grant keyboard and pointer")
-                    self.info = {key: event[key] for key in
-                                 ("width", "height", "logical_width", "logical_height", "devices")}
-                    self.started.set()
+                    with self.state_lock:
+                        self.info = {key: event[key] for key in
+                                     ("width", "height", "logical_width", "logical_height", "devices")}
                 elif event.get("event") == "frame":
-                    frame = {key: event.get(key) for key in ("codec", "width", "height", "pts_ns")}
+                    frame = {key: event.get(key) for key in ("codec", "width", "height", "pts_ns", "keyframe")}
                     frame["data"] = base64.b64decode(event["data"], validate=True)
-                    if event.get("codec") != "h264" or len(frame["data"]) > 2 * 1024 * 1024:
+                    if (not self.info or event.get("codec") != "h264"
+                            or any(type(event.get(key)) is not int or event[key] != self.info[key]
+                                   for key in ("width", "height"))
+                            or not 1 <= len(frame["data"]) <= 2 * 1024 * 1024
+                            or not frame["data"].startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01"))):
                         raise ProtocolError("unsupported native media frame")
                     try:
-                        self.frames.get_nowait()
-                    except queue.Empty:
-                        pass
-                    self.frames.put_nowait(frame)
+                        self.frames.put_nowait(frame)
+                    except queue.Full:
+                        raise ProtocolError("native media consumer is too slow") from None
+                    self.started.set()  # Input becomes available after the first frame.
                 elif event.get("event") == "error":
                     raise ProtocolError("native desktop capture/input failed")
                 elif event.get("event") == "stopped":
-                    break
-        except (OSError, ValueError, KeyError, TypeError, queue.Full):
-            self.error = "native desktop capture/input failed"
+                    raise ProtocolError("native desktop capture ended")
+                else:
+                    raise ProtocolError("unknown native media event")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            if not self.closing:
+                self._fail(str(error) if isinstance(error, ProtocolError) else
+                           "native desktop capture/input failed")
+                try:
+                    self._send({"action": "shutdown"})
+                except (OSError, ProtocolError):
+                    pass
+            # Keep the pipe readable until the worker closes its Portal. Otherwise
+            # a full stdout pipe can prevent normal shutdown and key releases.
+            if process and process.stdout:
+                try:
+                    while process.stdout.read(65536):
+                        pass
+                except OSError:
+                    pass
         finally:
             if not self.closing:
-                self.error = self.error or "native desktop capture ended"
-                self.input.authorized = False
+                self._fail("native desktop capture ended")
             self.started.set()
 
     def dispatch(self, message: DesktopMessage):
-        if self.error:
-            raise ProtocolError(self.error)
-        return self.input.dispatch(message)
+        with self.state_lock:
+            if self.error or self.closing:
+                raise ProtocolError(self.error or "native desktop capture is closing")
+            return self.input.dispatch(message)
 
     def next_frame(self, timeout=.1):
-        if self.error:
-            raise ProtocolError(self.error)
+        with self.state_lock:
+            if self.error or self.closing:
+                raise ProtocolError(self.error or "native desktop capture is closing")
         try:
-            return self.frames.get(timeout=timeout)
+            frame = self.frames.get(timeout=timeout)
         except queue.Empty:
-            return None
+            frame = None
+        with self.state_lock:
+            if self.error or self.closing:
+                raise ProtocolError(self.error or "native desktop capture is closing")
+        return frame
 
     def close(self):
-        self.closing = True
+        with self.state_lock:
+            self.closing = True
         try:
             self.input.release()
+        except (OSError, ProtocolError):
+            pass
+        try:
             if self.process and self.process.poll() is None:
-                self._send({"action": "stop"})
                 self._send({"action": "shutdown"})
         except (OSError, ProtocolError):
             pass
@@ -121,9 +181,11 @@ class NativeDesktopCapture:
                     except subprocess.TimeoutExpired:
                         self.process.kill()
                         self.process.wait(timeout=1)
+            if self.thread and self.thread is not threading.current_thread():
+                self.thread.join(timeout=1)
+            if self.process:
                 for stream in (self.process.stdin, self.process.stdout):
                     if stream:
                         stream.close()
-            if self.thread and self.thread is not threading.current_thread():
-                self.thread.join(timeout=1)
             self.process = None
+            self.thread = None

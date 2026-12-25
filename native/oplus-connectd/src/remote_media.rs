@@ -8,9 +8,11 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::io::BufRead;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use crate::expand_cast::{acquire_portal, PortalSession};
 
@@ -20,45 +22,83 @@ fn encoder_size(width: u32, height: u32) -> (u32, u32) {
      ((f64::from(height) * scale) as u32 & !1).max(2))
 }
 
-fn spawn_encoder(fd: OwnedFd, node: u32, width: u32, height: u32, fps: u32, bitrate: u32,
-                 tx: mpsc::Sender<Value>, stop: Arc<AtomicBool>) -> Result<std::thread::JoinHandle<()>> {
+struct EncoderConfig {
+    node: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    started: Value,
+}
+
+struct EncoderExit {
+    generation: u64,
+    message: &'static str,
+}
+
+fn enqueue_encoded(tx: &mpsc::Sender<Value>, event: Value) -> Result<()> {
+    tx.try_send(event).map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => anyhow!("DesktopEncoderBackpressure"),
+        mpsc::error::TrySendError::Closed(_) => anyhow!("DesktopEncoderConsumerClosed"),
+    })
+}
+
+fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
+                 stop: Arc<AtomicBool>, ready: Arc<AtomicBool>,
+                 ended: mpsc::UnboundedSender<EncoderExit>, generation: u64)
+                 -> Result<std::thread::JoinHandle<()>> {
     Ok(std::thread::Builder::new().name("oppo-remote-encoder".into()).spawn(move || {
         let raw_fd = fd.as_raw_fd();
         let _fd_guard = fd;
+        let EncoderConfig { node, width, height, fps, bitrate, started } = config;
         let result = (|| -> Result<()> {
             gst::init()?;
             let description = format!(
-                "pipewiresrc fd={raw_fd} path={node} do-timestamp=true keepalive-time=0 ! \
+                "pipewiresrc fd={raw_fd} path={node} do-timestamp=true keepalive-time=1000 ! \
                  queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
                  videoconvert ! videoscale ! videorate ! \
                  video/x-raw,format=I420,width={width},height={height},framerate={fps}/1 ! \
                  x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate} key-int-max={fps} ! \
-                 h264parse config-interval=1 ! video/x-h264,stream-format=byte-stream,alignment=au ! \
-                 appsink name=remote_sink sync=false max-buffers=1 drop=true"
+                 h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! \
+                 appsink name=remote_sink sync=false max-buffers=1 drop=false"
             );
             let pipeline = gst::parse::launch(&description)?.downcast::<gst::Pipeline>()
                 .map_err(|_| anyhow!("remote encoder is not a pipeline"))?;
             let sink = pipeline.by_name("remote_sink").context("remote appsink missing")?
                 .downcast::<gst_app::AppSink>().map_err(|_| anyhow!("invalid remote appsink"))?;
-            pipeline.set_state(gst::State::Playing)?;
             let outcome = (|| -> Result<()> {
+                pipeline.set_state(gst::State::Playing)?;
+                let mut announced = false;
+                let mut last_frame = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
                         let buffer = sample.buffer().context("remote encoder returned no buffer")?;
                         let data = buffer.map_readable()?;
+                        if data.size() > 2 * 1024 * 1024 {
+                            return Err(anyhow!("DesktopEncoderFrameTooLarge"));
+                        }
+                        if !announced {
+                            enqueue_encoded(&tx, started.clone())?;
+                            ready.store(true, Ordering::Release);
+                            announced = true;
+                        }
                         let frame = json!({"event":"frame", "codec":"h264", "width":width, "height":height,
                                           "pts_ns":buffer.pts().map(|v| v.nseconds()),
+                                          "keyframe":!buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
                                           "data":STANDARD.encode(data.as_slice())});
-                        // Keep at most four IPC frames; drop stale frames under backpressure.
-                        if tx.is_closed() { break; }
-                        let _ = tx.try_send(frame);
+                        // Only raw frames may be dropped. A missing H.264 reference
+                        // invalidates subsequent frames, so overload ends capture.
+                        enqueue_encoded(&tx, frame)?;
+                        last_frame = Instant::now();
                     } else if sink.is_eos() {
-                        break;
+                        return Err(anyhow!("DesktopEncoderEnded"));
                     } else if let Some(message) = pipeline.bus().and_then(|bus|
                                bus.pop_filtered(&[gst::MessageType::Error])) {
                         if let gst::MessageView::Error(error) = message.view() {
                             return Err(anyhow!("remote encoder error: {}", error.error()));
                         }
+                    } else if last_frame.elapsed() > Duration::from_secs(10) {
+                        return Err(anyhow!("DesktopEncoderStalled"));
                     }
                 }
                 Ok(())
@@ -66,19 +106,28 @@ fn spawn_encoder(fd: OwnedFd, node: u32, width: u32, height: u32, fps: u32, bitr
             let _ = pipeline.set_state(gst::State::Null);
             outcome
         })();
-        if result.is_err() {
-            let _ = tx.try_send(json!({"event":"error", "message":"DesktopEncoderFailed"}));
-        }
+        ready.store(false, Ordering::Release);
         stop.store(true, Ordering::Relaxed);
+        if let Err(error) = result {
+            let message = if error.to_string() == "DesktopEncoderBackpressure" {
+                "DesktopEncoderBackpressure"
+            } else {
+                "DesktopEncoderFailed"
+            };
+            // This separate channel still reports failure when the frame queue is full.
+            let _ = ended.send(EncoderExit { generation, message });
+        }
     })?)
 }
 
 struct Capture {
+    generation: u64,
     portal: PortalSession,
     width: u32,
     height: u32,
     devices: u32,
     stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     keys: BTreeSet<i32>,
     keysyms: BTreeSet<i32>,
@@ -86,7 +135,8 @@ struct Capture {
 }
 
 impl Capture {
-    async fn start(fps: u32, bitrate: u32, tx: mpsc::Sender<Value>) -> Result<Self> {
+    async fn start(fps: u32, bitrate: u32, tx: mpsc::Sender<Value>,
+                   ended: mpsc::UnboundedSender<EncoderExit>, generation: u64) -> Result<Self> {
         if !(1..=60).contains(&fps) || !(256..=20000).contains(&bitrate) {
             return Err(anyhow!("invalid remote encoder settings"));
         }
@@ -97,21 +147,28 @@ impl Capture {
             return Err(anyhow!("RemoteDesktopPermissionIncomplete"));
         }
         let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicBool::new(false));
         let (encoded_w, encoded_h) = encoder_size(width, height);
-        let encoder = spawn_encoder(portal.duplicate_pipewire_fd()?, node, encoded_w, encoded_h, fps, bitrate,
-                                    tx.clone(), Arc::clone(&stop));
+        let fd = match portal.duplicate_pipewire_fd() {
+            Ok(fd) => fd,
+            Err(error) => { portal.close_remote().await; return Err(error.into()); }
+        };
+        let config = EncoderConfig { node, width: encoded_w, height: encoded_h, fps, bitrate,
+            started: json!({"event":"started", "logical_width":width, "logical_height":height,
+                           "width":encoded_w, "height":encoded_h, "devices":devices}) };
+        let encoder = spawn_encoder(fd, config, tx, Arc::clone(&stop), Arc::clone(&ready), ended, generation);
         let thread = match encoder {
             Ok(thread) => thread,
             Err(error) => { portal.close_remote().await; return Err(error); }
         };
-        let _ = tx.send(json!({"event":"started", "logical_width":width, "logical_height":height,
-                              "width":encoded_w, "height":encoded_h, "devices":devices})).await;
-        Ok(Self { portal, width, height, devices, stop, thread: Some(thread),
+        Ok(Self { generation, portal, width, height, devices, stop, ready, thread: Some(thread),
                   keys: BTreeSet::new(), keysyms: BTreeSet::new(), buttons: BTreeSet::new() })
     }
 
     async fn input(&mut self, command: &Value) -> Result<()> {
-        if self.stop.load(Ordering::Relaxed) { return Err(anyhow!("remote capture stopped")); }
+        if self.stop.load(Ordering::Relaxed) || !self.ready.load(Ordering::Acquire) {
+            return Err(anyhow!("remote capture is not ready"));
+        }
         let kind = command.get("type").and_then(Value::as_str).context("input type missing")?;
         let pressed = || command.get("pressed").and_then(Value::as_bool).context("input state missing");
         match kind {
@@ -151,6 +208,7 @@ impl Capture {
     }
 
     async fn close(mut self) {
+        self.ready.store(false, Ordering::Release);
         self.stop.store(true, Ordering::Relaxed);
         for key in &self.keys { let _ = self.portal.notify_keyboard_keycode(*key, false).await; }
         for key in &self.keysyms { let _ = self.portal.notify_keyboard_keysym(*key, false).await; }
@@ -163,7 +221,10 @@ impl Capture {
 }
 
 impl Drop for Capture {
-    fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); }
+    fn drop(&mut self) {
+        self.ready.store(false, Ordering::Release);
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 fn bounded_integer(value: &Value, key: &str, min: i32, max: i32) -> Result<i32> {
@@ -180,9 +241,56 @@ fn bounded_coordinate(value: &Value, key: &str, maximum: u32) -> Result<f64> {
     Ok(number)
 }
 
+enum Command {
+    Data(Vec<u8>),
+    TooLarge,
+}
+
+fn read_command(input: &mut impl BufRead) -> std::io::Result<Option<Command>> {
+    let mut bytes = Vec::new();
+    let mut too_large = false;
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if too_large { Some(Command::TooLarge) }
+                else if bytes.is_empty() { None }
+                else { Some(Command::Data(bytes)) });
+        }
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let length = newline.unwrap_or(available.len());
+        if !too_large {
+            if bytes.len() + length > 4096 {
+                too_large = true;
+                bytes.clear();
+            } else {
+                bytes.extend_from_slice(&available[..length]);
+            }
+        }
+        input.consume(length + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return Ok(Some(if too_large { Command::TooLarge } else { Command::Data(bytes) }));
+        }
+    }
+}
+
+fn encoder_settings(command: &Value) -> Result<(u32, u32)> {
+    let integer = |name: &str, default: u64| -> Result<u64> {
+        match command.get(name) {
+            None => Ok(default),
+            Some(value) => value.as_u64().context("invalid encoder integer"),
+        }
+    };
+    let fps = integer("fps", 30)?;
+    let bitrate = integer("bitrate", 4000)?;
+    if !(1..=60).contains(&fps) || !(256..=20000).contains(&bitrate) {
+        return Err(anyhow!("invalid encoder settings"));
+    }
+    Ok((fps as u32, bitrate as u32))
+}
+
 pub async fn run() -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<Value>(4);
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         let mut output = tokio::io::stdout();
         while let Some(event) = rx.recv().await {
             let mut data = serde_json::to_vec(&event)?;
@@ -192,14 +300,49 @@ pub async fn run() -> Result<()> {
         }
         Ok::<(), anyhow::Error>(())
     });
-    let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    let mut capture: Option<Capture> = None;
-    while let Some(line) = input.next_line().await? {
-        if line.len() > 4096 {
-            let _ = tx.send(json!({"event":"error","message":"IPCCommandTooLarge"})).await;
-            continue;
+    let (commands_tx, mut commands_rx) = mpsc::channel(4);
+    // A detached stdin thread avoids an uncancellable tokio blocking read
+    // keeping the runtime alive after a shutdown command or encoder failure.
+    std::thread::Builder::new().name("oppo-remote-stdin".into()).spawn(move || {
+        let mut input = std::io::stdin().lock();
+        loop {
+            match read_command(&mut input) {
+                Ok(Some(command)) => if commands_tx.blocking_send(Ok(command)).is_err() { break; },
+                Ok(None) => break,
+                Err(error) => { let _ = commands_tx.blocking_send(Err(error)); break; }
+            }
         }
-        let command: Value = match serde_json::from_str(&line) {
+    })?;
+    let (ended_tx, mut ended_rx) = mpsc::unbounded_channel::<EncoderExit>();
+    let mut capture: Option<Capture> = None;
+    let mut generation = 0u64;
+    let mut writer_finished = false;
+    let outcome = loop {
+        let line = tokio::select! {
+            result = &mut writer => {
+                writer_finished = true;
+                break result.map_err(anyhow::Error::from).and_then(|value| value);
+            }
+            event = ended_rx.recv() => {
+                if let Some(event) = event {
+                    if capture.as_ref().is_some_and(|value| value.generation == event.generation) {
+                        if let Some(value) = capture.take() { value.close().await; }
+                        let _ = tx.send(json!({"event":"error","message":event.message})).await;
+                    }
+                }
+                continue;
+            }
+            command = commands_rx.recv() => match command {
+                Some(Ok(Command::Data(bytes))) => bytes,
+                Some(Ok(Command::TooLarge)) => {
+                    let _ = tx.send(json!({"event":"error","message":"IPCCommandTooLarge"})).await;
+                    continue;
+                }
+                Some(Err(error)) => break Err(error.into()),
+                None => break Ok(()),
+            },
+        };
+        let command: Value = match serde_json::from_slice(&line) {
             Ok(value) => value,
             Err(_) => { let _ = tx.send(json!({"event":"error","message":"InvalidIPCCommand"})).await; continue; }
         };
@@ -209,13 +352,15 @@ pub async fn run() -> Result<()> {
                     let _ = tx.send(json!({"event":"error","message":"CaptureAlreadyStarted"})).await;
                     continue;
                 }
-                let fps = command.get("fps").and_then(Value::as_u64).unwrap_or(30);
-                let bitrate = command.get("bitrate").and_then(Value::as_u64).unwrap_or(4000);
-                if fps > 60 || bitrate > 20000 {
-                    let _ = tx.send(json!({"event":"error","message":"InvalidEncoderSettings"})).await;
-                    continue;
-                }
-                match Capture::start(fps as u32, bitrate as u32, tx.clone()).await {
+                let (fps, bitrate) = match encoder_settings(&command) {
+                    Ok(settings) => settings,
+                    Err(_) => {
+                        let _ = tx.send(json!({"event":"error","message":"InvalidEncoderSettings"})).await;
+                        continue;
+                    }
+                };
+                generation = generation.wrapping_add(1);
+                match Capture::start(fps, bitrate, tx.clone(), ended_tx.clone(), generation).await {
                     Ok(value) => capture = Some(value),
                     Err(_) => { let _ = tx.send(json!({"event":"error","message":"RemoteDesktopPermissionOrCaptureFailed"})).await; }
                 }
@@ -233,14 +378,14 @@ pub async fn run() -> Result<()> {
                 if let Some(value) = capture.take() { value.close().await; }
                 let _ = tx.send(json!({"event":"stopped"})).await;
             }
-            "shutdown" => break,
+            "shutdown" => break Ok(()),
             _ => { let _ = tx.send(json!({"event":"error","message":"UnknownIPCCommand"})).await; }
         }
-    }
+    };
     if let Some(value) = capture.take() { value.close().await; }
     drop(tx);
-    writer.await??;
-    Ok(())
+    if !writer_finished { writer.await??; }
+    outcome
 }
 
 #[cfg(test)]
@@ -262,5 +407,35 @@ mod tests {
         assert_eq!(encoder_size(2880, 1800), (1600, 1000));
         assert_eq!(encoder_size(1920, 1200), (1600, 1000));
         assert_eq!(encoder_size(1280, 720), (1280, 720));
+    }
+
+    #[test]
+    fn invalid_encoder_arguments_cannot_fall_back_to_a_portal_request() {
+        for command in [json!({"fps":0}), json!({"fps":true}), json!({"fps":"30"}),
+                        json!({"fps":1.5}), json!({"fps":-1}), json!({"bitrate":255})] {
+            assert!(encoder_settings(&command).is_err());
+        }
+        assert_eq!(encoder_settings(&json!({})).unwrap(), (30, 4000));
+    }
+
+    #[test]
+    fn oversized_command_is_drained_without_losing_the_following_command() {
+        let mut data = vec![b'x'; 65536];
+        data.extend_from_slice(b"\n{\"action\":\"shutdown\"}\n");
+        let mut input = std::io::BufReader::with_capacity(31, std::io::Cursor::new(data));
+        assert!(matches!(read_command(&mut input).unwrap(), Some(Command::TooLarge)));
+        match read_command(&mut input).unwrap().unwrap() {
+            Command::Data(bytes) => assert_eq!(bytes, b"{\"action\":\"shutdown\"}"),
+            Command::TooLarge => panic!("following command was lost"),
+        }
+        assert!(read_command(&mut input).unwrap().is_none());
+    }
+
+    #[test]
+    fn encoded_backpressure_reports_failure_without_replacing_reference_frames() {
+        let (tx, mut rx) = mpsc::channel(1);
+        enqueue_encoded(&tx, json!({"sequence":1})).unwrap();
+        assert!(enqueue_encoded(&tx, json!({"sequence":2})).is_err());
+        assert_eq!(rx.try_recv().unwrap()["sequence"], 1);
     }
 }
