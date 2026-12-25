@@ -25,6 +25,9 @@ with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
                      "2. 以管理员身份运行 start_windows_remote_trace.cmd（需要 Python 3）。\n"
                      "3. 手机连接这台 Windows 电脑，等画面出现后点击、拖动、滚动，输入中文和 Ctrl+C；然后正常断开。\n"
                      "4. 两分钟后查看终端统计，保留新生成的 remote-trace-* 目录。\n"
-                     "脚本校验 DLL 哈希后才安装记录钩子。只附加远控进程，不启动或停止官方应用。\n"
+                     "脚本核对 slsdk、P2P、桌面与 ORTC 四个 DLL 的哈希后才安装对应记录钩子。\n"
+                     "新版会记录桌面业务输入、发送缓冲区、DataChannel 和加解密边界；仅附加远控进程。\n"
+                     "仅有 session_send_data 的锁屏 JSON 回包不能确认画面或键鼠数据已经取得。\n"
+                     "若 summary.json 的 errors 非空，请同时保留 agent-errors.json。\n"
                      "remote-buffers.bin 含原始协议数据，留在本地，不公开上传。\n").encode("gbk"))
 print(destination)

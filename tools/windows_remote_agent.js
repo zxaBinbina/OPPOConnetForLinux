@@ -4,11 +4,20 @@ const installed = new Set();
 const modules = [];
 let sequence = 0;
 const MAX_BUFFER = 2 * 1024 * 1024;
+const PROFILE_MODULES = new Set(["slsdk.dll", "sl-net-p2p.dll", "sl-client-desktop.dll", "sl-client-ortc.dll"]);
 
 function sample(module, operation, data, extra) {
     if (data === null || data.byteLength > MAX_BUFFER) return;
     send(Object.assign({ event: "sample", module, operation, sequence: ++sequence,
                          thread: Process.getCurrentThreadId(), time: Date.now() }, extra || {}), data);
+}
+
+function readBoundedUtf8(pointer, maximum) {
+    if (pointer.isNull()) throw new Error("null string");
+    for (let length = 0; length < maximum; length++) {
+        if (pointer.add(length).readU8() === 0) return pointer.readUtf8String(length);
+    }
+    throw new Error("string limit exceeded");
 }
 
 function cryptoHook(module, rva, operation, decrypt) {
@@ -40,6 +49,44 @@ function cryptoHook(module, rva, operation, decrypt) {
     });
 }
 
+function rawBufferHook(module, rva, operation, options = {}) {
+    Interceptor.attach(module.base.add(rva), {
+        onEnter(args) {
+            // Verified x64 ABI: this, raw buffer, size_t/u32 buffer length.
+            const data = args[options.dataIndex ?? 1], size = args[options.lengthIndex ?? 2];
+            if (data.isNull() || size.compare(ptr(MAX_BUFFER)) > 0) return;
+            const length = size.toUInt32();
+            if (length < (options.minimum ?? 8)) return;
+            try {
+                const extra = { direction: options.direction || "business_input", length,
+                                context: args[0].toString() };
+                if (options.channelIndex !== undefined) {
+                    extra.channel = readBoundedUtf8(args[options.channelIndex], 256);
+                }
+                sample(module.name, operation, data.readByteArray(length), extra);
+            } catch (_) {}
+        }
+    });
+}
+
+function registerBufferHook(module, rva, operation, dataRegister, lengthRegister, contextRegister) {
+    Interceptor.attach(module.base.add(rva), {
+        onEnter() {
+            // Read the CPU context; never overwrite Frida's reserved property.
+            const registers = this.context;
+            const data = registers[dataRegister], size = registers[lengthRegister];
+            if (data.isNull() || size.compare(ptr(MAX_BUFFER)) > 0) return;
+            const length = size.toUInt32();
+            if (length < 8) return;
+            try {
+                sample(module.name, operation, data.readByteArray(length),
+                       { direction: "business_output", length,
+                         context: registers[contextRegister].toString(), hook_kind: "instruction" });
+            } catch (_) {}
+        }
+    });
+}
+
 function install(name) {
     const module = Process.findModuleByName(name);
     if (module === null || installed.has(name.toLowerCase())) return false;
@@ -52,13 +99,21 @@ function install(name) {
         Interceptor.attach(module.base.add(0x4abc50), {
             onEnter(args) {
                 // Record structure, never the license values.
-                let fields = [];
+                let fields = [], kind = "unreadable", length = 0;
                 try {
-                    const license = args[2].readUtf8String(16384);
-                    const value = JSON.parse(license);
-                    if (value !== null && typeof value === "object") fields = Object.keys(value);
+                    const license = readBoundedUtf8(args[2], 16384);
+                    kind = "opaque";
+                    length = license.length;
+                    try {
+                        const value = JSON.parse(license);
+                        if (value !== null && typeof value === "object") {
+                            kind = "json";
+                            fields = Object.keys(value);
+                        }
+                    } catch (_) {}
                 } catch (_) {}
-                send({ event: "sdk_login", module: module.name, license_fields: fields, time: Date.now() });
+                send({ event: "sdk_login", module: module.name, license_fields: fields,
+                       license_kind: kind, license_length: length, time: Date.now() });
             }
         });
         Interceptor.attach(module.base.add(0x4ac9a0), {
@@ -71,13 +126,39 @@ function install(name) {
         Interceptor.attach(module.base.add(0x4ac310), {
             onEnter(args) {
                 const length = args[3].toInt32();
-                if (length < 0 || length > MAX_BUFFER) return;
+                if (length < 0 || length > 4096) return;
                 try {
                     sample(module.name, "session_send_data", args[2].readByteArray(length),
                            { session: args[1].toInt32(), length });
                 } catch (_) {}
             }
         });
+        Interceptor.attach(module.base.add(0x4ac260), {
+            onEnter(args) {
+                this.sessionId = args[1].toInt32();
+                this.dataOutput = args[2];
+                this.dataCapacity = args[3].toInt32();
+            },
+            onLeave(result) {
+                const length = result.toInt32();
+                if (length <= 0 || length > this.dataCapacity || length > 4096) return;
+                try {
+                    sample(module.name, "session_recv_data", this.dataOutput.readByteArray(length),
+                           { session: this.sessionId, direction: "receive_output", length });
+                } catch (_) {}
+            }
+        });
+    } else if (name.toLowerCase() === "sl-client-desktop.dll") {
+        rawBufferHook(module, 0x102480, "desktop_dispatch");
+        rawBufferHook(module, 0x13ac20, "desktop_monitor_data");
+        // After the existing getter calls and display-tag updates in 0x13fe30:
+        // RBP = buffer data, EAX = full u32 size, RSI = desktop object.
+        registerBufferHook(module, 0x13fe9f, "desktop_send_buffer", "rbp", "rax", "rsi");
+    } else if (name.toLowerCase() === "sl-client-ortc.dll") {
+        // Exported C ABI: connection id, label, data, u32 length.
+        rawBufferHook(module, 0x5b40, "ortc_channel_send",
+                      { dataIndex: 2, lengthIndex: 3, channelIndex: 1,
+                        minimum: 1, direction: "channel_output" });
     } else return false;
     installed.add(name.toLowerCase());
     return true;
@@ -85,8 +166,7 @@ function install(name) {
 
 rpc.exports = {
     inspectModules() {
-        return Process.enumerateModules().filter(m =>
-            ["slsdk.dll", "sl-net-p2p.dll"].includes(m.name.toLowerCase())).map(m =>
+        return Process.enumerateModules().filter(m => PROFILE_MODULES.has(m.name.toLowerCase())).map(m =>
             ({ name: m.name, path: m.path, size: m.size }));
     },
     install
@@ -94,7 +174,7 @@ rpc.exports = {
 
 Process.attachModuleObserver({
     onAdded(module) {
-        if (["slsdk.dll", "sl-net-p2p.dll"].includes(module.name.toLowerCase())) {
+        if (PROFILE_MODULES.has(module.name.toLowerCase())) {
             send({ event: "module", name: module.name, path: module.path, size: module.size });
         }
     }

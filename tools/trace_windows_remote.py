@@ -14,6 +14,8 @@ import time
 PROFILES = {
     "sl-net-p2p.dll": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2",
     "slsdk.dll": "3410e89f7d19f63a05ec7d34af8064e5bd6b2ab74110c6386d83778b125378ed",
+    "sl-client-desktop.dll": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+    "sl-client-ortc.dll": "5a62e5ca0c70a736d46ca207bd40b6bb386b4b88aedb21bf6261c3ccdb5d0c4e",
 }
 PROCESS_NAMES = {"oplus_remote_service.exe", "sldesktopagent.exe"}
 LIMIT = 64 * 1024 * 1024

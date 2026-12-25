@@ -14,6 +14,7 @@ import frida
 
 FIXTURE = r"""
 #include <string.h>
+#include <unistd.h>
 __attribute__((noinline, visibility("default")))
 int fixture_encrypt(void *ctx, const char *data, int length, char *output) {
     if (!ctx || length < 0 || length > 64) return -1;
@@ -26,6 +27,30 @@ int fixture_decrypt(void *ctx, const char *data, int length, char *output) {
     memcpy(output, data, length);
     return length;
 }
+__attribute__((noinline, visibility("default")))
+int fixture_dispatch(void *ctx, const char *data, unsigned long length) {
+    return ctx && data && length <= 64 ? (int)length : -1;
+}
+__attribute__((noinline, visibility("default")))
+int fixture_channel_send(void *ctx, const char *label, const char *data, unsigned long length) {
+    return ctx && label && data && length <= 64 ? (int)length : -1;
+}
+extern int fixture_buffer_exit(void *ctx, const char *data, unsigned long length);
+__asm__(
+    ".global fixture_buffer_exit\n"
+    ".type fixture_buffer_exit,@function\n"
+    "fixture_buffer_exit:\n"
+    "push %rbp\n"
+    "mov %rsi,%rbp\n"
+    "mov %rdx,%rax\n"
+    "mov %rdi,%rsi\n"
+    ".global fixture_buffer_probe\n"
+    ".type fixture_buffer_probe,@function\n"
+    "fixture_buffer_probe:\n"
+    "nop\nnop\nnop\nnop\nnop\nnop\nnop\nnop\n"
+    "pop %rbp\n"
+    "ret\n"
+);
 int main(void) {
     char output[64], data[64];
     memset(data, 'a', sizeof(data));
@@ -37,6 +62,18 @@ int main(void) {
     fixture_encrypt(output, data, -1, output);
     fixture_decrypt(output, data, 2097153, output);
     fixture_decrypt(0, data, 3, output);
+    const char keyboard[] = {4,0,0,0,0x1f,0,0,0,0x11,0,0,0};
+    fixture_dispatch(output, keyboard, sizeof(keyboard));
+    fixture_dispatch(output, keyboard, 7);
+    fixture_dispatch(output, keyboard, 2097153);
+    fixture_buffer_exit(output, keyboard, sizeof(keyboard));
+    fixture_buffer_exit(output, keyboard, 7);
+    fixture_buffer_exit(output, keyboard, 2097153);
+    fixture_channel_send(output, "input", "abc", 3);
+    fixture_channel_send(output, "input", "abc", 0);
+    fixture_channel_send(output, "input", "abc", 2097153);
+    // Let asynchronous Frida messages reach the recorder before process exit.
+    usleep(100000);
     return 0;
 }
 """
@@ -58,6 +95,13 @@ rpc.exports.installFixture = function () {
         cryptoHook(module, address.sub(module.base).toUInt32(), operation,
                    operation === "decrypt");
     }
+    const dispatch = module.getExportByName("fixture_dispatch");
+    rawBufferHook(module, dispatch.sub(module.base).toUInt32(), "dispatch");
+    const probe = module.getExportByName("fixture_buffer_probe");
+    registerBufferHook(module, probe.sub(module.base).toUInt32(), "buffer_exit", "rbp", "rax", "rsi");
+    const channel = module.getExportByName("fixture_channel_send");
+    rawBufferHook(module, channel.sub(module.base).toUInt32(), "channel_send",
+                  {dataIndex:2, lengthIndex:3, channelIndex:1, minimum:1, direction:"channel_output"});
 };
 """)
 
@@ -96,14 +140,23 @@ def main():
         samples, errors = record(binary, source)
     assert old_errors, "the reserved-property regression was not reproduced"
     assert not errors, "the shipped agent raised an error on the fixture"
-    assert sorted((value["operation"], value["length"]) for value, _ in samples) == [
+    crypto_samples = [(value, data) for value, data in samples if value["operation"] in ("encrypt", "decrypt")]
+    assert sorted((value["operation"], value["length"]) for value, _ in crypto_samples) == [
         ("decrypt", 0), ("decrypt", 3), ("decrypt", 64),
         ("encrypt", 0), ("encrypt", 3), ("encrypt", 64)]
-    assert all(data == b"a" * metadata["length"] for metadata, data in samples)
+    assert all(data == b"a" * metadata["length"] for metadata, data in crypto_samples)
+    raw_samples = [(value, data) for value, data in samples if value["operation"] == "dispatch"]
+    assert len(raw_samples) == 1 and raw_samples[0][1] == bytes.fromhex("040000001f00000011000000")
+    exit_samples = [(value, data) for value, data in samples if value["operation"] == "buffer_exit"]
+    assert len(exit_samples) == 1 and exit_samples[0][1] == raw_samples[0][1]
+    assert exit_samples[0][0]["hook_kind"] == "instruction"
+    channel_samples = [(value, data) for value, data in samples if value["operation"] == "channel_send"]
+    assert len(channel_samples) == 1 and channel_samples[0][1] == b"abc"
+    assert channel_samples[0][0]["channel"] == "input"
     assert all(metadata["context"].startswith("0x") for metadata, _ in samples)
     print(json.dumps({"success": True, "frida_version": frida.__version__,
                       "reserved_property_regression_reproduced": True,
-                      "valid_samples": len(samples), "invalid_calls_ignored": 3,
+                      "valid_samples": len(samples), "invalid_calls_ignored": 9,
                       "official_processes_attached": 0}))
 
 

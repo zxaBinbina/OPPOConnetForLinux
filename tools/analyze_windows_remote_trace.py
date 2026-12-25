@@ -57,7 +57,7 @@ def analyze(path):
                 framing["sdk_data_transfer_json"] += 1
                 continue
         stream_key = (metadata.get("pid"), metadata.get("module"), metadata.get("context"),
-                      metadata.get("session"), metadata.get("direction"))
+                      metadata.get("session"), metadata.get("channel"), metadata.get("direction"))
         if len(data) >= 20 and data[0] in (0x51, 0x52, 0x53, 0x54):
             try:
                 segments = KcpSegment.decode_many(data)

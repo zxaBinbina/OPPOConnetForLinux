@@ -48,6 +48,16 @@ class TraceAnalysisTests(unittest.TestCase):
         self.assertEqual(result["message_types"], {"01 0c":2})
         self.assertEqual(result["framing"], {"direct_desktop_stream":2})
 
+    def test_distinct_data_channels_keep_their_own_streams(self):
+        keyboard = bytes.fromhex("040000001f00000011000000")
+        result = self.analyze_records([
+            ({"operation":"ortc_channel_send", "context":"1", "channel":"first"}, keyboard[:8]),
+            ({"operation":"ortc_channel_send", "context":"1", "channel":"second"}, keyboard),
+            ({"operation":"ortc_channel_send", "context":"1", "channel":"first"}, keyboard[8:]),
+        ])
+        self.assertEqual(result["message_types"], {"1f":2})
+        self.assertEqual(result["framing"], {"direct_desktop_stream":2})
+
 
 if __name__ == "__main__":
     unittest.main()
