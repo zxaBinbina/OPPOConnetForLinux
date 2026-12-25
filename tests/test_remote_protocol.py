@@ -155,12 +155,12 @@ class DesktopInputTests(unittest.TestCase):
     def test_ctrl_c_uses_evdev_state_and_releases_on_permission_revocation(self):
         operations = []
         dispatcher = InputDispatcher(operations.append)
-        press_ctrl = DesktopMessage(0xF2, 0x1F, bytes.fromhex("11000000"))
+        press_ctrl = DesktopMessage(None, 0x1F, bytes.fromhex("11000000"))
         self.assertFalse(dispatcher.dispatch(press_ctrl))
         self.assertFalse(operations)
         dispatcher.authorize(1920, 1200)
         for raw in ("11000000", "43000000", "43000100"):
-            self.assertTrue(dispatcher.dispatch(DesktopMessage(0xF2, 0x1F, bytes.fromhex(raw))))
+            self.assertTrue(dispatcher.dispatch(DesktopMessage(None, 0x1F, bytes.fromhex(raw))))
         dispatcher.release()
         self.assertEqual(operations, [
             {"type": "keycode", "keycode": 29, "pressed": True},
@@ -173,7 +173,7 @@ class DesktopInputTests(unittest.TestCase):
     def test_unicode_surrogate_pair_and_malformed_text(self):
         text = "中😀"
         body = text.encode("utf-16-le")
-        message = DesktopMessage(0xF2, 9, struct.pack("<I", len(body) // 2) + body)
+        message = DesktopMessage(None, 9, struct.pack("<I", len(body) // 2) + body)
         self.assertEqual(decode_input(message)["text"], text)
         operations = []
         dispatcher = InputDispatcher(operations.append)
@@ -181,21 +181,46 @@ class DesktopInputTests(unittest.TestCase):
         dispatcher.dispatch(message)
         self.assertEqual([op["keysym"] for op in operations[::2]], [0x01004E2D, 0x0101F600])
         with self.assertRaises(ProtocolError):
-            decode_input(DesktopMessage(0xF2, 9, bytes.fromhex("0100000000d8")))
+            decode_input(DesktopMessage(None, 9, bytes.fromhex("0100000000d8")))
 
     def test_double_click_coordinates_and_unknown_pointer_mode(self):
         operations = []
         dispatcher = InputDispatcher(operations.append)
         dispatcher.authorize(1920, 1200)
-        dispatcher.dispatch(DesktopMessage(0xF2, 6, struct.pack("<BBBBhh", 4, 0, 0, 0, 16384, 16384)))
+        dispatcher.dispatch(DesktopMessage(None, 4, struct.pack("<BBBBhh", 4, 0, 0, 0, 16384, 16384)))
         self.assertEqual([op["pressed"] for op in operations if op["type"] == "button"],
                          [True, False, True, False])
         self.assertAlmostEqual(operations[0]["x"], 960, delta=1)
         self.assertEqual(normalized_pointer(32767, 32767, 1920, 1200), (1919, 1199))
         operations.clear()
-        self.assertFalse(dispatcher.dispatch(DesktopMessage(0xF2, 6,
+        self.assertFalse(dispatcher.dispatch(DesktopMessage(None, 4,
                           struct.pack("<BBBBhh", 1, 0, 0, 1, 10, 20))))
         self.assertFalse(operations)
+
+    def test_official_single_header_input_and_nested_controls_can_share_a_stream(self):
+        # Literal bytes follow the recovered one-byte input registration table.
+        keyboard = bytes.fromhex("040000001f12345611000000")
+        mouse = bytes.fromhex("08000000040000000100000000400040")
+        mode = bytes.fromhex("0c000000f2aabbcc040000004c11223300000000")
+        stream = DesktopStream()
+        self.assertEqual(stream.feed(keyboard[:7]), [])
+        messages = stream.feed(keyboard[7:] + mouse + mode)
+        self.assertEqual([value.type_label for value in messages], ["1f", "04", "f2 4c"])
+        self.assertEqual([value.encode() for value in messages], [keyboard, mouse, mode])
+        self.assertEqual(decode_input(messages[0])["vk"], 0x11)
+        self.assertEqual(decode_input(messages[1])["type"], "pointer")
+        self.assertEqual(decode_input(messages[2])["type"], "pointer_mode")
+        # These extra wrappers are absent from the official input message map.
+        self.assertIsNone(decode_input(DesktopMessage(0xF2, 0x1F, bytes.fromhex("11000000"))))
+        self.assertIsNone(decode_input(DesktopMessage(0xF2, 6, bytes(8))))
+
+    def test_single_and_nested_header_length_checks(self):
+        self.assertEqual(DesktopStream().feed(bytes.fromhex("00000000f0000000"))[0].type_label, "f0")
+        for raw in (bytes.fromhex("00000000f2000000"),
+                    bytes.fromhex("04000000f200000000000000"),
+                    bytes.fromhex("040000001f000000110000")):
+            with self.assertRaises(ProtocolError):
+                DesktopMessage.decode(raw)
 
 
 if __name__ == "__main__":

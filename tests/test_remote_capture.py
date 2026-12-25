@@ -112,7 +112,7 @@ class DesktopCaptureTests(unittest.TestCase):
     def test_close_drains_stdout_releases_ctrl_and_allows_a_fresh_session(self):
         self.paths.mode = "flush_close"
         self.capture.start(authorized=True, timeout=2)
-        self.assertTrue(self.capture.dispatch(DesktopMessage(0xF2, 0x1F, bytes.fromhex("11000000"))))
+        self.assertTrue(self.capture.dispatch(DesktopMessage(None, 0x1F, bytes.fromhex("11000000"))))
         process = self.capture.process
         started = time.monotonic()
         self.capture.close()

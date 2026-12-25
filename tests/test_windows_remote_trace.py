@@ -1,0 +1,53 @@
+from pathlib import Path
+import json
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from analyze_windows_remote_trace import analyze
+
+
+class TraceAnalysisTests(unittest.TestCase):
+    def analyze_records(self, records):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "buffers.bin"
+            with path.open("wb") as output:
+                for metadata, data in records:
+                    header = json.dumps(metadata).encode()
+                    output.write(struct.pack("<II", len(header), len(data)) + header + data)
+            return analyze(path)
+
+    def test_lock_status_json_is_classified_without_publishing_body_values(self):
+        body = json.dumps({"dateTransEvent":"report", "dateTransType":"queryLockStatusResult",
+                           "dateTransMsgBody":{"requestId":"private-request-id",
+                                               "msg":"private-body-text", "isLocked":True}}).encode()
+        result = self.analyze_records([({"operation":"session_send_data", "session":4}, body)])
+        self.assertEqual(result["framing"], {"sdk_data_transfer_json":1})
+        self.assertEqual(result["data_transfer_types"], {"querylockstatusresult":1})
+        self.assertEqual(result["message_types"], {})
+        self.assertNotIn("private-request-id", json.dumps(result))
+        self.assertNotIn("private-body-text", json.dumps(result))
+
+    def test_unknown_data_transfer_type_never_enters_public_statistics(self):
+        body = json.dumps({"dateTransEvent":"report", "dateTransType":"private-user-text",
+                           "dateTransMsgBody":{}}).encode()
+        result = self.analyze_records([({"operation":"session_send_data"}, body)])
+        self.assertEqual(result["data_transfer_types"], {"unknown":1})
+        self.assertNotIn("private-user-text", json.dumps(result))
+
+    def test_distinct_sdk_sessions_do_not_share_an_incomplete_desktop_stream(self):
+        # Two interleaved, partially delivered 01/0c messages must remain separate.
+        frame = bytes.fromhex("1c00000001000000140000000c000000") + bytes(20)
+        result = self.analyze_records([
+            ({"operation":"session_send_data", "session":1}, frame[:10]),
+            ({"operation":"session_send_data", "session":2}, frame),
+            ({"operation":"session_send_data", "session":1}, frame[10:]),
+        ])
+        self.assertEqual(result["message_types"], {"01 0c":2})
+        self.assertEqual(result["framing"], {"direct_desktop_stream":2})
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,6 +13,8 @@ sys.path.insert(0, str(root / "src"))
 from remote_protocol import DesktopMessage, DesktopStream, KcpSegment, ProtocolError
 
 HEADER = struct.Struct("<II")
+DATA_TRANSFER_TYPES = {"querylockstatus", "querylockstatusresult", "quicklogin", "quickloginresult",
+                       "lockstatuschange", "battery", "fileneg"}
 
 
 def records(path):
@@ -33,6 +35,7 @@ def records(path):
 def analyze(path):
     operations, streams, kinds = Counter(), {}, Counter()
     framing, kcp_commands, sizes = Counter(), Counter(), Counter()
+    data_transfer_types = Counter()
     total = 0
     for metadata, data in records(path):
         operations[metadata.get("operation", metadata.get("event", "unknown"))] += 1
@@ -40,7 +43,21 @@ def analyze(path):
             continue
         total += len(data)
         sizes[len(data)] += 1
-        stream_key = (metadata.get("pid"), metadata.get("context"), metadata.get("direction"))
+        if metadata.get("operation") in ("session_send_data", "session_recv_data"):
+            try:
+                value = json.loads(data)
+            except (ValueError, UnicodeDecodeError):
+                value = None
+            if (isinstance(value, dict) and isinstance(value.get("dateTransEvent"), str)
+                    and isinstance(value.get("dateTransType"), str)
+                    and isinstance(value.get("dateTransMsgBody"), (dict, str))):
+                kind = value["dateTransType"].lower()
+                # Only publish known protocol labels, never arbitrary user text.
+                data_transfer_types[kind if kind in DATA_TRANSFER_TYPES else "unknown"] += 1
+                framing["sdk_data_transfer_json"] += 1
+                continue
+        stream_key = (metadata.get("pid"), metadata.get("module"), metadata.get("context"),
+                      metadata.get("session"), metadata.get("direction"))
         if len(data) >= 20 and data[0] in (0x51, 0x52, 0x53, 0x54):
             try:
                 segments = KcpSegment.decode_many(data)
@@ -56,7 +73,7 @@ def analyze(path):
             if messages:
                 framing["direct_desktop_stream"] += 1
                 for message in messages:
-                    kinds[f"{message.group:02x} {message.kind:02x}"] += 1
+                    kinds[message.type_label] += 1
         except ProtocolError:
             streams[stream_key] = DesktopStream()
             framing["unresolved_outer_framing"] += 1
@@ -67,13 +84,14 @@ def analyze(path):
                     continue
                 try:
                     message = DesktopMessage.decode(data[offset:offset + outer + 8])
-                    kinds[f"{message.group:02x} {message.kind:02x}"] += 1
+                    kinds[message.type_label] += 1
                     framing[f"nested_desktop_offset_{offset}"] += 1
                     break
                 except ProtocolError:
                     continue
     return {"source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "data_bytes": total,
             "operations": dict(operations), "framing": dict(framing), "message_types": dict(kinds),
+            "data_transfer_types": dict(data_transfer_types),
             "kcp_commands": dict(kcp_commands), "common_sizes": sizes.most_common(12),
             "raw_content_published": False}
 

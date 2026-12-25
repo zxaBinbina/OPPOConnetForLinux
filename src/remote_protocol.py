@@ -358,27 +358,51 @@ class KcpStream:
         return packets
 
 
+NESTED_DESKTOP_GROUPS = frozenset((0x01, 0x0C, 0x19, 0x20, 0x30, 0xF2))
+
+
 @dataclass(frozen=True)
 class DesktopMessage:
-    group: int
+    # None denotes the single 8-byte header used by keyboard, text and mouse.
+    group: int | None
     kind: int
     body: bytes = field(default=b"", repr=False)
+    header_flags: bytes = field(default=bytes(3), repr=False)
+    group_flags: bytes = field(default=bytes(3), repr=False)
 
     def encode(self) -> bytes:
-        if len(self.body) > MAX_MESSAGE - 16 or not 0 <= self.group <= 255 or not 0 <= self.kind <= 255:
+        header_size = 8 if self.group is None else 16
+        if (len(self.body) > MAX_MESSAGE - header_size or not 0 <= self.kind <= 255
+                or len(self.header_flags) != 3 or len(self.group_flags) != 3):
             raise ProtocolError("desktop message limit exceeded")
-        inner = struct.pack("<IB3x", len(self.body), self.kind) + self.body
-        return struct.pack("<IB3x", len(inner), self.group) + inner
+        inner = struct.pack("<IB3s", len(self.body), self.kind, self.header_flags) + self.body
+        if self.group is None:
+            if self.kind in NESTED_DESKTOP_GROUPS:
+                raise ProtocolError("desktop group requires a nested header")
+            return inner
+        if self.group not in NESTED_DESKTOP_GROUPS:
+            raise ProtocolError("unsupported nested desktop group")
+        return struct.pack("<IB3s", len(inner), self.group, self.group_flags) + inner
 
     @classmethod
     def decode(cls, data: bytes) -> "DesktopMessage":
-        if not 16 <= len(data) <= MAX_MESSAGE:
+        if not 8 <= len(data) <= MAX_MESSAGE:
             raise ProtocolError("invalid desktop message length")
         outer, group = struct.unpack_from("<IB", data)
+        if outer != len(data) - 8:
+            raise ProtocolError("inconsistent desktop length")
+        if group not in NESTED_DESKTOP_GROUPS:
+            return cls(None, group, data[8:], data[5:8])
+        if len(data) < 16:
+            raise ProtocolError("truncated nested desktop header")
         inner, kind = struct.unpack_from("<IB", data, 8)
-        if outer != len(data) - 8 or inner != len(data) - 16:
+        if inner != len(data) - 16:
             raise ProtocolError("inconsistent nested desktop lengths")
-        return cls(group, kind, data[16:])
+        return cls(group, kind, data[16:], data[13:16], data[5:8])
+
+    @property
+    def type_label(self) -> str:
+        return (f"{self.group:02x} " if self.group is not None else "") + f"{self.kind:02x}"
 
 
 class DesktopStream:
@@ -392,8 +416,10 @@ class DesktopStream:
         messages = []
         while len(self._buffer) >= 8:
             length = struct.unpack_from("<I", self._buffer)[0]
-            if not 8 <= length <= MAX_MESSAGE - 8:
+            if not 0 <= length <= MAX_MESSAGE - 8:
                 raise ProtocolError("invalid desktop outer length")
+            if self._buffer[4] in NESTED_DESKTOP_GROUPS and length < 8:
+                raise ProtocolError("truncated nested desktop header")
             if len(self._buffer) < length + 8:
                 break
             messages.append(DesktopMessage.decode(bytes(self._buffer[:length + 8])))
@@ -404,16 +430,14 @@ class DesktopStream:
 def decode_input(message: DesktopMessage) -> dict | None:
     """Decode only established input semantics; unknown mode bits stay raw."""
     data = message.body
-    if message.group != 0xF2:
-        return None
-    if message.kind == 0x1F:
+    if message.group is None and message.kind == 0x1F:
         if len(data) < 4:
             raise ProtocolError("truncated keyboard input")
         vk, opaque, flags = struct.unpack_from("<BBH", data)
         return {"type": "key", "vk": vk, "opaque": opaque, "flags": flags,
                 "pressed": not bool(flags & 1), "toggle_sync": bool(flags & 0x400),
                 "toggle_on": bool(flags & 0x200)}
-    if message.kind == 0x09:
+    if message.group is None and message.kind == 0x09:
         if len(data) < 4:
             raise ProtocolError("truncated text input")
         count = struct.unpack_from("<I", data)[0]
@@ -424,13 +448,13 @@ def decode_input(message: DesktopMessage) -> dict | None:
         except UnicodeDecodeError as error:
             raise ProtocolError("invalid UTF-16 input") from error
         return {"type": "text", "text": text}
-    if message.kind == 0x06:
+    if message.group is None and message.kind == 0x04:
         if len(data) < 8:
             raise ProtocolError("truncated pointer input")
         opcode, extra1, extra2, flags, x, y = struct.unpack_from("<BBBBhh", data)
         return {"type": "pointer", "opcode": opcode, "extra": (extra1, extra2),
                 "flags": flags, "x": x, "y": y, "wheel": struct.unpack_from("<b", data, 2)[0]}
-    if message.kind in (0x4A, 0x4C, 0x17):
+    if message.group == 0xF2 and message.kind in (0x4A, 0x4C, 0x17):
         if len(data) < 4:
             raise ProtocolError("truncated input/mode control")
         names = {0x4A: "lock_state", 0x4C: "pointer_mode", 0x17: "desktop_mode"}
