@@ -10,7 +10,7 @@ ApplicationWindow {
     minimumWidth: 880
     minimumHeight: 620
     visible: true
-    title: "OPPO Connect"
+    title: productName
     color: "#f8f8f8"
     flags: Qt.Window | Qt.FramelessWindowHint
     font.family: appFont
@@ -161,7 +161,7 @@ ApplicationWindow {
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 7
                 Image { source: officialAssets + "logo.png"; width: 22; height: 22; sourceSize.width: 32; sourceSize.height: 32 }
-                OText { visible: !window.collapsed; text: "OPPO Connect"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                OText { visible: !window.collapsed; text: productName; font.pixelSize: 10; width: 134; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter }
             }
         }
         Rectangle {
@@ -640,7 +640,7 @@ ApplicationWindow {
                 RowLayout {
                     anchors.fill: parent; anchors.margins: 20
                     Image { source: officialAssets + "logo.png"; Layout.preferredWidth: 42; Layout.preferredHeight: 42 }
-                    Column { spacing: 7; Layout.fillWidth: true; OText { text: "OPPO Connect for Linux"; font.weight: Font.Medium } OText { text: "Linux 原生实验版 · 0.2"; color: "#999999"; font.pixelSize: 12 } }
+                    Column { spacing: 7; Layout.fillWidth: true; OText { text: productName; font.weight: Font.Medium } OText { text: productNameEn + " · " + productVersion; color: "#999999"; font.pixelSize: 11 } }
                     OButton { text: "运行日志"; quiet: true; onClicked: backend.showLogs() }
                 }
             }

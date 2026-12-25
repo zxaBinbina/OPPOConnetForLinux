@@ -21,6 +21,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from native_backend import NativePaths, PROJECT_ROOT, command_output, file_command, send_control
 from native_controller import NativeController
+from app_metadata import APP_ID, APP_NAME, APP_NAME_EN, APP_VERSION
 
 
 def activate_existing(paths):
@@ -34,7 +35,7 @@ def main():
     # This interface uses static rectangles, text and icons; avoid a GPU driver
     # allocation for ordinary file/clipboard work. Users may choose another backend.
     os.environ.setdefault("QT_QUICK_BACKEND", "software")
-    parser = argparse.ArgumentParser(description="OPPO Connect Linux 原生界面")
+    parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--send", nargs="+", metavar="FILE")
     parser.add_argument("--attach", action="store_true", help="预览界面，使用现有服务")
     parser.add_argument("--smoke-test", action="store_true")
@@ -48,15 +49,15 @@ def main():
             state = paths.connection_state()
             capability = paths.read_json("oplus-connectd-capabilities.json", {}) if state.get("backend_running") else {}
             if not state.get("connected"):
-                raise OSError("未连接到手机，请先打开 OPPO 互联并完成连接。")
+                raise OSError(f"未连接到手机，请先打开{APP_NAME}并完成连接。")
             if not capability.get("file_ready"):
                 raise OSError("手机文件服务尚未就绪，请确认手机端已授予文件访问权限。")
             files = [str(Path(name).expanduser().resolve(strict=True)) for name in args.send]
             send_control(paths, file_command("put", files))
-            command_output(["notify-send", "-a", "OPPO 互联", "文件发送请求已提交",
+            command_output(["notify-send", "-a", APP_NAME, "文件发送请求已提交",
                             f"已向手机发送 {len(files)} 个项目，请等待接收完成。"])
         except (OSError, ValueError) as error:
-            command_output(["notify-send", "-a", "OPPO 互联", "文件发送请求失败", str(error)])
+            command_output(["notify-send", "-a", APP_NAME, "文件发送请求失败", str(error)])
             raise SystemExit(str(error))
         return
     lock = None
@@ -74,9 +75,9 @@ def main():
     QQuickStyle.setStyle("Basic")
     QtWebEngineQuick.initialize()
     app = QApplication([sys.argv[0]])
-    app.setApplicationName("oppo-connect-linux")
-    app.setApplicationDisplayName("OPPO Connect")
-    app.setDesktopFileName("oppo-connect-linux")
+    app.setApplicationName(APP_ID)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setDesktopFileName(APP_ID)
     assets = PROJECT_ROOT / "dist/native-assets"
     font_name = "Noto Sans CJK SC"
     if (assets / "OPPOSans.ttf").is_file():
@@ -90,6 +91,9 @@ def main():
     engine.rootContext().setContextProperty("backend", controller)
     engine.rootContext().setContextProperty("officialAssets", QUrl.fromLocalFile(str(assets) + "/").toString())
     engine.rootContext().setContextProperty("appFont", font_name)
+    engine.rootContext().setContextProperty("productName", APP_NAME)
+    engine.rootContext().setContextProperty("productNameEn", APP_NAME_EN)
+    engine.rootContext().setContextProperty("productVersion", APP_VERSION)
     keep_in_tray = QSystemTrayIcon.isSystemTrayAvailable() and not args.smoke_test and not args.attach
     engine.rootContext().setContextProperty("keepInTray", keep_in_tray)
     engine.load(QUrl.fromLocalFile(str(PROJECT_ROOT / "ui/Main.qml")))
@@ -101,12 +105,12 @@ def main():
     app.setWindowIcon(icon)
     tray = QSystemTrayIcon(icon, app)
     menu = QMenu()
-    menu.addAction("打开 OPPO 互联", controller.showWindow.emit)
+    menu.addAction(f"打开{APP_NAME}", controller.showWindow.emit)
     menu.addAction("打开接收目录", controller.openDownloads)
     menu.addSeparator()
     menu.addAction("退出并停止连接", app.quit)
     tray.setContextMenu(menu)
-    tray.setToolTip("OPPO 互联")
+    tray.setToolTip(APP_NAME)
     tray.activated.connect(lambda reason: controller.showWindow.emit()
                            if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
     if keep_in_tray:
