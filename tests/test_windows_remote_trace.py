@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from analyze_windows_remote_trace import analyze
+from trace_windows_remote import TraceBudget
 
 
 class TraceAnalysisTests(unittest.TestCase):
@@ -47,6 +48,21 @@ class TraceAnalysisTests(unittest.TestCase):
         ])
         self.assertEqual(result["message_types"], {"01 0c":2})
         self.assertEqual(result["framing"], {"direct_desktop_stream":2})
+
+    def test_full_video_budget_preserves_space_for_later_input(self):
+        budget = TraceBudget(limit=256, bulk_limit=128)
+        self.assertTrue(budget.reserve(128, bulk=True))
+        self.assertFalse(budget.reserve(16, bulk=True))
+        self.assertTrue(budget.reserve(64, bulk=False))
+        self.assertTrue(budget.reserve(64, bulk=False))
+        self.assertFalse(budget.reserve(1, bulk=False))
+        self.assertEqual((budget.bytes, budget.bulk_bytes, budget.skipped), (256, 128, 2))
+
+    def test_oversized_video_does_not_consume_the_input_budget(self):
+        budget = TraceBudget(limit=256, bulk_limit=128)
+        self.assertFalse(budget.reserve(1024, bulk=True))
+        self.assertTrue(budget.reserve(100, bulk=False))
+        self.assertEqual(budget.bytes, 100)
 
     def test_distinct_data_channels_keep_their_own_streams(self):
         keyboard = bytes.fromhex("040000001f00000011000000")

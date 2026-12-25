@@ -32,8 +32,24 @@ int fixture_dispatch(void *ctx, const char *data, unsigned long length) {
     return ctx && data && length <= 64 ? (int)length : -1;
 }
 __attribute__((noinline, visibility("default")))
+int fixture_bulk(void *ctx, const char *data, unsigned long length) {
+    return ctx && data && length <= 64 ? (int)length : -1;
+}
+__attribute__((noinline, visibility("default")))
 int fixture_channel_send(void *ctx, const char *label, const char *data, unsigned long length) {
     return ctx && label && data && length <= 64 ? (int)length : -1;
+}
+__attribute__((noinline, visibility("default")))
+int fixture_channel_receive(void *ctx, const char *label, const char *data, unsigned long length) {
+    return ctx && label && data && length <= 64 ? (int)length : -1;
+}
+typedef int (*channel_callback)(void *, const char *, const char *, unsigned long);
+__attribute__((noinline, visibility("default")))
+void fixture_set_callback(void *id, channel_callback callback) {
+    const char keyboard[] = {4,0,0,0,0x1f,0,0,0,0x11,0,0,0};
+    callback(id, "input", keyboard, sizeof(keyboard));
+    callback(id, "input", keyboard, 0);
+    callback(id, "input", keyboard, 2097153);
 }
 extern int fixture_buffer_exit(void *ctx, const char *data, unsigned long length);
 __asm__(
@@ -63,6 +79,9 @@ int main(void) {
     fixture_decrypt(output, data, 2097153, output);
     fixture_decrypt(0, data, 3, output);
     const char keyboard[] = {4,0,0,0,0x1f,0,0,0,0x11,0,0,0};
+    fixture_bulk(output, "media", 5);
+    fixture_bulk(output, "media", 5);
+    fixture_bulk(output, "tail", 4);
     fixture_dispatch(output, keyboard, sizeof(keyboard));
     fixture_dispatch(output, keyboard, 7);
     fixture_dispatch(output, keyboard, 2097153);
@@ -72,6 +91,7 @@ int main(void) {
     fixture_channel_send(output, "input", "abc", 3);
     fixture_channel_send(output, "input", "abc", 0);
     fixture_channel_send(output, "input", "abc", 2097153);
+    fixture_set_callback(output, fixture_channel_receive);
     // Let asynchronous Frida messages reach the recorder before process exit.
     usleep(100000);
     return 0;
@@ -90,6 +110,7 @@ def record(binary, source):
         script = session.create_script(source + """
 rpc.exports.installFixture = function () {
     const module = Process.mainModule;
+    bulkLimit = 8;
     for (const operation of ["encrypt", "decrypt"]) {
         const address = module.getExportByName("fixture_" + operation);
         cryptoHook(module, address.sub(module.base).toUInt32(), operation,
@@ -102,6 +123,10 @@ rpc.exports.installFixture = function () {
     const channel = module.getExportByName("fixture_channel_send");
     rawBufferHook(module, channel.sub(module.base).toUInt32(), "channel_send",
                   {dataIndex:2, lengthIndex:3, channelIndex:1, minimum:1, direction:"channel_output"});
+    const setter = module.getExportByName("fixture_set_callback");
+    channelCallbackHook(module, setter.sub(module.base).toUInt32());
+    const bulk = module.getExportByName("fixture_bulk");
+    rawBufferHook(module, bulk.sub(module.base).toUInt32(), "desktop_send_buffer", {minimum:1});
 };
 """)
 
@@ -153,10 +178,16 @@ def main():
     channel_samples = [(value, data) for value, data in samples if value["operation"] == "channel_send"]
     assert len(channel_samples) == 1 and channel_samples[0][1] == b"abc"
     assert channel_samples[0][0]["channel"] == "input"
+    received = [(value, data) for value, data in samples if value["operation"] == "ortc_channel_receive"]
+    assert len(received) == 1 and received[0][1] == raw_samples[0][1]
+    assert received[0][0]["direction"] == "channel_input"
+    bulk_samples = [(value, data) for value, data in samples if value["operation"] == "desktop_send_buffer"]
+    assert len(bulk_samples) == 1 and bulk_samples[0][1] == b"media"
+    assert raw_samples[0][0]["sequence"] > bulk_samples[0][0]["sequence"]
     assert all(metadata["context"].startswith("0x") for metadata, _ in samples)
     print(json.dumps({"success": True, "frida_version": frida.__version__,
                       "reserved_property_regression_reproduced": True,
-                      "valid_samples": len(samples), "invalid_calls_ignored": 9,
+                      "valid_samples": len(samples), "invalid_calls_ignored": 13,
                       "official_processes_attached": 0}))
 
 

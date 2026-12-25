@@ -20,6 +20,24 @@ PROFILES = {
 PROCESS_NAMES = {"oplus_remote_service.exe", "sldesktopagent.exe"}
 LIMIT = 64 * 1024 * 1024
 RECORD_HEADER = struct.Struct("<II")
+BULK_OPERATIONS = {"aes_encrypt", "aes_decrypt", "chacha_encrypt", "chacha_decrypt",
+                   "desktop_send_buffer", "ortc_channel_send"}
+
+
+class TraceBudget:
+    """Reserve part of the file for input and control after video fills its budget."""
+    def __init__(self, limit=LIMIT, bulk_limit=48 * 1024 * 1024):
+        self.limit, self.bulk_limit = limit, min(limit, bulk_limit)
+        self.bytes = self.bulk_bytes = self.skipped = 0
+
+    def reserve(self, size, *, bulk):
+        if self.bytes + size > self.limit or bulk and self.bulk_bytes + size > self.bulk_limit:
+            self.skipped += 1
+            return False
+        self.bytes += size
+        if bulk:
+            self.bulk_bytes += size
+        return True
 
 
 def main():
@@ -49,21 +67,29 @@ def main():
     lock = threading.Lock()
     events = queue.Queue()
     counts = {}
-    state = {"bytes": 0, "samples": 0, "module_verified": {}, "errors": []}
+    state = {"bytes": 0, "samples": 0, "module_verified": {}, "errors": [], "bulk_budget_processes": []}
     agent_errors = []
+    budget = TraceBudget()
     sessions, agents = {}, {}
     device = frida.get_local_device()
 
     def receive(pid, message, data):
         if message.get("type") == "error":
-            state["errors"].append("agent_error")
-            # Preserve useful diagnostics locally; never print them to the console.
-            agent_errors.append({key: message.get(key) for key in
-                                 ("description", "stack", "fileName", "lineNumber", "columnNumber")})
+            with lock:
+                if "agent_error" not in state["errors"]:
+                    state["errors"].append("agent_error")
+                # Preserve bounded diagnostics locally, never in the console.
+                if len(agent_errors) < 100:
+                    agent_errors.append({key: message.get(key) for key in
+                                         ("description", "stack", "fileName", "lineNumber", "columnNumber")})
             return
         if message.get("type") != "send" or not isinstance(message.get("payload"), dict):
             return
         metadata = {**message["payload"], "pid": pid}
+        if metadata.get("event") == "bulk_budget_reached" and pid not in state["bulk_budget_processes"]:
+            state["bulk_budget_processes"].append(pid)
+        if metadata.get("event") == "hook_error":
+            state["errors"].append("hook_install_failed")
         if metadata.get("event") == "module":
             events.put((pid, metadata))
             return
@@ -71,7 +97,7 @@ def main():
         data = data or b""
         with lock:
             size = RECORD_HEADER.size + len(serialized) + len(data)
-            if state["bytes"] + size > LIMIT:
+            if not budget.reserve(size, bulk=metadata.get("operation") in BULK_OPERATIONS):
                 return
             stream.write(RECORD_HEADER.pack(len(serialized), len(data)))
             stream.write(serialized)
@@ -101,7 +127,7 @@ def main():
     deadline = time.monotonic() + args.duration
     print("正在等待官方远控进程。请在手机上连接这台 Windows 电脑。", flush=True)
     try:
-        while time.monotonic() < deadline and state["bytes"] < LIMIT:
+        while time.monotonic() < deadline:
             for process in device.enumerate_processes():
                 if process.name.lower() not in PROCESS_NAMES or process.pid in sessions:
                     continue
@@ -130,7 +156,8 @@ def main():
                 pass
         stream.close()
         state.update(operations=counts, duration=args.duration, profiles=list(PROFILES),
-                     errors=sorted(set(state["errors"])))
+                     errors=sorted(set(state["errors"])), bulk_bytes=budget.bulk_bytes,
+                     skipped_samples=budget.skipped)
         summary = destination / "summary.json"
         summary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         if agent_errors:

@@ -27,6 +27,7 @@ with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
                      "4. 两分钟后查看终端统计，保留新生成的 remote-trace-* 目录。\n"
                      "脚本核对 slsdk、P2P、桌面与 ORTC 四个 DLL 的哈希后才安装对应记录钩子。\n"
                      "新版会记录桌面业务输入、发送缓冲区、DataChannel 和加解密边界；仅附加远控进程。\n"
+                     "媒体样本达到预算后会停止记录该进程的媒体，继续记录后续键鼠和控制消息到两分钟结束。\n"
                      "仅有 session_send_data 的锁屏 JSON 回包不能确认画面或键鼠数据已经取得。\n"
                      "若 summary.json 的 errors 非空，请同时保留 agent-errors.json。\n"
                      "remote-buffers.bin 含原始协议数据，留在本地，不公开上传。\n").encode("gbk"))

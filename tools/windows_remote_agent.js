@@ -2,12 +2,31 @@
 
 const installed = new Set();
 const modules = [];
+const installedCallbacks = new Set();
 let sequence = 0;
 const MAX_BUFFER = 2 * 1024 * 1024;
 const PROFILE_MODULES = new Set(["slsdk.dll", "sl-net-p2p.dll", "sl-client-desktop.dll", "sl-client-ortc.dll"]);
+const BULK_OPERATIONS = new Set(["aes_encrypt", "aes_decrypt", "chacha_encrypt", "chacha_decrypt",
+                                 "desktop_send_buffer", "ortc_channel_send"]);
+let bulkLimit = 8 * 1024 * 1024;
+let bulkBytes = 0;
+let bulkStopped = false;
+
+function allowSample(operation, length) {
+    if (!BULK_OPERATIONS.has(operation)) return true;
+    if (bulkStopped) return false;
+    if (bulkBytes + length > bulkLimit) {
+        bulkStopped = true;
+        send({ event: "bulk_budget_reached", bytes: bulkBytes, time: Date.now() });
+        return false;
+    }
+    return true;
+}
 
 function sample(module, operation, data, extra) {
     if (data === null || data.byteLength > MAX_BUFFER) return;
+    if (!allowSample(operation, data.byteLength)) return;
+    if (BULK_OPERATIONS.has(operation)) bulkBytes += data.byteLength;
     send(Object.assign({ event: "sample", module, operation, sequence: ++sequence,
                          thread: Process.getCurrentThreadId(), time: Date.now() }, extra || {}), data);
 }
@@ -31,6 +50,7 @@ function cryptoHook(module, rva, operation, decrypt) {
                 return;
             }
             if (!decrypt) {
+                if (!allowSample(operation, this.capacity)) return;
                 try {
                     sample(module.name, operation, args[1].readByteArray(this.capacity),
                            { direction: "encrypt_input", length: this.capacity, context: this.cryptoContext });
@@ -41,6 +61,7 @@ function cryptoHook(module, rva, operation, decrypt) {
             if (!decrypt || this.capacity < 0) return;
             const length = result.toInt32();
             if (length < 0 || length > this.capacity || length > MAX_BUFFER) return;
+            if (!allowSample(operation, length)) return;
             try {
                 sample(module.name, operation, this.output.readByteArray(length),
                        { direction: "decrypt_output", length, context: this.cryptoContext });
@@ -50,13 +71,15 @@ function cryptoHook(module, rva, operation, decrypt) {
 }
 
 function rawBufferHook(module, rva, operation, options = {}) {
-    Interceptor.attach(module.base.add(rva), {
+    const address = typeof rva === "number" ? module.base.add(rva) : rva;
+    Interceptor.attach(address, {
         onEnter(args) {
             // Verified x64 ABI: this, raw buffer, size_t/u32 buffer length.
             const data = args[options.dataIndex ?? 1], size = args[options.lengthIndex ?? 2];
             if (data.isNull() || size.compare(ptr(MAX_BUFFER)) > 0) return;
             const length = size.toUInt32();
             if (length < (options.minimum ?? 8)) return;
+            if (!allowSample(operation, length)) return;
             try {
                 const extra = { direction: options.direction || "business_input", length,
                                 context: args[0].toString() };
@@ -65,6 +88,28 @@ function rawBufferHook(module, rva, operation, options = {}) {
                 }
                 sample(module.name, operation, data.readByteArray(length), extra);
             } catch (_) {}
+        }
+    });
+}
+
+function channelCallbackHook(module, rva) {
+    Interceptor.attach(module.base.add(rva), {
+        onEnter(args) {
+            const callback = args[1], key = callback.toString();
+            if (callback.isNull() || installedCallbacks.has(key)) return;
+            const range = Process.findRangeByAddress(callback);
+            if (range === null || !range.protection.includes("x")) return;
+            try {
+                // Verified dispatcher 0x8a90: id, label, bytes, u32 size;
+                // additional callback arguments are left untouched.
+                rawBufferHook(module, callback, "ortc_channel_receive",
+                              { dataIndex: 2, lengthIndex: 3, channelIndex: 1,
+                                minimum: 1, direction: "channel_input" });
+                installedCallbacks.add(key);
+                Interceptor.flush();
+            } catch (_) {
+                send({ event: "hook_error", module: module.name, operation: "ortc_channel_receive" });
+            }
         }
     });
 }
@@ -78,6 +123,7 @@ function registerBufferHook(module, rva, operation, dataRegister, lengthRegister
             if (data.isNull() || size.compare(ptr(MAX_BUFFER)) > 0) return;
             const length = size.toUInt32();
             if (length < 8) return;
+            if (!allowSample(operation, length)) return;
             try {
                 sample(module.name, operation, data.readByteArray(length),
                        { direction: "business_output", length,
@@ -159,6 +205,7 @@ function install(name) {
         rawBufferHook(module, 0x5b40, "ortc_channel_send",
                       { dataIndex: 2, lengthIndex: 3, channelIndex: 1,
                         minimum: 1, direction: "channel_output" });
+        channelCallbackHook(module, 0x5a70);
     } else return false;
     installed.add(name.toLowerCase());
     return true;
