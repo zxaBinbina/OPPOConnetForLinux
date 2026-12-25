@@ -22,6 +22,16 @@ fn encoder_size(width: u32, height: u32) -> (u32, u32) {
      ((f64::from(height) * scale) as u32 & !1).max(2))
 }
 
+fn encoder_chain(width: u32, height: u32, fps: u32, bitrate: u32) -> String {
+    format!(
+        "queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
+         videoconvert ! videoscale ! videorate drop-only=true max-rate={fps} ! \
+         video/x-raw,format=I420,width={width},height={height},framerate=(fraction)[0/1,{fps}/1] ! \
+         x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate} key-int-max={fps} ! \
+         h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+    )
+}
+
 struct EncoderConfig {
     node: u32,
     width: u32,
@@ -53,13 +63,10 @@ fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
         let EncoderConfig { node, width, height, fps, bitrate, started } = config;
         let result = (|| -> Result<()> {
             gst::init()?;
+            let chain = encoder_chain(width, height, fps, bitrate);
             let description = format!(
-                "pipewiresrc fd={raw_fd} path={node} do-timestamp=true keepalive-time=1000 ! \
-                 queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
-                 videoconvert ! videoscale ! videorate ! \
-                 video/x-raw,format=I420,width={width},height={height},framerate={fps}/1 ! \
-                 x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate} key-int-max={fps} ! \
-                 h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! \
+                "pipewiresrc fd={raw_fd} path={node} do-timestamp=true keepalive-time=1000 on-disconnect=error ! \
+                 {chain} ! \
                  appsink name=remote_sink sync=false max-buffers=1 drop=false"
             );
             let pipeline = gst::parse::launch(&description)?.downcast::<gst::Pipeline>()
@@ -437,5 +444,39 @@ mod tests {
         enqueue_encoded(&tx, json!({"sequence":1})).unwrap();
         assert!(enqueue_encoded(&tx, json!({"sequence":2})).is_err());
         assert_eq!(rx.try_recv().unwrap()["sequence"], 1);
+    }
+
+    #[test]
+    fn synthetic_frames_encode_and_decode_without_duplicating_idle_updates() -> Result<()> {
+        gst::init()?;
+        let chain = encoder_chain(320, 240, 30, 1000);
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc is-live=true num-buffers=3 pattern=black ! \
+             video/x-raw,width=320,height=240,framerate=10/1 ! {chain} ! \
+             avdec_h264 output-corrupt=false max-threads=1 ! videoconvert ! \
+             video/x-raw,format=I420 ! appsink name=decoded sync=false max-buffers=1 drop=false"
+        ))?.downcast::<gst::Pipeline>().map_err(|_| anyhow!("invalid synthetic pipeline"))?;
+        let sink = pipeline.by_name("decoded").context("synthetic appsink missing")?
+            .downcast::<gst_app::AppSink>().map_err(|_| anyhow!("invalid synthetic appsink"))?;
+        let result = (|| -> Result<()> {
+            pipeline.set_state(gst::State::Playing)?;
+            let mut timestamps = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200)) {
+                    let buffer = sample.buffer().context("synthetic frame missing")?;
+                    assert_eq!(buffer.size(), 320 * 240 * 3 / 2);
+                    timestamps.push(buffer.pts().context("synthetic PTS missing")?.nseconds());
+                } else if sink.is_eos() {
+                    break;
+                }
+            }
+            assert!(sink.is_eos(), "synthetic encoder/decoder did not finish");
+            assert_eq!(timestamps.len(), 3, "idle frames were duplicated or lost");
+            assert!(timestamps.windows(2).all(|pair| pair[1] - pair[0] == 100_000_000));
+            Ok(())
+        })();
+        let _ = pipeline.set_state(gst::State::Null);
+        result
     }
 }
