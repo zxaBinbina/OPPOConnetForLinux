@@ -1,9 +1,12 @@
 //! Bounded wire messages for the observed OOB version 512 profile.
 //!
-//! Version selection is not account authentication. The caller still needs
-//! validated TrustRing credentials and a recovered proof/key schedule. The
-//! observed 12-byte OobkeyFinished body is deliberately not interpreted here.
+//! Version selection is not account authentication. The transport must validate
+//! the peer's account, TrustRing key, key-exchange signature and encrypted SCP
+//! response before publishing an authenticated connection.
+use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use hkdf::Hkdf;
+use p256::{ecdsa::Signature as P256Signature, elliptic_curve::sec1::ToEncodedPoint, PublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -25,6 +28,9 @@ pub enum Error {
     UnsupportedOperation,
     UnexpectedMessageType,
     InvalidState,
+    InvalidKey,
+    InvalidProof,
+    UnknownPeerKey,
 }
 
 impl fmt::Display for Error {
@@ -37,6 +43,9 @@ impl fmt::Display for Error {
             Self::UnsupportedOperation => "unsupported OOB operation",
             Self::UnexpectedMessageType => "unexpected OOB message type",
             Self::InvalidState => "unexpected OOB negotiation stage",
+            Self::InvalidKey => "invalid OOB P-256 key",
+            Self::InvalidProof => "OOB authentication failed",
+            Self::UnknownPeerKey => "OOB peer key is absent from the verified TrustRing",
         })
     }
 }
@@ -60,6 +69,113 @@ impl<const N: usize> OpaqueBytes<N> {
         let bytes = decoded.try_into().map_err(|_| Error::InvalidField)?;
         Ok(Self(bytes))
     }
+}
+
+/// P-256 ECDSA signatures use DER on the wire, including in key-change proofs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Signature(Vec<u8>);
+impl Signature {
+    pub fn from_der(bytes: Vec<u8>) -> Result<Self, Error> {
+        if bytes.len() > 72 || P256Signature::from_der(&bytes).is_err() { return Err(Error::InvalidProof); }
+        Ok(Self(bytes))
+    }
+    pub fn as_bytes(&self) -> &[u8] { &self.0 }
+    fn from_value(value: Option<Value>) -> Result<Self, Error> {
+        let encoded = text(value)?;
+        if encoded.len() > 96 { return Err(Error::InvalidField); }
+        Self::from_der(STANDARD.decode(encoded).map_err(|_| Error::InvalidField)?)
+    }
+}
+impl Serialize for Signature {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(&self.0))
+    }
+}
+impl fmt::Debug for Signature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("Signature { redacted }") }
+}
+
+/// OOB key-change points omit the SEC1 0x04 prefix (0x140aa2fd8/0x140aa30d7).
+pub fn encode_public_key(key: &PublicKey) -> OpaqueBytes<64> {
+    OpaqueBytes::new(key.to_encoded_point(false).as_bytes()[1..].try_into().expect("P-256 point size"))
+}
+pub fn decode_public_key(bytes: &OpaqueBytes<64>) -> Result<PublicKey, Error> {
+    let mut point = [0; 65];
+    point[0] = 4;
+    point[1..].copy_from_slice(bytes.as_bytes());
+    PublicKey::from_sec1_bytes(&point).map_err(|_| Error::InvalidKey)
+}
+
+/// 0x140ad43a4: salt is client||server and info is server||client, using
+/// their Base64 text, rather than the decoded salts.
+pub struct SessionKey([u8; 32]);
+impl SessionKey {
+    pub fn from_bytes(bytes: [u8; 32]) -> Self { Self(bytes) }
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] { &self.0 }
+    pub fn derive(ikm: &[u8], client: &OpaqueBytes<32>, server: &OpaqueBytes<32>) -> Result<Self, Error> {
+        if ikm.len() != 32 { return Err(Error::InvalidKey); }
+        let c = STANDARD.encode(client.as_bytes());
+        let s = STANDARD.encode(server.as_bytes());
+        let mut key = [0; 32];
+        Hkdf::<Sha256>::new(Some(format!("{c}{s}").as_bytes()), ikm)
+            .expand(format!("{s}{c}").as_bytes(), &mut key).map_err(|_| Error::InvalidKey)?;
+        Ok(Self(key))
+    }
+    fn proof_nonce(client: &OpaqueBytes<32>, server: &OpaqueBytes<32>) -> [u8; 12] {
+        let input = format!("{}{}", STANDARD.encode(client.as_bytes()), STANDARD.encode(server.as_bytes()));
+        Sha256::digest(input.as_bytes())[..12].try_into().expect("SHA-256 nonce size")
+    }
+    pub fn timestamp_proof(&self, client: &OpaqueBytes<32>, server: &OpaqueBytes<32>,
+        timestamp: u64, offset: u64) -> Result<OpaqueBytes<24>, Error> {
+        let value = timestamp.checked_add(offset).ok_or(Error::InvalidProof)?;
+        let nonce = Self::proof_nonce(client, server);
+        let cipher = Aes256Gcm::new_from_slice(&self.0).map_err(|_| Error::InvalidKey)?;
+        let bytes = cipher.encrypt(Nonce::from_slice(&nonce), value.to_be_bytes().as_slice())
+            .map_err(|_| Error::InvalidProof)?;
+        Ok(OpaqueBytes::new(bytes.try_into().map_err(|_| Error::InvalidProof)?))
+    }
+    pub fn verify_timestamp(&self, client: &OpaqueBytes<32>, server: &OpaqueBytes<32>,
+        timestamp: u64, offset: u64, proof: &OpaqueBytes<24>) -> Result<(), Error> {
+        let expected = timestamp.checked_add(offset).ok_or(Error::InvalidProof)?;
+        let nonce = Self::proof_nonce(client, server);
+        let plaintext = Aes256Gcm::new_from_slice(&self.0).map_err(|_| Error::InvalidKey)?
+            .decrypt(Nonce::from_slice(&nonce), proof.as_bytes().as_slice()).map_err(|_| Error::InvalidProof)?;
+        if plaintext.as_slice() != expected.to_be_bytes() { return Err(Error::InvalidProof); }
+        Ok(())
+    }
+}
+impl fmt::Debug for SessionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("SessionKey { redacted }") }
+}
+impl Drop for SessionKey { fn drop(&mut self) { self.0.fill(0); } }
+
+pub const SERVER_TIMESTAMP_OFFSET: u64 = 3_600_000;
+pub const CLIENT_TIMESTAMP_OFFSET: u64 = 7_200_000;
+
+/// 0x140ad196d/0x140aac95e: each sender signs its own salt first, then
+/// the peer's salt, then the Base64 text of the temporary P-256 point.
+pub fn key_change_signing_input(own_salt: &OpaqueBytes<32>, peer_salt: &OpaqueBytes<32>,
+    public_key: &OpaqueBytes<64>) -> Vec<u8> {
+    format!("{}{}{}", STANDARD.encode(own_salt.as_bytes()), STANDARD.encode(peer_salt.as_bytes()),
+        STANDARD.encode(public_key.as_bytes())).into_bytes()
+}
+
+pub struct SessionKeys { key: SessionKey, iv: [u8; 12] }
+impl SessionKeys {
+    pub(crate) fn new(key: SessionKey, iv: [u8; 12]) -> Self { Self { key, iv } }
+    pub fn encrypt_scp(&self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        if plaintext.len() > 65519 { return Err(Error::BodyTooLarge); }
+        Aes256Gcm::new_from_slice(self.key.as_bytes()).map_err(|_| Error::InvalidKey)?
+            .encrypt(Nonce::from_slice(&self.iv), plaintext).map_err(|_| Error::InvalidProof)
+    }
+    pub fn decrypt_scp(&self, ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
+        if !(16..=65535).contains(&ciphertext.len()) { return Err(Error::InvalidField); }
+        Aes256Gcm::new_from_slice(self.key.as_bytes()).map_err(|_| Error::InvalidKey)?
+            .decrypt(Nonce::from_slice(&self.iv), ciphertext).map_err(|_| Error::InvalidProof)
+    }
+}
+impl fmt::Debug for SessionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("SessionKeys { redacted }") }
 }
 
 impl<const N: usize> Serialize for OpaqueBytes<N> {
@@ -122,7 +238,21 @@ pub struct ServerHello {
     #[serde(rename = "type")]
     pub account_type: u32,
     pub salt: OpaqueBytes<32>,
-    pub ets: OpaqueBytes<24>,
+    #[serde(serialize_with = "serialize_optional_proof")]
+    pub ets: Option<OpaqueBytes<24>>,
+}
+
+fn serialize_optional_proof<S: serde::Serializer>(value: &Option<OpaqueBytes<24>>, serializer: S) -> Result<S::Ok, S::Error> {
+    match value { Some(proof) => proof.serialize(serializer), None => serializer.serialize_str("") }
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq)]
+pub struct KeyChange {
+    pub tpk: OpaqueBytes<64>,
+    pub tpks: Signature,
+    pub pk: Option<OpaqueBytes<64>>,
+    pub pkv: u32,
+    pub pks: Option<Signature>,
 }
 
 #[derive(Clone, Serialize, PartialEq, Eq)]
@@ -137,7 +267,7 @@ macro_rules! private_debug {
         }
     )+ };
 }
-private_debug!(ClientHello, ServerHello, ClientHandshakeFinished);
+private_debug!(ClientHello, ServerHello, ClientHandshakeFinished, KeyChange);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -145,6 +275,8 @@ pub enum Message {
     ServerVersion(ServerVersion),
     ClientHello(ClientHello),
     ServerHello(ServerHello),
+    ClientKeyChange(KeyChange),
+    ServerKeyChange(KeyChange),
     ClientHandshakeFinished(ClientHandshakeFinished),
 }
 
@@ -166,6 +298,11 @@ struct Wire {
     salt: Option<Value>,
     ts: Option<Value>,
     ets: Option<Value>,
+    tpk: Option<Value>,
+    tpks: Option<Value>,
+    pk: Option<Value>,
+    pkv: Option<Value>,
+    pks: Option<Value>,
 }
 
 fn integer(value: Option<Value>) -> Result<u64, Error> {
@@ -214,12 +351,23 @@ impl Message {
                 id: OpaqueBytes::from_value(wire.id)?, key_id: text(wire.key_id)?,
                 key_list_ver: integer(wire.key_list_ver)?,
                 account_type: integer(wire.account_type)?.try_into().map_err(|_| Error::InvalidField)?,
-                salt: OpaqueBytes::from_value(wire.salt)?, ets: OpaqueBytes::from_value(wire.ets)?,
+                salt: OpaqueBytes::from_value(wire.salt)?,
+                ets: match wire.ets { Some(Value::String(ref value)) if value.is_empty() => None,
+                    value => Some(OpaqueBytes::from_value(value)?) },
             }),
+            (msg_type::OOBKEY_PROCESS, op @ (202 | 203)) => {
+                let value = KeyChange {
+                    tpk: OpaqueBytes::from_value(wire.tpk)?, tpks: Signature::from_value(wire.tpks)?,
+                    pk: wire.pk.map(|value| OpaqueBytes::from_value(Some(value))).transpose()?,
+                    pkv: integer(wire.pkv)?.try_into().map_err(|_| Error::InvalidField)?,
+                    pks: wire.pks.map(|value| Signature::from_value(Some(value))).transpose()?,
+                };
+                if op == 202 { Self::ClientKeyChange(value) } else { Self::ServerKeyChange(value) }
+            },
             (msg_type::OOBKEY_PROCESS, 204) => Self::ClientHandshakeFinished(ClientHandshakeFinished {
                 ets: OpaqueBytes::from_value(wire.ets)?,
             }),
-            (_, 0 | 1 | 200 | 201 | 204) => return Err(Error::UnexpectedMessageType),
+            (_, 0 | 1 | 200 | 201 | 202 | 203 | 204) => return Err(Error::UnexpectedMessageType),
             _ => return Err(Error::UnsupportedOperation),
         };
         decoded.validate()?;
@@ -232,6 +380,11 @@ impl Message {
             Self::ServerVersion(version) if version.ver != VERSION_512 => Err(Error::UnsupportedVersion),
             Self::ClientHello(hello) if !key_id_valid(&hello.key_id) || !region_valid(&hello.region) => Err(Error::InvalidField),
             Self::ServerHello(hello) if !key_id_valid(&hello.key_id) => Err(Error::InvalidField),
+            Self::ClientKeyChange(change) | Self::ServerKeyChange(change) => {
+                decode_public_key(&change.tpk)?;
+                if let Some(key) = change.pk.as_ref() { decode_public_key(key)?; }
+                Ok(())
+            },
             _ => Ok(()),
         }
     }
@@ -248,6 +401,8 @@ impl Message {
             Self::ServerVersion(value) => (msg_type::OOBKEY_PROCESS, body(1, value)?),
             Self::ClientHello(value) => (msg_type::OOBKEY_PROCESS, body(200, value)?),
             Self::ServerHello(value) => (msg_type::OOBKEY_PROCESS, body(201, value)?),
+            Self::ClientKeyChange(value) => (msg_type::OOBKEY_PROCESS, body(202, value)?),
+            Self::ServerKeyChange(value) => (msg_type::OOBKEY_PROCESS, body(203, value)?),
             Self::ClientHandshakeFinished(value) => (msg_type::OOBKEY_PROCESS, body(204, value)?),
         };
         if data.len() > MAX_BODY_BYTES { return Err(Error::BodyTooLarge); }
@@ -319,6 +474,40 @@ mod tests {
             assert_eq!(derive_account_id(&account, &salt), Err(Error::InvalidField));
         }
     }
+
+    #[test]
+    fn hkdf_and_timestamp_proofs_match_independent_python_vectors() {
+        let client = OpaqueBytes::new([17; 32]);
+        let server = OpaqueBytes::new([34; 32]);
+        let input: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let key = SessionKey::derive(&input, &client, &server).unwrap();
+        assert_eq!(hex::encode(key.as_bytes()), "c8a3176327bd2e02d402b68e5256fe5f7664989745b6a7b1352f5c0d1f8297a4");
+        let timestamp = 1_700_000_000_123;
+        let proof = key.timestamp_proof(&client, &server, timestamp, SERVER_TIMESTAMP_OFFSET).unwrap();
+        assert_eq!(hex::encode(proof.as_bytes()), "c4e220b37356bdc6c1279b100d6ab338a36572733fd011c3");
+        let finished = key.timestamp_proof(&client, &server, timestamp, CLIENT_TIMESTAMP_OFFSET).unwrap();
+        assert_eq!(hex::encode(finished.as_bytes()), "c4e220b37319ae46f60fb4201a6f0b057dde81b03adab0d7");
+        key.verify_timestamp(&client, &server, timestamp, SERVER_TIMESTAMP_OFFSET, &proof).unwrap();
+        assert!(key.verify_timestamp(&server, &client, timestamp, SERVER_TIMESTAMP_OFFSET, &proof).is_err());
+        assert!(key.verify_timestamp(&client, &server, timestamp + 1, SERVER_TIMESTAMP_OFFSET, &proof).is_err());
+        assert!(key.verify_timestamp(&client, &server, timestamp, CLIENT_TIMESTAMP_OFFSET, &proof).is_err());
+        let mut altered = *proof.as_bytes(); altered[23] ^= 1;
+        assert!(key.verify_timestamp(&client, &server, timestamp, SERVER_TIMESTAMP_OFFSET, &OpaqueBytes::new(altered)).is_err());
+        assert!(key.timestamp_proof(&client, &server, u64::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn scp_cipher_rejects_tampering_and_key_change_points_are_validated() {
+        let cipher = SessionKeys::new(SessionKey::from_bytes([9; 32]), [3; 12]);
+        let encrypted = cipher.encrypt_scp(b"authenticated synthetic SCP response").unwrap();
+        assert_eq!(cipher.decrypt_scp(&encrypted).unwrap(), b"authenticated synthetic SCP response");
+        let mut altered = encrypted; altered[0] ^= 1;
+        assert!(cipher.decrypt_scp(&altered).is_err());
+        let private = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        assert_eq!(decode_public_key(&encode_public_key(&private.public_key())).unwrap(), private.public_key());
+        assert!(decode_public_key(&OpaqueBytes::new([0; 64])).is_err());
+        assert!(!format!("{cipher:?}").contains(&STANDARD.encode([9; 32])));
+    }
     use serde_json::json;
 
     fn process(value: Value) -> ScpWrapData {
@@ -333,7 +522,7 @@ mod tests {
     fn server() -> Message {
         Message::ServerHello(ServerHello {
             id: OpaqueBytes::new([3; 32]), key_id: "synthetic-server-private-key-id".into(),
-            key_list_ver: 0, account_type: 1, salt: OpaqueBytes::new([4; 32]), ets: OpaqueBytes::new([5; 24]),
+            key_list_ver: 0, account_type: 1, salt: OpaqueBytes::new([4; 32]), ets: Some(OpaqueBytes::new([5; 24])),
         })
     }
     fn value(message: Message) -> Value { serde_json::from_slice(&message.encode().unwrap().data).unwrap() }

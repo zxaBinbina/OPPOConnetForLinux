@@ -73,18 +73,20 @@ function field(body, ptr, len, value) {const p=text(value);memory.set(body.value
 const context={Process:{platform:"windows",arch:"x64",enumerateModules:()=>[{name:"devicespace.exe",path:"C:/official/devicespace.exe",base:new Pointer(0x140000000)}]},
  Interceptor:{attach:(pointer,callbacks)=>hooks.set(pointer.value,callbacks)},send:value=>events.push(value),rpc:{exports:{}}};
 vm.createContext(context);vm.runInContext(fs.readFileSync(process.argv[1],"utf8"),context);
-assert.equal(context.rpc.exports.install(),true);assert.equal(hooks.size,5);
-const body=new Pointer(0x1000),future=new Pointer(0x2000);memory.set(future.value,body.value);memory.set(future.value+0x90,0);
-field(body,8,16,"SECRET-TOKEN");field(body,32,40,"0_001122334455");field(body,56,64,"0");field(body,80,88,Buffer.from([0x30,1,2]).toString("base64"));
+assert.equal(context.rpc.exports.install(),true);assert.equal(hooks.size,7);
+const body=new Pointer(0x1000),future=new Pointer(0x2000);memory.set(future.value,0xdead);memory.set(future.value+0x48,body.value);memory.set(future.value+0x90,0);
+field(future,0x38,0x40,"https://crypto-dsf-cn.allawntech.com/publicKey/accessToken");
+field(body,8,16,"SECRET-TOKEN");field(body,32,40,"001122334455");field(body,56,64,"0");field(body,80,88,Buffer.from([0x30,1,2]).toString("base64"));
 field(body,104,112,Buffer.from([0x30,3,4]).toString("base64"));memory.set(body.value+120,1798290000123n);
 hooks.get(0x140000000+0xaa4071).onEnter([new Pointer(0),future]);
-const event=events.find(x=>x.event==="request_shape");assert.equal(event.fields.length,6);assert.equal(event.fields[1].prefix,"0_");assert.equal(event.fields[3].der_sequence,true);
-const input="auth=SECRET-TOKEN&deviceId=0_001122334455&deviceType=0&pk=MAEC&timestamp=1798290000123";
+const event=events.find(x=>x.event==="request_shape");assert.equal(event.fields.length,6);assert.equal(event.fields[1].prefix,"none");assert.equal(event.fields[3].der_sequence,true);
+assert.equal(event.endpoint_host,"crypto-dsf-cn.allawntech.com");assert.equal(event.endpoint_path,"/publicKey/accessToken");
+const input="auth=SECRET-TOKEN&deviceId=001122334455&deviceType=0&pk=MAEC&timestamp=1798290000123";
 context.emit("signing_shape",{hook:"signing_input",...context.canonicalShape(input)});
 const raw=text(JSON.stringify({success:false,error:{code:500,message:"SECRET-TOKEN"},traceId:"PRIVATE-TRACE"}));
 hooks.get(0x140000000+0xa7b4a0).onEnter([new Pointer(0),raw,new Pointer(Buffer.byteLength(memory.get(raw.value)))]);
 assert.equal(events.find(x=>x.event==="response_shape").error_code,500);
-for(const value of ["SECRET-TOKEN","0_001122334455","PRIVATE-TRACE"]){assert.equal(JSON.stringify(events).includes(value),false);}
+for(const value of ["SECRET-TOKEN","001122334455","PRIVATE-TRACE"]){assert.equal(JSON.stringify(events).includes(value),false);}
 process.stdout.write(JSON.stringify({samples:events.length,raw_values_saved:false}));
 '''
         result = subprocess.run(["node", "-e", script, str(agent)], capture_output=True, text=True)

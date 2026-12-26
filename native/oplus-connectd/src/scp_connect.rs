@@ -1,0 +1,335 @@
+//! Outbound SCP transport shared by manual pairing and same-account OOB dialing.
+use std::{sync::Arc, time::Duration};
+use prost::Message;
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream};
+use tracing::info;
+use crate::{account, oob_client, paths, scp, store, trustring, ukey2, SharedKsc, SharedStore};
+
+pub(crate) enum OutboundAuthentication {
+    Manual,
+    SameAccount { credentials: Arc<trustring::Provisioned>, session: serde_json::Value },
+}
+enum Cipher {
+    Ukey2(ukey2::Ukey2SessionKeys),
+    Oob(oob_client::Negotiated),
+}
+impl Cipher {
+    fn encrypt_scp(&self, plaintext: &[u8], server: bool) -> anyhow::Result<Vec<u8>> {
+        match self { Self::Ukey2(keys) => keys.encrypt_scp(plaintext, server), Self::Oob(keys) => Ok(keys.cipher.encrypt_scp(plaintext)?) }
+    }
+    fn decrypt_scp(&self, ciphertext: &[u8]) -> anyhow::Result<(Vec<u8>, &'static str)> {
+        match self { Self::Ukey2(keys) => keys.decrypt_scp(ciphertext), Self::Oob(keys) => Ok((keys.cipher.decrypt_scp(ciphertext)?, "oobkey")) }
+    }
+}
+
+/// Read a single SCP frame from a TCP stream (with a configurable timeout).
+pub(crate) async fn read_one_scp_frame_timeout(
+    stream: &mut TcpStream,
+    rx_buf: &mut Vec<u8>,
+    timeout_secs: u64,
+) -> anyhow::Result<scp::ScpFrame> {
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some((frame, consumed)) = scp::ScpFrame::parse(rx_buf) {
+            rx_buf.drain(..consumed);
+            return Ok(frame);
+        }
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            stream.read(&mut tmp),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("SCP client read timeout"))??;
+        if n == 0 {
+            anyhow::bail!("SCP peer closed connection");
+        }
+        rx_buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+pub(crate) async fn read_one_scp_frame(stream: &mut TcpStream, rx_buf: &mut Vec<u8>) -> anyhow::Result<scp::ScpFrame> {
+    read_one_scp_frame_timeout(stream, rx_buf, 10).await
+}
+
+/// Outbound PC -> Phone SCP auto-reconnect (`<phone_ip>:10152`) matching `O+Connect Service`'s
+/// `open_senseless_connection` + `"reconnect interact hello"`.
+pub(crate) async fn connect_to_phone_scp(
+    phone_ip: &str,
+    scp_port: u16,
+    pc_name: &str,
+    dev: &store::PairedDevice,
+    shared_ksc: SharedKsc,
+    device_store: SharedStore,
+    authentication: OutboundAuthentication,
+) -> anyhow::Result<()> {
+    let automatic = matches!(&authentication, OutboundAuthentication::SameAccount { .. });
+    if let OutboundAuthentication::SameAccount { credentials, session } = &authentication {
+        oob_client::Material::from_provisioned(credentials)?;
+        if account::read_session().as_ref() != Some(session) { anyhow::bail!("Account changed before silent SCP connection"); }
+    }
+    let addr = format!("{phone_ip}:{scp_port}");
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        TcpStream::connect(&addr),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("TCP connect timeout to {addr}"))??;
+    info!("SCP Manual: TCP connected to phone {addr}");
+
+    // AgentClient::get_agent_address("com.heytap.accessory", "active_connection")
+    // = last 4 bytes of SHA-256 = 0x7b08ad12 (required by phone's SCP server to route to active_connection).
+    let session_id: u32 = 0x7b08_ad12;
+    let seq_id: i32 = rand::random();
+    let mut rx_buf = Vec::with_capacity(4096);
+
+    // 1. Client HELLO (b0=0x40, b1=0x30 [isServer=0], flags=0x0002)
+    let hello = scp::ScpHelloData {
+        seq_id,
+        channel_name: "active_connection".to_string(),
+        package_name: "com.heytap.accessory".to_string(),
+        field4: String::new(),
+        field5: r#"{"ptcVersion":"171010015","opMultiConnectSupported":true}"#.to_string(),
+    };
+    let hello_wrap = scp::ScpWrapData {
+        msg_type: scp::msg_type::HELLO,
+        data: hello.encode_to_vec(),
+    };
+    let hello_frame = scp::ScpFrame {
+        b0: 0x40,
+        b1: 0x30,
+        flags_or_type: 0x0002,
+        reserved: 0,
+        session_id,
+        payload: hello_wrap.encode_to_vec(),
+    };
+    stream.write_all(&hello_frame.encode()).await?;
+    let f_hello = read_one_scp_frame(&mut stream, &mut rx_buf).await?;
+    let w_hello = scp::ScpWrapData::decode(f_hello.payload.as_slice())?;
+    info!("SCP Manual: <- Server HELLO msg_type={}", w_hello.msg_type);
+    if w_hello.msg_type != scp::msg_type::HELLO {
+        anyhow::bail!("Expected Server HELLO (0), got {}", w_hello.msg_type);
+    }
+
+    // 2. Client SYNC (key_type=1 UKEY2, device_type=11 Mac, active_trigger_mode=1, link_type=1)
+    // When dialing over USB ADB loopback (`127.0.0.1`), pass `custom_data = ScpCustomPort { port: 46890 }`
+    // (a port outside ColorOS's `le/a.c` `[46888, 47888, 48888]` pool, which otherwise resets back to 46888)
+    // so the phone's OAF DataTrans dials `127.0.0.1:46890` (`adb reverse`'d straight to our PC).
+    let custom_data = if phone_ip == "127.0.0.1" {
+        scp::ScpCustomPort { port: 46890 }.encode_to_vec()
+    } else {
+        vec![]
+    };
+    let sync = scp::ScpSyncData {
+        device_name: pc_name.to_string(),
+        key_type: if automatic { scp::key_type::OOBKEY } else { scp::key_type::UKEY2 },
+        custom_data: if automatic { scp::ScpCustomPort { port:46888 }.encode_to_vec() } else { custom_data },
+        device_type: if automatic { 6 } else { 11 },
+        active_trigger_mode: if automatic { 0 } else { 1 },
+        model_id: "93CA67".to_string(),
+        link_type: 1,
+        open_connection_mode: if automatic { 0 } else { std::env::var("OPLUS_OPEN_CONN_MODE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0) },
+    };
+    let sync_wrap = scp::ScpWrapData {
+        msg_type: scp::msg_type::SYNC,
+        data: sync.encode_to_vec(),
+    };
+    let sync_frame = scp::ScpFrame {
+        b0: 0x40,
+        b1: 0x30,
+        flags_or_type: 0,
+        reserved: 0,
+        session_id,
+        payload: sync_wrap.encode_to_vec(),
+    };
+    stream.write_all(&sync_frame.encode()).await?;
+    let f_sync = read_one_scp_frame(&mut stream, &mut rx_buf).await?;
+    let w_sync = scp::ScpWrapData::decode(f_sync.payload.as_slice())?;
+    info!("SCP Manual: <- Server SYNC msg_type={}", w_sync.msg_type);
+    if w_sync.msg_type != scp::msg_type::SYNC {
+        anyhow::bail!("Expected Server SYNC (1), got {}", w_sync.msg_type);
+    }
+
+    let keys = if let OutboundAuthentication::SameAccount { credentials, session } = &authentication {
+        let selected = scp::ScpSyncData::decode(w_sync.data.as_slice())?;
+        if !matches!(selected.key_type, scp::key_type::OOBKEY | scp::key_type::BOTH) {
+            anyhow::bail!("Phone does not support silent OOB authentication");
+        }
+        let account = session["user"]["ssoId"].as_str().ok_or_else(|| anyhow::anyhow!("Missing account identity"))?;
+        let scope = account::identity_scope().ok_or_else(|| anyhow::anyhow!("Account scope unavailable"))?;
+        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis().try_into()?;
+        let mut client = oob_client::Client::new(oob_client::Material::from_provisioned(credentials)?, account, "CN", timestamp)?;
+        let mut outgoing = client.begin()?;
+        let mut completed = None;
+        for _ in 0..4 {
+            let frame = scp::ScpFrame { b0:0x40, b1:0x30, flags_or_type:0, reserved:0,
+                session_id, payload:outgoing.encode_to_vec() };
+            stream.write_all(&frame.encode()).await?;
+            let reply = read_one_scp_frame(&mut stream, &mut rx_buf).await?;
+            if reply.session_id != session_id || reply.b0 != 0x40 || reply.b1 & 0x0b != 0 {
+                anyhow::bail!("Invalid silent SCP handshake frame");
+            }
+            let message = scp::ScpWrapData::decode(reply.payload.as_slice())?;
+            if account::read_session().as_ref() != Some(session) { anyhow::bail!("Account changed during silent SCP handshake"); }
+            if message.msg_type == scp::msg_type::OOBKEY_FINISHED {
+                completed = Some(client.finish(&message, &scope)?);
+                break;
+            }
+            outgoing = match client.handle(&message, &scope) {
+                Ok(message) => message,
+                Err(crate::oobkey::Error::UnknownPeerKey) => { trustring::request_refresh(); anyhow::bail!("TrustRing refresh required for silent peer"); },
+                Err(error) => return Err(error.into()),
+            };
+        }
+        Cipher::Oob(completed.ok_or_else(|| anyhow::anyhow!("Silent OOB handshake did not finish"))?)
+    } else {
+    // 3. UKEY2 ClientInit
+    let (ukey_cli, raw_client_init) = ukey2::Ukey2Client::start()?;
+    let uinit_wrap = scp::ScpWrapData {
+        msg_type: scp::msg_type::UKEY2_INIT,
+        data: raw_client_init,
+    };
+    let uinit_frame = scp::ScpFrame {
+        b0: 0x40,
+        b1: 0x30,
+        flags_or_type: 0,
+        reserved: 0,
+        session_id,
+        payload: uinit_wrap.encode_to_vec(),
+    };
+    stream.write_all(&uinit_frame.encode()).await?;
+    let f_sinit = read_one_scp_frame(&mut stream, &mut rx_buf).await?;
+    let w_sinit = scp::ScpWrapData::decode(f_sinit.payload.as_slice())?;
+    if w_sinit.msg_type != scp::msg_type::UKEY2_INIT {
+        anyhow::bail!("Expected Server UKEY2_INIT (3), got {}", w_sinit.msg_type);
+    }
+
+    // 4. UKEY2 ClientFinished
+    let (raw_client_finished, keys) = ukey_cli.handle_server_init(&w_sinit.data)?;
+    let ufin_wrap = scp::ScpWrapData {
+        msg_type: scp::msg_type::UKEY2_FINISHED,
+        data: raw_client_finished,
+    };
+    let ufin_frame = scp::ScpFrame {
+        b0: 0x40,
+        b1: 0x30,
+        flags_or_type: 0,
+        reserved: 0,
+        session_id,
+        payload: ufin_wrap.encode_to_vec(),
+    };
+    stream.write_all(&ufin_frame.encode()).await?;
+    let f_sfin = read_one_scp_frame(&mut stream, &mut rx_buf).await?;
+    let w_sfin = scp::ScpWrapData::decode(f_sfin.payload.as_slice())?;
+    info!("SCP Manual: <- Server UKEY2_FINISHED msg_type={}", w_sfin.msg_type);
+    Cipher::Ukey2(keys)
+    };
+
+    // 5. Encrypted Client SYNC_SECURE (reusing our saved KSC + alias, or generating fresh if empty)
+    let ksc_bytes = hex::decode(&dev.ksc_hex).ok().filter(|bytes| bytes.len() == 16).unwrap_or_else(|| {
+        let mut b = vec![0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut b);
+        b
+    });
+    let ksc_alias_bytes = hex::decode(&dev.ksc_alias_hex).ok().filter(|bytes| bytes.len() == 6).unwrap_or_else(|| {
+        let mut b = vec![0u8; 6];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut b);
+        b
+    });
+    let sec_req = scp::ScpSyncSecure {
+        device_id: paths::device_id().to_string(),
+        ksc: ksc_bytes.clone(),
+        ksc_alias: ksc_alias_bytes.clone(),
+    };
+    let sec_wrap = scp::ScpWrapData {
+        msg_type: scp::msg_type::SYNC_SECURE,
+        data: sec_req.encode_to_vec(),
+    };
+    let sec_ct = keys.encrypt_scp(&sec_wrap.encode_to_vec(), false)?;
+    let sec_frame = scp::ScpFrame {
+        b0: 0x40,
+        b1: 0x38, // enc=1, isServer=0
+        flags_or_type: 0,
+        reserved: 0,
+        session_id,
+        payload: sec_ct,
+    };
+    stream.write_all(&sec_frame.encode()).await?;
+    let f_sec = read_one_scp_frame(&mut stream, &mut rx_buf).await?;
+    if (f_sec.b1 & 0x08) == 0 {
+        if let Ok(w) = scp::ScpWrapData::decode(f_sec.payload.as_slice()) {
+            if w.msg_type == scp::msg_type::DISCONNECT {
+                let d = scp::ScpDisconnectData::decode(w.data.as_slice()).ok();
+                anyhow::bail!("Phone disconnected during SYNC_SECURE: {d:?}");
+            }
+        }
+        anyhow::bail!("Expected encrypted Server SYNC_SECURE, got b1=0x{:02x}", f_sec.b1);
+    }
+    let (pt_sec, _) = keys.decrypt_scp(&f_sec.payload)?;
+    let w_sec = scp::ScpWrapData::decode(pt_sec.as_slice())?;
+    if automatic && w_sec.msg_type != scp::msg_type::SYNC_SECURE { anyhow::bail!("Invalid silent secure-sync message"); }
+    if let Ok(phone_sec) = scp::ScpSyncSecure::decode(w_sec.data.as_slice()) {
+        if let OutboundAuthentication::SameAccount { session, .. } = &authentication {
+            if account::read_session().as_ref() != Some(session) || !phone_sec.device_id.eq_ignore_ascii_case(&dev.device_id)
+                || phone_sec.ksc.len() != 16 || phone_sec.ksc_alias.len() != 6 {
+                anyhow::bail!("Silent secure-sync identity or key binding failed");
+            }
+            if let Cipher::Oob(negotiated) = &keys { negotiated.commit_cache()?; }
+            account::record_peer_authenticated(session, &phone_sec.device_id);
+        }
+        info!(
+            "SCP Manual: <- Server SYNC_SECURE device_id={:?} ksc={}B alias={}",
+            phone_sec.device_id,
+            phone_sec.ksc.len(),
+            hex::encode(&phone_sec.ksc_alias)
+        );
+        if !phone_sec.ksc.is_empty() {
+            *shared_ksc.write().await = Some(phone_sec.ksc.clone());
+            let mut st = device_store.write().await;
+            let mut updated = dev.clone();
+            updated.device_id = phone_sec.device_id.to_uppercase();
+            updated.ksc_hex = hex::encode(&phone_sec.ksc);
+            updated.ksc_alias_hex = hex::encode(&phone_sec.ksc_alias);
+            let _ = st.upsert(updated);
+        }
+    } else if automatic { anyhow::bail!("Invalid silent secure-sync body"); }
+
+    // 6. Encrypted INTERACT: "interact hello" (b1=0x39: enc=1, struct=1, isServer=0)
+    let interact_ct = keys.encrypt_scp(if automatic { b"reconnect interact hello" } else { b"interact hello" }, false)?;
+    let interact_frame = scp::ScpFrame {
+        b0: 0x40,
+        b1: 0x39,
+        flags_or_type: 0,
+        reserved: 0,
+        session_id,
+        payload: interact_ct,
+    };
+    stream.write_all(&interact_frame.encode()).await?;
+    info!("SCP Manual: -> TX 'interact hello'");
+
+    let f_act = read_one_scp_frame_timeout(&mut stream, &mut rx_buf, 25).await?;
+    if (f_act.b1 & 0x08) != 0 {
+        let (pt_act, _) = keys.decrypt_scp(&f_act.payload)?;
+        let txt = String::from_utf8_lossy(&pt_act);
+        info!("SCP Manual: <- Server INTERACT reply: {:?}", txt);
+        if txt.contains("accept") {
+            info!("SCP request accepted by phone; waiting for authenticated OAF connection");
+            // Keep SCP socket briefly open while phone dials our OAF DataTrans :46888
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            return Ok(());
+        } else {
+            if automatic { anyhow::bail!("Phone rejected silent connection interaction"); }
+            anyhow::bail!("Phone rejected auto-reconnect interact: {:?}", txt);
+        }
+    } else if let Ok(w) = scp::ScpWrapData::decode(f_act.payload.as_slice()) {
+        if w.msg_type == scp::msg_type::DISCONNECT {
+            let d = scp::ScpDisconnectData::decode(w.data.as_slice()).ok();
+            anyhow::bail!("Phone disconnected after interact: {d:?}");
+        }
+    }
+    if automatic { anyhow::bail!("Silent connection interaction was not authenticated"); }
+    Ok(())
+}
+

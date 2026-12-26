@@ -89,14 +89,28 @@ pub fn identity_scope() -> Option<String> {
 }
 
 pub fn auth_ready() -> bool {
-    // Provisioning and the complete OOB transcript must be validated before
-    // outbound silent dialing is enabled. Pairing and AD cannot open this gate.
-    false
+    let Some(session) = read_session() else { return false; };
+    let instant = now();
+    let trust = crate::trustring::status_for_session(&session, instant);
+    crate::ndsf::status_for_session(&session, instant).validated && trust.validated && trust.keys_synced
 }
 
-pub fn peer_authenticated(_device_id: &str) -> bool {
-    // No peer is authenticated by the still-unrecovered OOB adapter.
-    false
+fn authenticated_peers() -> &'static std::sync::Mutex<std::collections::HashMap<String, [u8;32]>> {
+    static PEERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, [u8;32]>>> = std::sync::OnceLock::new();
+    PEERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+pub(crate) fn record_peer_authenticated(session: &Value, device_id: &str) {
+    if read_session().as_ref() != Some(session) || device_id.len() != 12 || !device_id.bytes().all(|b|b.is_ascii_hexdigit()) { return; }
+    let binding = Sha256::digest(session.to_string().as_bytes()).into();
+    let mut peers = authenticated_peers().lock().unwrap_or_else(|e|e.into_inner());
+    peers.retain(|_,value| *value == binding);
+    if peers.len() >= 256 { peers.clear(); }
+    peers.insert(device_id.to_ascii_uppercase(), binding);
+}
+pub fn peer_authenticated(device_id: &str) -> bool {
+    let Some(session) = read_session() else { return false; };
+    let binding: [u8;32] = Sha256::digest(session.to_string().as_bytes()).into();
+    authenticated_peers().lock().unwrap_or_else(|e|e.into_inner()).get(&device_id.to_ascii_uppercase()) == Some(&binding)
 }
 
 fn now() -> f64 {
@@ -120,6 +134,7 @@ pub fn sync() -> std::io::Result<()> {
         let trust = crate::trustring::status_for_session(&session, instant);
         state.trust_ring_validated = trust.validated;
         state.trust_ring_keys_synced = trust.keys_synced;
+        state.same_account_auth_ready = trust.validated && trust.keys_synced;
         state.auth_status = trust.phase;
     }
     let path = crate::paths::runtime_file("oplus-connectd-account.json");

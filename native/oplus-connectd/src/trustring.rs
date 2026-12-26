@@ -63,6 +63,8 @@ impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("Identity { redacted }") }
 }
 impl Identity {
+    /// The cloud request uses the bare PDID; OOB uses the namespaced key ID.
+    pub fn key_id(&self) -> String { format!("0_{}", self.device_id) }
     pub fn generate(device_id: &str) -> Result<Self, Error> {
         text(device_id, 256)?;
         Ok(Self { key: SigningKey::random(&mut OsRng), device_id: device_id.to_string() })
@@ -77,6 +79,11 @@ impl Identity {
     pub fn public_key(&self) -> Result<String, Error> {
         let der = self.key.verifying_key().to_public_key_der().map_err(|_| Error::InvalidKey)?;
         Ok(STANDARD.encode(der.as_bytes()))
+    }
+    pub fn verification_key(&self) -> PublicKey { PublicKey::from(self.key.verifying_key()) }
+    pub fn sign(&self, input: &[u8]) -> Vec<u8> {
+        let signature: Signature = self.key.sign(input);
+        signature.to_der().as_bytes().to_vec()
     }
     pub fn join_request(&self, auth: &str, timestamp: i64) -> Result<JoinRequest, Error> {
         text(auth, 16 * 1024)?;
@@ -203,7 +210,9 @@ fn verify_registration(body: &[u8], identity: &Identity, owner: &str, certificat
     let data: JoinData = reply(body)?;
     let version = version(&data.version)?;
     let pk = identity.public_key()?;
-    certificates.verify(&canonical(&[("keyId", &identity.device_id), ("pk", &pk),
+    // 0x140ac13cc receives a bare PDID, then formats "0_{}" before
+    // verifying the service signature. Its input argument is not the key ID.
+    certificates.verify(&canonical(&[("keyId", &identity.key_id()), ("pk", &pk),
         ("version", &data.version), ("ownerId", owner)]), &data.sign)?;
     Ok(Registration { version, signature: data.sign })
 }
@@ -297,7 +306,11 @@ impl Client {
     }
     pub async fn join(&self, identity: &Identity, auth: &str, owner: &str, timestamp: i64, certificates: &Certificates) -> Result<Registration, Error> {
         let request = identity.join_request(auth, timestamp)?;
-        let raw = self.post("/publicKey/accessToken", &request, &[]).await?;
+        // The shared official builder (0x140a91ed5) supplies these two
+        // headers for registration as well as the query-specific path.
+        let oipc = Oipc::new(certificates)?;
+        let raw = self.post("/publicKey/accessToken", &request,
+            &[("deviceId", &identity.device_id), ("cipherInfo", oipc.cipher_info())]).await?;
         verify_registration(&raw, identity, owner, certificates)
     }
     pub async fn pull(&self, device_id: &str, auth: &str, owner: &str, timestamp: i64, certificates: &Certificates) -> Result<Ring, Error> {
@@ -327,7 +340,7 @@ fn read_identity(path: &std::path::Path, scope: &str, device_id: &str) -> Result
     if raw.len() > 8192 { return Err(Error::Storage); }
     let stored: StoredIdentity = serde_json::from_slice(&raw).map_err(|_| Error::Storage)?;
     if stored.version != 1 || stored.scope != scope
-        || (stored.device_id != device_id && device_id.strip_prefix("0_") != Some(stored.device_id.as_str())) {
+        || (stored.device_id != device_id && stored.device_id.strip_prefix("0_") != Some(device_id)) {
         return Err(Error::Storage);
     }
     let private = STANDARD.decode(&stored.private_key).map_err(|_| Error::Storage)?;
@@ -379,14 +392,21 @@ fn binding(session: &serde_json::Value, now_ms: u64) -> Result<Binding, Error> {
     let fingerprint = Sha256::digest(serde_json::json!([&scope, token, expires as u64]).to_string().as_bytes()).into();
     Ok(Binding { fingerprint, scope, expires_ms: expires as u64, owner })
 }
-pub struct Provisioned { pub identity: Identity, pub ring: Ring, pub registered: bool }
+pub struct Provisioned {
+    pub identity: Identity,
+    pub ring: Ring,
+    pub registered: bool,
+    pub registration: Option<Registration>,
+    pub certificates: Certificates,
+}
 impl fmt::Debug for Provisioned {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.ring.fmt(f) }
 }
 pub async fn provision(session: &serde_json::Value) -> Result<Provisioned, Error> {
     let bound = binding(session, now_ms())?;
-    // NDSF's PC identifier is 0_<PDID>; OAF/LanSdp continue using the 12-digit PDID.
-    let device_id = format!("0_{}", crate::paths::device_id());
+    // The official runtime uses the bare 12-byte PDID for registration and its
+    // verification input. The 0_ namespace belongs only to the OOB key ID.
+    let device_id = crate::paths::device_id().to_string();
     let identity = load_identity(&crate::paths::config_dir().join(format!("trust-identity-{}.json", bound.scope)),
         &bound.scope, &device_id)?;
     let client = Client::new()?;
@@ -399,9 +419,9 @@ pub async fn provision(session: &serde_json::Value) -> Result<Provisioned, Error
     let ring = client.pull(&identity.device_id, auth, &bound.owner, now_ms() as i64, &certificates).await?;
     if crate::account::read_session().as_ref() != Some(session) { return Err(Error::SessionChanged); }
     let local_key = PublicKey::from(identity.key.verifying_key());
-    let registered = ring.keys.iter().any(|key| key.key_id == identity.device_id && key.public_key == local_key)
-        && !registration.as_ref().is_ok_and(|joined| joined.version > ring.version);
-    Ok(Provisioned { identity, ring, registered })
+    let registered = registration.as_ref().is_ok_and(|joined| joined.version <= ring.version)
+        || ring.keys.iter().any(|key| key.key_id == identity.key_id() && key.public_key == local_key);
+    Ok(Provisioned { identity, ring, registered, registration: registration.ok(), certificates })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,6 +456,11 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
         .and_then(|time| u64::try_from(time.as_millis()).ok()).unwrap_or(0)
 }
+fn refresh_requested() -> &'static std::sync::atomic::AtomicBool {
+    static REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    &REQUESTED
+}
+pub fn request_refresh() { refresh_requested().store(true, std::sync::atomic::Ordering::Release); }
 pub fn spawn_worker() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static STARTED: AtomicBool = AtomicBool::new(false);
@@ -444,6 +469,10 @@ pub fn spawn_worker() {
         let mut retry: Option<([u8; 32], u64)> = None;
         let mut failures = 0u32;
         loop {
+            if refresh_requested().swap(false, Ordering::AcqRel) {
+                retry = None;
+                *state().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             let session = crate::account::read_session().unwrap_or(serde_json::Value::Null);
             let instant = now_ms();
             if let Ok(bound) = binding(&session, instant) {
@@ -567,7 +596,7 @@ mod tests {
         let identity = Identity::generate("synthetic-device").unwrap();
         let owner = owner_id("synthetic-account").unwrap();
         let pk = identity.public_key().unwrap();
-        let signature = sign(&signer, &[("keyId", &identity.device_id), ("pk", &pk),
+        let signature = sign(&signer, &[("keyId", &identity.key_id()), ("pk", &pk),
             ("ownerId", &owner), ("version", "17")]);
         let body = serde_json::to_vec(&json!({"success":true,"data":{"version":"17","sign":signature}})).unwrap();
         assert_eq!(verify_registration(&body, &identity, &owner, &certificates).unwrap().version, 17);

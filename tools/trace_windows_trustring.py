@@ -13,9 +13,9 @@ import time
 from trace_windows_seamless import PROCESS_NAME, PROFILE_SHA256, profile_matches
 
 EVENTS = {"hook_installed", "hook_install_failed", "request_shape", "signing_shape",
-          "signing_result", "response_shape", "verification_shape", "read_failed"}
+          "signing_result", "response_shape", "verification_shape", "context_shape", "read_failed"}
 HOOKS = {"public_key_request", "key_list_request", "signing_input", "signing_output",
-         "common_response", "registration_verification"}
+         "common_response", "registration_verification", "context_domain", "context_brand"}
 FIELDS = {"auth", "deviceId", "deviceType", "pk", "timestamp", "sign", "keyId", "ownerId", "version", "list"}
 
 
@@ -24,11 +24,21 @@ def safe_event(event):
     if not isinstance(event, dict) or event.get("event") not in EVENTS or event.get("hook") not in HOOKS:
         return None
     result = {"event": event["event"], "hook": event["hook"]}
+    domains = {"pcassistant-account-gl.oppo.com", "pcassistant-account-cn.oppo.com",
+               "pcassistant-opacc-gl.oppo.com", "crypto-dsf-cn.allawntech.com", "crypto-dsf-cn.allawnos.com"}
+    for key in ("endpoint_host", "domain"):
+        if event.get(key) in domains:
+            result[key] = event[key]
+    if event.get("endpoint_path") in {"/publicKey/accessToken", "/keyList/accessToken"}:
+        result["endpoint_path"] = event["endpoint_path"]
+    if event.get("brand") in {"Heytap", "OPPO", "OnePlus", "Realme"}:
+        result["brand"] = event["brand"]
     for key in ("sequence", "poll_state", "private_bytes", "input_bytes", "unknown_fields", "signature_bytes", "error_code"):
         value = event.get(key)
         if type(value) is int and -(2**31) <= value <= 2**31 - 1:
             result[key] = value
-    for key in ("success", "has_success", "der_sequence", "has_version", "has_sign"):
+    for key in ("success", "has_success", "der_sequence", "has_version", "has_sign",
+                "signing_matches_body", "signature_matches_signer"):
         if type(event.get(key)) is bool:
             result[key] = event[key]
     if event.get("data_kind") in {"string", "object", "null", "undefined", "number", "boolean"}:

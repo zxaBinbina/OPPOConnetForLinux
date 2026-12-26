@@ -4,10 +4,13 @@
 // Never send account strings, private/public key bytes or signature values.
 let installed = false;
 let sequence = 0;
+let pendingSignatures = [];
 const MAX_STRING = 65536;
 const MAX_EVENTS = 1000;
 const KNOWN = new Set(["auth", "deviceId", "deviceType", "pk", "timestamp", "sign",
     "keyId", "ownerId", "version", "list"]);
+const DOMAINS = new Set(["pcassistant-account-gl.oppo.com", "pcassistant-account-cn.oppo.com",
+    "pcassistant-opacc-gl.oppo.com", "crypto-dsf-cn.allawntech.com", "crypto-dsf-cn.allawnos.com"]);
 
 function emit(event, details) {
     if (sequence >= MAX_EVENTS) return;
@@ -92,17 +95,41 @@ function attach(module, name, rva, callbacks) {
 function requestHook(kind, join) {
     return {onEnter(args) {
         try {
-            const future = args[1], body = future.readPointer();
+            // Rust's request future starts with the HTTP client/header state.
+            // The request DTO reference is the qword at +0x48 in both polls.
+            const future = args[1], body = future.add(0x48).readPointer();
             const fields = [];
+            const values = new Map();
             const specs = join ? [["auth", 8, 16], ["deviceId", 32, 40], ["deviceType", 56, 64],
                 ["pk", 80, 88], ["sign", 104, 112]] : [["auth", 8, 16]];
             for (const [name, ptrOffset, lenOffset] of specs) {
                 const count = length(body.add(lenOffset));
-                fields.push(shape(name, str(body.add(ptrOffset).readPointer(), count), count));
+                const value = str(body.add(ptrOffset).readPointer(), count);
+                values.set(name, value);
+                fields.push(shape(name, value, count));
             }
             const timestamp = body.add(join ? 120 : 24).readS64().toString();
             fields.push(shape("timestamp", timestamp, timestamp.length));
-            emit("request_shape", {hook: kind, poll_state: future.add(0x90).readU8(), fields: fields});
+            values.set("timestamp", timestamp);
+            const result = {hook: kind, poll_state: future.add(0x90).readU8(), fields: fields};
+            try {
+                const url = str(future.add(0x38).readPointer(), length(future.add(0x40)));
+                const match = /^https:\/\/([a-z0-9.-]+)(\/[A-Za-z/]+)$/.exec(url);
+                if (match && DOMAINS.has(match[1])) result.endpoint_host = match[1];
+                if (match && ["/publicKey/accessToken", "/keyList/accessToken"].includes(match[2])) result.endpoint_path = match[2];
+            } catch (_) { }
+            if (join) {
+                const candidate = [...pendingSignatures].reverse().find(item => item.fields.get("deviceId") === values.get("deviceId"));
+                if (candidate) {
+                    result.signing_matches_body = ["auth", "deviceId", "deviceType", "pk", "timestamp"]
+                        .every(name => candidate.fields.get(name) === values.get(name));
+                    const raw = decodedBase64(values.get("sign"));
+                    result.signature_matches_signer = raw !== null && candidate.signature !== undefined
+                        && raw.length === candidate.signature.length
+                        && raw.every((byte, index) => byte === candidate.signature[index]);
+                }
+            }
+            emit("request_shape", result);
         } catch (_) { emit("read_failed", {hook: kind}); }
     }};
 }
@@ -123,6 +150,9 @@ rpc.exports = {
                 this.output = args[0];
                 try {
                     const input = rustString(args[2]);
+                    this.signing = {fields: new Map(input.text.split("&").map(part => {
+                        const index = part.indexOf("="); return [part.slice(0, index), part.slice(index + 1)];
+                    }))};
                     // Inspect only the private buffer length, never its contents.
                     emit("signing_shape", {hook: "signing_input", private_bytes: length(args[1].add(16)),
                         input_bytes: input.bytes, ...canonicalShape(input.text)});
@@ -135,6 +165,12 @@ rpc.exports = {
                     if (ok) {
                         result.signature_bytes = length(this.output.add(24));
                         result.der_sequence = this.output.add(16).readPointer().readU8() === 0x30;
+                        if (this.signing && this.signing.fields.has("deviceId") && result.signature_bytes <= 144) {
+                            this.signing.signature = Array.from(new Uint8Array(this.output.add(16).readPointer()
+                                .readByteArray(result.signature_bytes)));
+                            pendingSignatures.push(this.signing);
+                            if (pendingSignatures.length > 8) pendingSignatures.shift();
+                        }
                     }
                     emit("signing_result", result);
                 } catch (_) { emit("read_failed", {hook: "signing_output"}); }
@@ -162,6 +198,21 @@ rpc.exports = {
                     fields: [shape("keyId", str(device, bytes), bytes), shape("pk", str(args[2], Number(args[3].toString())), Number(args[3].toString()))]});
             } catch (_) { emit("read_failed", {hook: "registration_verification"}); }
         }});
+        for (const [name, rva, kind] of [["context_domain", 0xad68fa, "domain"], ["context_brand", 0xad7377, "brand"]]) {
+            count += attach(module, name, rva, {
+                onEnter(args) { this.output = args[0]; },
+                onLeave() {
+                    try {
+                        if (!success(this.output)) return;
+                        const value = rustString(this.output.add(8)).text;
+                        const result = {hook: name};
+                        if (kind === "domain" && DOMAINS.has(value)) result.domain = value;
+                        if (kind === "brand" && ["Heytap", "OPPO", "OnePlus", "Realme"].includes(value)) result.brand = value;
+                        emit("context_shape", result);
+                    } catch (_) { emit("read_failed", {hook: name}); }
+                }
+            });
+        }
         installed = count > 0;
         return installed;
     }
