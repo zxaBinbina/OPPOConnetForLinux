@@ -16,6 +16,7 @@ pub struct AccountState {
     pub country: String,
     pub same_account_auth_ready: bool,
     pub account_digest: String,
+    pub ndsf_auth_validated: bool,
     pub auth_status: &'static str,
 }
 
@@ -31,8 +32,19 @@ fn state_from_session(session: &Value, now: f64) -> AccountState {
         country: if logged_in { session.get("countryCode").and_then(Value::as_str).unwrap_or("").to_string() } else { String::new() },
         same_account_auth_ready: false,
         account_digest: digest,
-        auth_status: if logged_in { "trust_ring_pending" } else { "signed_out" },
+        ndsf_auth_validated: false,
+        auth_status: if logged_in { "ndsf_pending" } else { "signed_out" },
     }
+}
+
+fn state_with_ndsf_status(session: &Value, now: f64, ndsf: crate::ndsf::AuthStatus) -> AccountState {
+    let mut state = state_from_session(session, now);
+    state.ndsf_auth_validated = state.logged_in && state.has_identity && ndsf.validated
+        && ndsf.phase == crate::ndsf::Phase::Validated;
+    if state.logged_in {
+        state.auth_status = if state.has_identity { ndsf.phase.status() } else { "ndsf_invalid_session" };
+    }
+    state
 }
 
 /// SDK 17.100.15's NDSF SHA expansion starts with ASCII `0x00` before the
@@ -96,7 +108,9 @@ pub fn read_session() -> Option<Value> {
 
 pub fn sync() -> std::io::Result<()> {
     let session = read_session().unwrap_or(Value::Null);
-    let state = state_from_session(&session, now());
+    let instant = now();
+    let ndsf = crate::ndsf::status_for_session(&session, instant);
+    let state = state_with_ndsf_status(&session, instant, ndsf);
     let path = crate::paths::runtime_file("oplus-connectd-account.json");
     let temporary = path.with_extension("tmp");
     let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true)
@@ -147,5 +161,21 @@ mod tests {
         let session = json!({"token":"secret", "expirationDate":1000,
                              "brand":"Heytap", "user":{"ssoId":"synthetic-account-id"}});
         assert!(state_from_session(&session, 1000.0).account_digest.is_empty());
+    }
+
+    #[test]
+    fn ndsf_http_validation_does_not_open_trust_ring_or_transport_gates() {
+        let session = json!({"token":"synthetic-token", "expirationDate":2000,
+            "brand":"Heytap", "countryCode":"CN", "user":{"ssoId":"synthetic-id"}});
+        let status = crate::ndsf::AuthStatus { validated: true, phase: crate::ndsf::Phase::Validated };
+        let state = state_with_ndsf_status(&session, 1000.0, status);
+        assert!(state.ndsf_auth_validated);
+        assert_eq!(state.auth_status, "ndsf_validated");
+        assert!(!state.same_account_auth_ready && !auth_ready() && !peer_authenticated("synthetic-peer"));
+        assert!(!state_with_ndsf_status(&session, 2000.0, status).ndsf_auth_validated);
+        let without_identity = json!({"token":"synthetic-token", "expirationDate":2000});
+        let state = state_with_ndsf_status(&without_identity, 1000.0, status);
+        assert!(!state.ndsf_auth_validated);
+        assert_eq!(state.auth_status, "ndsf_invalid_session");
     }
 }

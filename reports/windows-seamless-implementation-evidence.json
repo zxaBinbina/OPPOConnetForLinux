@@ -30,10 +30,41 @@
   },
   "auth_probe": {
     "oauth_profile_business_code": 200,
-    "ndsf_business_error_code": 812,
+    "initial_ndsf_business_error_code": 812,
+    "ndsf_http_status": 200,
+    "ndsf_authorization_success": true,
+    "ndsf_native_worker_validated": true,
+    "verified_profile": "Heytap/CN",
+    "request_headers": {
+      "x-dsf-domain": "pcassistant-account-gl.oppo.com",
+      "x-dsf-brand": "Heytap"
+    },
+    "timestamp_unit": "Unix milliseconds",
     "oauth_session_changed": false,
     "trust_ring_joined": false,
-    "oob_session_completed": false
+    "oob_session_completed": false,
+    "full_account_auth_ready": false
+  },
+  "trust_ring_wire": {
+    "methods_verified": true,
+    "public_key": {
+      "path": "/publicKey/accessToken",
+      "method": "POST",
+      "request_string_fields": ["auth", "deviceId", "deviceType", "pk", "sign"],
+      "request_signed_i64_fields": ["timestamp"],
+      "response_data_string_fields": ["version", "sign"]
+    },
+    "key_list": {
+      "path": "/keyList/accessToken",
+      "method": "POST",
+      "request_string_fields": ["auth"],
+      "request_signed_i64_fields": ["timestamp"],
+      "cipher_info_is_http_header": true,
+      "response_data_string_fields": ["ownerId", "version", "sign"],
+      "response_list_item_string_fields": ["key", "keyId"]
+    },
+    "pull_runs_after_join_or_save_failure": true,
+    "production_provisioning_implemented": false
   },
   "official_runtime_trace": {
     "archive": "seamless-trace-20261225-204711.zip",
@@ -84,7 +115,7 @@
     "normal_https_verification_status": 200
   },
   "validation": {
-    "native_passed": 75,
+    "native_passed": 89,
     "native_ignored": 1,
     "native_release_built": true,
     "controller_passed": 9,
@@ -94,7 +125,9 @@
     "oob_wire_tests_passed": 8,
     "oob_runtime_messages_accepted": 10,
     "oob_runtime_version_pairs_512": 2,
-    "native_release_sha256": "5adf461aa275d8b5c69ce4b8ae729ade51a891db02c810ba838350d532a3b7fa",
+    "ndsf_component_passed": 18,
+    "ndsf_native_live_validated": true,
+    "native_release_sha256": "5267e09abc10e7e28706dbb5f01beedb63bf94ca5bbaeb3b454d7c6014fc623d",
     "real_linux_backend_restarted": false
   },
   "raw_credentials_published": false
