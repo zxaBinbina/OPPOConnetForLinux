@@ -1587,6 +1587,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "libc",
  "p256",
  "prost",
  "qrcode",

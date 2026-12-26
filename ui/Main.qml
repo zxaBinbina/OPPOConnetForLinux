@@ -611,7 +611,7 @@ ApplicationWindow {
                 Column {
                     anchors.fill: parent
                     Repeater {
-                        model: [{label: "自动连接", description: "启动时尝试连接已配对的手机", key: "auto"},
+                        model: [{label: "自动连接", description: backend.autoConnectHint, key: "auto"},
                                 {label: "剪贴板同步", description: "跨设备复制和粘贴", key: "clipboard"},
                                 {label: "通知同步", description: "在电脑上查看手机通知", key: "notifications"},
                                 {label: "隐藏通知详细内容", description: "通知中只显示应用名称", key: "hide"}]

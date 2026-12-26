@@ -121,6 +121,7 @@ impl OplusBleAdvertisement {
 pub async fn run_ble_wakeup_advertiser(
     device_store: crate::SharedStore,
     is_connected: Arc<AtomicBool>,
+    policy: Arc<crate::seamless::SenselessPolicy>,
 ) {
     let ble_adv_enabled = std::env::var("OPLUS_BLE_ADV")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -143,14 +144,15 @@ pub async fn run_ble_wakeup_advertiser(
 
     loop {
         tick.tick().await;
-        let should_adv = !is_connected.load(Ordering::SeqCst) && is_auto_connect_enabled();
+        let should_adv = !is_connected.load(Ordering::SeqCst) && policy.discovery_allowed();
         let target_ad: Option<String> = if should_adv {
-            let st = device_store.read().await;
-            st.devices
-                .values()
-                .find(|d| !d.account_digest.is_empty())
-                .map(|d| d.account_digest.clone())
-                .or_else(|| st.devices.values().next().map(|_| "000000".to_string()))
+            // A peer's observed AD is not this PC's identity. Paired history can
+            // still enable an anonymous legacy wakeup beacon.
+            crate::account::local_digest().or_else(|| {
+                device_store.try_read().ok().and_then(|store| store.devices.values()
+                    .any(|device| !policy.blocked_today(&device.device_id))
+                    .then(|| "000000".to_string()))
+            })
         } else {
             None
         };
@@ -184,7 +186,7 @@ pub async fn run_ble_wakeup_advertiser(
             info!("BLE Cross-Wakeup: stopped advertising");
         }
 
-        // Register new advertisement if disconnected + paired + auto-connect enabled
+        // Register only while the user's session permits background discovery.
         if let Some(payload) = desired_payload {
             let adv = OplusBleAdvertisement {
                 payload: payload.clone(),

@@ -1,5 +1,6 @@
 mod paths;
 mod account;
+mod seamless;
 mod ble_adv;
 mod cast;
 mod cast_webrtc;
@@ -21,7 +22,7 @@ mod ukey2;
 
 use clap::Parser;
 use prost::Message;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
@@ -89,11 +90,241 @@ struct Args {
     base_url: String,
 }
 
+#[cfg(test)]
+mod seamless_integration_tests {
+    use super::*;
+
+    struct PolicyFixture {
+        directory: std::path::PathBuf,
+        policy: Arc<seamless::SenselessPolicy>,
+    }
+
+    impl PolicyFixture {
+        fn new() -> Self {
+            let directory = std::env::temp_dir().join(format!("oppo-inbound-policy-{}-{:016x}",
+                std::process::id(), rand::random::<u64>()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let policy = seamless::SenselessPolicy::from_paths(directory.join("blacklist.json"), directory.join("config.json")).unwrap();
+            policy.set_account(Some("test-domain:test-user"), false);
+            policy.set_network_online(true);
+            Self { directory, policy }
+        }
+    }
+
+    impl Drop for PolicyFixture {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.directory); }
+    }
+
+    #[test]
+    fn local_lan_packet_uses_its_identity_real_ports_and_method_specific_headers() {
+        let packet = build_lan_sdp_packet_with_digest("SENSELESS", "测试电脑\r\nAD: DEADED", "192.168.1.2",
+            Some("04810748FDFF"), 10251, 10252, "abcdef", "02810748FDFE");
+        let decoded = discovery::parse_lan_sdp_packet(&packet).unwrap();
+        assert_eq!(decoded.pdid, "02810748FDFE");
+        assert_eq!(decoded.ad.as_deref(), Some("ABCDEF"));
+        assert_eq!(decoded.dsp, Some(10251));
+        assert_eq!(decoded.csp, Some(10252));
+        assert_eq!(decoded.nsdata, None);
+        assert_eq!(packet.matches("\r\nAD:").count(), 1);
+        assert!(packet.contains("\r\nDLT: 04810748FDFF\r\n"));
+        let ack = build_lan_sdp_packet_with_digest("SENSELESS-ACK", "电脑", "192.168.1.2",
+            None, 10251, 10252, "ABCDEF", "02810748FDFE");
+        assert_eq!(discovery::parse_lan_sdp_packet(&ack).unwrap().nsdata.as_deref(), Some(""));
+        let anonymous = build_lan_sdp_packet_with_digest("ANNOUNCE", "电脑", "invalid\r\nPDID: fake",
+            Some("invalid\r\nAD: fake"), 10251, 10252, "invalid", "02810748FDFE");
+        assert_eq!(discovery::parse_lan_sdp_packet(&anonymous).unwrap().ad.as_deref(), Some("000000"));
+        assert!(!anonymous.contains("DLT:"));
+    }
+
+    #[test]
+    fn anonymous_query_can_request_identity_but_cannot_supply_conflicting_identity() {
+        let query = "QUERY * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nNS: scp.device\r\n\r\n";
+        assert!(is_anonymous_lan_query(query));
+        assert!(discovery::parse_lan_sdp_packet(query).is_none());
+        for invalid in [query.replace("scp.device", "other.device"), query.replace("\r\n\r\n", "\r\nNS: scp.device\r\n\r\n"),
+                        query.replace("\r\n\r\n", "\r\nPDID: invalid\r\n\r\n"), query.replace("QUERY", "SENSELESS"), query.replace("\r\n", "\n")] {
+            assert!(!is_anonymous_lan_query(&invalid));
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_lan_probe_collects_fragmented_utf8_and_rejects_oversize() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let receiver = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_lan_probe_packet(&mut stream).await
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let packet = "QUERY * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nNS: scp.device\r\nDN: 测试电脑\r\n\r\n";
+        let split = packet.find('测').unwrap() + 1;
+        client.write_all(&packet.as_bytes()[..split]).await.unwrap();
+        tokio::task::yield_now().await;
+        client.write_all(&packet.as_bytes()[split..]).await.unwrap();
+        assert_eq!(receiver.await.unwrap().unwrap(), packet);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let receiver = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_lan_probe_packet(&mut stream).await
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(&vec![b'X'; 4097]).await.unwrap();
+        assert!(receiver.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn tcp_lan_probe_deadline_is_not_renewed_by_trickling_bytes() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let receiver = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_lan_probe_packet(&mut stream).await
+        });
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let sender = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                tick.tick().await;
+                if client.write_all(b"X").await.is_err() { break; }
+            }
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), receiver).await.unwrap().unwrap();
+        sender.abort();
+        assert!(result.unwrap_err().to_string().contains("deadline"));
+    }
+
+    #[tokio::test]
+    async fn inbound_scp_lease_stays_held_until_disconnect_then_releases() {
+        let fixture = PolicyFixture::new();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut lease = fixture.policy.try_manual("", "127.0.0.1", seamless::Direction::Inbound).unwrap();
+        let policy = fixture.policy.clone();
+        let handler = tokio::spawn(async move {
+            tokio::select! {
+                _ = lease.cancelled() => {},
+                _ = handle_scp_client(server, "Test PC".to_string(), Arc::new(RwLock::new(None)),
+                    Arc::new(RwLock::new(store::PairedDeviceStore::default())), policy) => {},
+            }
+        });
+        let hello = scp::ScpHelloData {
+            seq_id: 10, channel_name: "test".to_string(), package_name: "test".to_string(),
+            field4: String::new(), field5: String::new(),
+        };
+        let frame = scp::ScpFrame {
+            b0: 0x40, b1: 0x30, flags_or_type: 0, reserved: 0, session_id: 1,
+            payload: scp::ScpWrapData { msg_type: scp::msg_type::HELLO, data: hello.encode_to_vec() }.encode_to_vec(),
+        };
+        client.write_all(&frame.encode()).await.unwrap();
+        let response = read_one_scp_frame(&mut client, &mut Vec::new()).await.unwrap();
+        assert_eq!(scp::ScpWrapData::decode(response.payload.as_slice()).unwrap().msg_type, scp::msg_type::HELLO);
+        assert!(matches!(fixture.policy.try_manual("", "127.0.0.1", seamless::Direction::Outbound),
+            Err(seamless::BlockReason::ConnectionInProgress)));
+        let disconnect = scp::ScpFrame {
+            payload: scp::ScpWrapData { msg_type: scp::msg_type::DISCONNECT,
+                data: scp::ScpDisconnectData { seq_id: 11, disconnect_code: 0, disconnect_reason: "test finished".to_string() }.encode_to_vec(),
+            }.encode_to_vec(),
+            ..frame
+        };
+        client.write_all(&disconnect.encode()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), handler).await.unwrap().unwrap();
+        assert!(fixture.policy.try_manual("", "127.0.0.1", seamless::Direction::Outbound).is_ok());
+    }
+
+    #[tokio::test]
+    async fn inbound_scp_unfinished_handshake_deadline_is_not_reset_by_reads() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+        let mut buffer = [0u8; 16];
+        client.write_all(b"X").await.unwrap();
+        assert_eq!(read_scp_chunk(&mut server, &mut buffer, deadline, false).await.unwrap(), 1);
+        tokio::time::sleep_until(deadline + std::time::Duration::from_millis(20)).await;
+        client.write_all(b"Y").await.unwrap();
+        assert_eq!(read_scp_chunk(&mut server, &mut buffer, deadline, false).await.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut);
+        // An accepted session switches to an idle timeout instead of retaining
+        // the expired handshake deadline, and the queued byte remains intact.
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(1),
+            read_scp_chunk(&mut server, &mut buffer, deadline, true)).await.unwrap().unwrap(), 1);
+        assert_eq!(buffer[0], b'Y');
+    }
+
+    #[tokio::test]
+    async fn oshare_ui_count_clears_immediately_after_client_disconnect() {
+        let fixture = PolicyFixture::new();
+        let clients = Arc::new(AtomicUsize::new(0));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (_events, receiver) = tokio::sync::broadcast::channel::<String>(1);
+        let (commands, mut command_receiver) = tokio::sync::broadcast::channel::<String>(1);
+        let handler = tokio::spawn(serve_oshare_bridge(server, commands, receiver, clients.clone(), fixture.policy.clone()));
+        client.write_all(b"{}\n").await.unwrap();
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(1), command_receiver.recv()).await.unwrap().unwrap(), "oshare_raw {}");
+        assert_eq!(clients.load(Ordering::SeqCst), 1);
+        assert!(fixture.policy.discovery_allowed());
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(1), handler).await.unwrap().unwrap();
+        assert_eq!(clients.load(Ordering::SeqCst), 0);
+        assert!(!fixture.policy.discovery_allowed());
+    }
+
+    #[tokio::test]
+    async fn oshare_ui_count_clears_when_forwarder_lags_with_reader_still_open() {
+        let fixture = PolicyFixture::new();
+        let clients = Arc::new(AtomicUsize::new(0));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (events, receiver) = tokio::sync::broadcast::channel::<String>(1);
+        let (commands, mut command_receiver) = tokio::sync::broadcast::channel::<String>(1);
+        let handler = tokio::spawn(serve_oshare_bridge(server, commands, receiver, clients.clone(), fixture.policy.clone()));
+        client.write_all(b"{}\n").await.unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), command_receiver.recv()).await.unwrap().unwrap();
+        assert_eq!(clients.load(Ordering::SeqCst), 1);
+        // No awaits between sends: the one-item forwarding queue is guaranteed
+        // to lag while the client continues to hold its writing half open.
+        for _ in 0..8 { events.send("{}".to_string()).unwrap(); }
+        tokio::time::timeout(std::time::Duration::from_secs(1), handler).await.unwrap().unwrap();
+        assert_eq!(clients.load(Ordering::SeqCst), 0);
+        assert!(!fixture.policy.discovery_allowed());
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(1), client.read(&mut [0u8;1])).await.unwrap().unwrap(), 0);
+    }
+}
+
+async fn read_scp_chunk(
+    stream: &mut TcpStream,
+    buffer: &mut [u8],
+    handshake_deadline: tokio::time::Instant,
+    interaction_accepted: bool,
+) -> std::io::Result<usize> {
+    let now = tokio::time::Instant::now();
+    if !interaction_accepted && now >= handshake_deadline {
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "SCP handshake deadline exceeded"));
+    }
+    let deadline = if interaction_accepted { now + std::time::Duration::from_secs(60) } else { handshake_deadline };
+    tokio::time::timeout_at(deadline, stream.read(buffer)).await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut,
+            if interaction_accepted { "SCP idle deadline exceeded" } else { "SCP handshake deadline exceeded" }))?
+}
+
+fn suppress_manual_reconnect(policy: &seamless::SenselessPolicy, device_id: &str) -> std::io::Result<()> {
+    // UI account-file updates can precede their asynchronous `account sync`
+    // command. Scope this user action to the current identity before persisting.
+    let identity = account::identity_scope();
+    policy.set_account(identity.as_deref(), account::auth_ready());
+    policy.manual_disconnect(device_id, false)
+}
+
 async fn handle_scp_client(
     mut stream: TcpStream,
     pc_name: String,
     shared_ksc: SharedKsc,
     device_store: SharedStore,
+    policy: Arc<seamless::SenselessPolicy>,
 ) {
     let peer = stream.peer_addr().ok();
     info!("SCP TCP connection accepted from {:?}", peer);
@@ -103,9 +334,12 @@ async fn handle_scp_client(
     let mut session_keys: Option<ukey2::Ukey2SessionKeys> = None;
     let mut peer_device_name = String::new();
     let mut peer_model_id = String::new();
+    let mut peer_protocol_id = String::new();
+    let handshake_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut interaction_accepted = false;
 
     loop {
-        match stream.read(&mut tmp).await {
+        match read_scp_chunk(&mut stream, &mut tmp, handshake_deadline, interaction_accepted).await {
             Ok(0) => {
                 info!("SCP peer {:?} closed connection", peer);
                 break;
@@ -160,6 +394,27 @@ async fn handle_scp_client(
                         if payload_bytes == b"interact hello"
                             || payload_bytes == b"reconnect interact hello"
                         {
+                            if !is_enc || peer_protocol_id.is_empty() {
+                                warn!("SCP ignored interaction before authenticated secure sync");
+                                continue;
+                            }
+                            if payload_bytes == b"reconnect interact hello"
+                                && (peer_protocol_id.is_empty() || policy.blocked_today(&peer_protocol_id))
+                            {
+                                info!("SCP automatic reconnect suppressed after manual disconnect");
+                                if let Some(ref keys) = session_keys {
+                                    if let Ok(ciphertext) = keys.encrypt_scp(b"reject", false) {
+                                        let rejection = scp::ScpFrame {
+                                            b0: frame.b0, b1: frame.b1 | 0x0c,
+                                            flags_or_type: 0, reserved: 0,
+                                            session_id: frame.session_id, payload: ciphertext,
+                                        }.encode();
+                                        let _ = stream.write_all(&rejection).await;
+                                    }
+                                }
+                                let _ = stream.shutdown().await;
+                                return;
+                            }
                             if let Some(ref keys) = session_keys {
                                 match keys.encrypt_scp(b"accept", false) {
                                     Ok(ct) => {
@@ -173,7 +428,11 @@ async fn handle_scp_client(
                                         }
                                         .encode();
                                         info!("  <- TX Encrypted PairAction 'accept' ({}B)", resp.len());
-                                        let _ = stream.write_all(&resp).await;
+                                        if let Err(error) = stream.write_all(&resp).await {
+                                            warn!("SCP failed to send interaction acceptance: {error}");
+                                            return;
+                                        }
+                                        interaction_accepted = true;
                                         // ColorOS CloudProbeConnection listens on phone_ip:10153 (0x27a9)
                                         // for 2 seconds right after 'accept' to verify bidirectional LAN reachability.
                                         if let Some(peer_addr) = peer {
@@ -241,6 +500,14 @@ async fn handle_scp_client(
                                 }
                                 scp::msg_type::SYNC_SECURE => {
                                     if let Ok(sec) = scp::ScpSyncSecure::decode(wrap.data.as_slice()) {
+                                        if !is_enc || session_keys.is_none()
+                                            || discovery::normalize_protocol_device_id(&sec.device_id).is_none()
+                                            || !matches!(sec.ksc.len(), 16 | 32)
+                                        {
+                                            warn!("SCP rejected unauthenticated or malformed secure sync");
+                                            continue;
+                                        }
+                                        peer_protocol_id = sec.device_id.to_uppercase();
                                         info!(
                                             "  -> *** ScpSyncSecure *** device_id={:?}, ksc={}B ({}), ksc_alias={}B ({})",
                                             sec.device_id,
@@ -345,6 +612,7 @@ async fn handle_scp_client(
                                     if let Ok(disc) = scp::ScpDisconnectData::decode(wrap.data.as_slice()) {
                                         info!("  -> ScpDisconnectData: {:?}", disc);
                                     }
+                                    return;
                                 }
                                 other => {
                                     info!("  -> msg_type={other} raw: {}", hex::encode(&wrap.data));
@@ -371,6 +639,47 @@ enum OafConnState {
     Connected,
 }
 
+async fn serve_oshare_bridge(
+    stream: UnixStream,
+    tx: tokio::sync::broadcast::Sender<String>,
+    mut rx: tokio::sync::broadcast::Receiver<String>,
+    clients: Arc<AtomicUsize>,
+    policy: Arc<seamless::SenselessPolicy>,
+) {
+    struct UiBridgeGuard {
+        clients: Arc<AtomicUsize>,
+        policy: Arc<seamless::SenselessPolicy>,
+    }
+    impl Drop for UiBridgeGuard {
+        fn drop(&mut self) {
+            self.clients.fetch_sub(1, Ordering::SeqCst);
+            self.policy.refresh_ui_active(&self.clients);
+        }
+    }
+    clients.fetch_add(1, Ordering::SeqCst);
+    policy.refresh_ui_active(&clients);
+    let _ui_guard = UiBridgeGuard { clients, policy };
+    use tokio::io::AsyncBufReadExt;
+    let (reader, mut writer) = stream.into_split();
+    let forward = async {
+        while let Ok(json_line) = rx.recv().await {
+            let mut output = json_line.replace('\n', "");
+            output.push('\n');
+            if writer.write_all(output.as_bytes()).await.is_err() { break; }
+        }
+    };
+    let receive = async {
+        let mut lines = tokio::io::BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() { let _ = tx.send(format!("oshare_raw {trimmed}")); }
+        }
+    };
+    // Ending either side drops both halves and the UI lease. A failed writer
+    // cannot leave a detached task or a reader that keeps the count active.
+    tokio::select! { _ = forward => {}, _ = receive => {} }
+}
+
 async fn run_datatrans_server(
     port: u16,
     shared_ksc: SharedKsc,
@@ -378,6 +687,7 @@ async fn run_datatrans_server(
     pc_name: String,
     cmd_tx: tokio::sync::broadcast::Sender<String>,
     is_connected: Arc<AtomicBool>,
+    policy: Arc<seamless::SenselessPolicy>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
     info!("OAF DataTrans TCP listener bound on 0.0.0.0:{port}");
@@ -391,19 +701,26 @@ async fn run_datatrans_server(
         let mut cmd_rx = cmd_tx.subscribe();
         let cmd_tx_c = cmd_tx.clone();
         let conn_flag = is_connected.clone();
+        let policy = policy.clone();
         tokio::spawn(async move {
-            struct ConnGuard { flag: Arc<AtomicBool>, authenticated: bool }
+            struct ConnGuard {
+                flag: Arc<AtomicBool>, authenticated: bool,
+                policy: Arc<seamless::SenselessPolicy>,
+            }
             impl Drop for ConnGuard {
                 fn drop(&mut self) {
                     if self.authenticated {
                         self.flag.store(false, Ordering::SeqCst);
+                        self.policy.set_connected(false);
                         let _ = std::fs::write(crate::paths::runtime_file("oplus-connectd-state.json"), r#"{"connected":false}"#);
                         let _ = std::fs::write(crate::paths::runtime_file("oplus-connectd-capabilities.json"), r#"{"file_ready":false}"#);
                     }
                     info!("OAF DataTrans connection closed (authenticated={})", self.authenticated);
                 }
             }
-            let mut conn_guard = ConnGuard { flag: conn_flag.clone(), authenticated: false };
+            let mut conn_guard = ConnGuard {
+                flag: conn_flag.clone(), authenticated: false, policy: policy.clone(),
+            };
             let epi_offer = oaf::build_epi_offer(
                 &paths::epi_uuid(),
                 &friendly_name,
@@ -459,6 +776,11 @@ async fn run_datatrans_server(
                             }
                             "account" => {} // handled by the global control subscriber
                             "disconnect" => {
+                                if let Some(device_id) = peer_dev_id {
+                                    if let Err(error) = suppress_manual_reconnect(&policy, &hex::encode_upper(device_id)) {
+                                        warn!("Unable to persist manual-disconnect suppression: {error}");
+                                    }
+                                }
                                 info!("Disconnecting from phone on user request (stopping active casts & closing SCP TCP)");
                                 for (_, srv) in cast_servers.drain() {
                                     srv.stop();
@@ -1383,6 +1705,10 @@ async fn run_datatrans_server(
                                                 return;
                                             }
                                             conn_guard.authenticated = true;
+                                            policy.set_connected(true);
+                                            if let Err(error) = policy.note_success(&oshare_router.peer_device_id, false) {
+                                                warn!("Unable to update automatic-connection policy: {error}");
+                                            }
                                             state = OafConnState::Connected;
                                             info!("KSC proofs verified -> OAF CONNECTED");
                                             let _ = std::fs::write(
@@ -2496,36 +2822,122 @@ fn split_cli_paths(input: &str) -> Vec<String> {
     out
 }
 
-fn parse_sdp_header(text: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key}:");
-    text.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix(&prefix)
-            .map(|v| v.trim().to_string())
-    })
+fn safe_sdp_text(value: &str) -> String {
+    let mut output = String::new();
+    for character in value.chars().filter(|character| !character.is_control()) {
+        if output.len() + character.len_utf8() > 256 { break; }
+        output.push(character);
+    }
+    output
 }
 
 fn build_lan_sdp_packet(
     method: &str,
     pc_name: &str,
-    account_digest: &str,
     virtual_ip: &str,
     target_pdid: Option<&str>,
+    dsp_port: u16,
+    scp_port: u16,
 ) -> String {
-    let ad = if account_digest.is_empty() {
-        "000000"
-    } else {
-        account_digest
-    };
-    let pdid = paths::device_id();
-    let mut pkt = format!(
-        "{method} * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nNS: scp.device\r\nDSP: 10151\r\nCSP: 10152\r\nDMS: 0\r\nPDID: {pdid}\r\nAD: {ad}\r\nDT: 6\r\nDN: {pc_name}\r\nSWH: 1\r\n"
+    let ad = account::local_digest().unwrap_or_else(|| "000000".to_string());
+    build_lan_sdp_packet_with_digest(method, pc_name, virtual_ip, target_pdid, dsp_port, scp_port, &ad, paths::device_id())
+}
+
+fn build_lan_sdp_packet_with_digest(
+    method: &str,
+    pc_name: &str,
+    virtual_ip: &str,
+    target_pdid: Option<&str>,
+    dsp_port: u16,
+    scp_port: u16,
+    local_digest: &str,
+    local_pdid: &str,
+) -> String {
+    let ad = discovery::normalize_account_digest(local_digest).unwrap_or_else(|| "000000".to_string());
+    let pdid = discovery::normalize_protocol_device_id(local_pdid).expect("valid local protocol identity");
+    let pc_name = safe_sdp_text(pc_name);
+    let virtual_ip = virtual_ip.parse::<std::net::Ipv4Addr>().map(|ip| ip.to_string()).unwrap_or_default();
+    let mut packet = format!(
+        "{method} * HTTP/1.1\r\nMAN: \"sdp/1\"\r\nNS: scp.device\r\nDSP: {dsp_port}\r\nCSP: {scp_port}\r\nDMS: 0\r\nPDID: {pdid}\r\nAD: {ad}\r\nDT: 6\r\nDN: {pc_name}\r\nSWH: 1\r\n"
     );
-    if let Some(dlt) = target_pdid.filter(|s| s.len() == 12) {
-        pkt.push_str(&format!("DLT: {dlt}\r\n"));
+    if let Some(target) = target_pdid.and_then(discovery::normalize_protocol_device_id) {
+        packet.push_str(&format!("DLT: {target}\r\n"));
     }
-    pkt.push_str(&format!("VIRTUAL_IP: {virtual_ip}\r\nNSDATA: \r\n\r\n"));
-    pkt
+    packet.push_str(&format!("VIRTUAL_IP: {virtual_ip}\r\n"));
+    if method == "SENSELESS-ACK" { packet.push_str("NSDATA: \r\n"); }
+    packet.push_str("\r\n");
+    packet
+}
+
+/// An anonymous QUERY can ask for the PC's identity; it cannot identify a peer.
+fn is_anonymous_lan_query(text: &str) -> bool {
+    if text.len() > 4096 || !text.ends_with("\r\n\r\n") { return false; }
+    let mut lines = text[..text.len()-4].split("\r\n");
+    if lines.next() != Some("QUERY * HTTP/1.1") { return false; }
+    let mut headers = std::collections::HashMap::new();
+    for line in lines {
+        let Some((key, value)) = line.split_once(':') else { return false; };
+        if key.is_empty() || key.len() > 32
+            || !key.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-'))
+            || value.chars().any(|character| character.is_control())
+            || headers.insert(key, value.trim()).is_some() || headers.len() > 32
+        { return false; }
+    }
+    headers.get("MAN") == Some(&"\"sdp/1\"")
+        && headers.get("NS") == Some(&"scp.device") && !headers.contains_key("PDID")
+}
+
+async fn read_lan_probe_packet(stream: &mut TcpStream) -> anyhow::Result<String> {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let mut bytes = Vec::with_capacity(4096);
+        let mut buffer = [0u8; 1024];
+        loop {
+            let remaining = (4097 - bytes.len()).min(buffer.len());
+            let read = stream.read(&mut buffer[..remaining]).await?;
+            if read == 0 { anyhow::bail!("incomplete LAN probe"); }
+            bytes.extend_from_slice(&buffer[..read]);
+            if bytes.len() > 4096 { anyhow::bail!("LAN probe exceeds 4096 bytes"); }
+            if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                return String::from_utf8(bytes).map_err(Into::into);
+            }
+        }
+    }).await.map_err(|_| anyhow::anyhow!("LAN probe deadline exceeded"))?
+}
+
+async fn record_lan_sdp_packet(
+    packet: &discovery::LanSdpPacket,
+    peer: std::net::SocketAddr,
+    device_store: &SharedStore,
+    discovery_reg: &discovery::SharedDiscovery,
+    databus_tx: &tokio::sync::broadcast::Sender<String>,
+) {
+    if packet.pdid == paths::device_id() { return; }
+    if packet.method == "GOODBYE" {
+        if let Some(event) = discovery_reg.write().await.remove_device(&packet.pdid) {
+            let _ = databus_tx.send(event);
+        }
+        return;
+    }
+    // These are hints about the peer, never inputs to this PC's account identity.
+    let _ = device_store.write().await.update_lan_hint(
+        &packet.pdid, &peer.ip().to_string(), packet.ad.as_deref().unwrap_or(""),
+    );
+    discovery::record_lan_sdp_beacon(
+        discovery_reg, databus_tx, device_store, &peer.ip().to_string(), &packet.pdid,
+        packet.dn.as_deref(), packet.ad.as_deref(), packet.csp, packet.dt,
+    ).await;
+}
+
+fn lan_sdp_reply_method(packet: &discovery::LanSdpPacket, policy: &seamless::SenselessPolicy) -> Option<&'static str> {
+    match packet.method.as_str() {
+        "QUERY" => Some("ANNOUNCE"),
+        "PING" => Some("PONG"),
+        "SENSELESS" if policy.discovery_allowed()
+            && !policy.blocked_today(&packet.pdid)
+            && account::local_digest().as_deref() == packet.ad.as_deref()
+            && packet.ad.is_some() => Some("SENSELESS-ACK"),
+        _ => None,
+    }
 }
 
 async fn handle_tcp_probe(
@@ -2536,169 +2948,112 @@ async fn handle_tcp_probe(
     discovery_reg: discovery::SharedDiscovery,
     databus_tx: tokio::sync::broadcast::Sender<String>,
     virtual_ip: String,
+    scp_port: u16,
+    policy: Arc<seamless::SenselessPolicy>,
 ) {
-    let mut buf = vec![0u8; 4096];
-    match tokio::time::timeout(std::time::Duration::from_secs(3), stream.read(&mut buf)).await {
-        Ok(Ok(0)) => {
-            info!("TCP Probe {peer}: closed without sending data");
-        }
-        Ok(Ok(n)) => {
-            let data = &buf[..n];
-            let text = String::from_utf8_lossy(data);
-            info!(
-                "TCP Probe RX ({n}B) from {peer}: text={:?} hex={}",
-                text,
-                hex::encode(&data[..n.min(128)])
-            );
-            let peer_ad = parse_sdp_header(&text, "AD").unwrap_or_default();
-            if let Some(pdid) = parse_sdp_header(&text, "PDID") {
-                {
-                    let mut st = device_store.write().await;
-                    let _ = st.update_lan_hint(&pdid, &peer.ip().to_string(), &peer_ad);
-                }
-                update_qr_account_digest(&peer_ad);
-                let dn = parse_sdp_header(&text, "DN");
-                let csp = parse_sdp_header(&text, "CSP").and_then(|v| v.parse::<u16>().ok());
-                let dt = parse_sdp_header(&text, "DT").and_then(|v| v.parse::<u8>().ok());
-                discovery::record_lan_sdp_beacon(
-                    &discovery_reg,
-                    &databus_tx,
-                    &device_store,
-                    &peer.ip().to_string(),
-                    &pdid,
-                    dn.as_deref(),
-                    if peer_ad.is_empty() { None } else { Some(peer_ad.as_str()) },
-                    csp,
-                    dt,
-                )
-                .await;
-            }
-            let method = if text.starts_with("SENSELESS ") {
-                Some("SENSELESS-ACK")
-            } else if text.starts_with("QUERY ") {
-                Some("ANNOUNCE")
-            } else if text.starts_with("PING ") {
-                Some("PONG")
-            } else {
-                None
-            };
-            if let Some(reply_method) = method {
-                let reply = build_lan_sdp_packet(reply_method, &pc_name, &peer_ad, &virtual_ip, None);
-                info!("  <- TX TCP Probe {reply_method} ({}B) to {peer}", reply.len());
-                let _ = stream.write_all(reply.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            }
-        }
-        Ok(Err(e)) => warn!("TCP Probe {peer} read error: {e}"),
-        Err(_) => info!("TCP Probe {peer}: read timeout (0B sent by peer)"),
+    let text = match read_lan_probe_packet(&mut stream).await {
+        Ok(text) => text,
+        Err(error) => { info!("TCP probe {peer} rejected: {error}"); return; }
+    };
+    let reply_method = if let Some(packet) = discovery::parse_lan_sdp_packet(&text) {
+        if packet.pdid == paths::device_id() { return; }
+        record_lan_sdp_packet(&packet, peer, &device_store, &discovery_reg, &databus_tx).await;
+        lan_sdp_reply_method(&packet, &policy)
+    } else if is_anonymous_lan_query(&text) {
+        Some("ANNOUNCE")
+    } else {
+        info!("TCP probe {peer} discarded malformed LanSdp packet");
+        return;
+    };
+    if let Some(method) = reply_method {
+        let reply = build_lan_sdp_packet(method, &pc_name, &virtual_ip, None, 10151, scp_port);
+        let _ = stream.write_all(reply.as_bytes()).await;
+        let _ = stream.shutdown().await;
     }
 }
 
-/// UDP LanSdp multicast (`239.255.255.250:10150`) responder + periodic `SENSELESS` auto-reconnect beacon.
+async fn handle_udp_lan_sdp_packet(
+    bytes: &[u8],
+    peer: std::net::SocketAddr,
+    send_socket: &UdpSocket,
+    pc_name: &str,
+    device_store: &SharedStore,
+    discovery_reg: &discovery::SharedDiscovery,
+    databus_tx: &tokio::sync::broadcast::Sender<String>,
+    virtual_ip: &str,
+    scp_port: u16,
+    policy: &seamless::SenselessPolicy,
+) {
+    if bytes.len() > 4096 { return; }
+    let Ok(text) = std::str::from_utf8(bytes) else { return; };
+    let reply_method = if let Some(packet) = discovery::parse_lan_sdp_packet(text) {
+        if packet.pdid == paths::device_id() { return; }
+        record_lan_sdp_packet(&packet, peer, device_store, discovery_reg, databus_tx).await;
+        lan_sdp_reply_method(&packet, policy)
+    } else if is_anonymous_lan_query(text) {
+        Some("ANNOUNCE")
+    } else { return; };
+    if let Some(method) = reply_method {
+        let reply = build_lan_sdp_packet(method, pc_name, virtual_ip, None, 10151, scp_port);
+        let _ = send_socket.send_to(reply.as_bytes(), peer).await;
+    }
+}
+
+/// LanSdp discovery uses only this account's digest, including discovery of
+/// never-paired phones. A paired history remains a directed reachability hint.
 async fn run_udp_lansdp_and_senseless(
     port: u16,
     pc_name: String,
     device_store: SharedStore,
-    is_connected: Arc<AtomicBool>,
     discovery_reg: discovery::SharedDiscovery,
     databus_tx: tokio::sync::broadcast::Sender<String>,
     virtual_ip: String,
+    scp_port: u16,
+    policy: Arc<seamless::SenselessPolicy>,
 ) -> anyhow::Result<()> {
-    let sock = UdpSocket::bind(("0.0.0.0", port)).await?;
-    let mcast_addr: std::net::Ipv4Addr = "239.255.255.250".parse()?;
-    let _ = sock.join_multicast_v4(mcast_addr, std::net::Ipv4Addr::UNSPECIFIED);
-    let _ = sock.set_multicast_loop_v4(false);
-    // Phone only accepts UDP ANNOUNCE/SENSELESS whose source port is DSP (10151).
-    let send_sock = UdpSocket::bind(("0.0.0.0", 10151u16)).await?;
-    let _ = send_sock.set_multicast_loop_v4(false);
-    let _ = send_sock.set_broadcast(true);
-    info!(
-        "LanSdp UDP multicast listener bound on 0.0.0.0:{port} (group 239.255.255.250), ANNOUNCE source port 10151 (VIRTUAL_IP={virtual_ip})"
-    );
-
-    let mut rx_buf = [0u8; 4096];
+    let socket = UdpSocket::bind(("0.0.0.0", port)).await?;
+    let multicast: std::net::Ipv4Addr = "239.255.255.250".parse()?;
+    socket.join_multicast_v4(multicast, std::net::Ipv4Addr::UNSPECIFIED)?;
+    socket.set_multicast_loop_v4(false)?;
+    let send_socket = UdpSocket::bind(("0.0.0.0", 10151u16)).await?;
+    send_socket.set_multicast_loop_v4(false)?;
+    send_socket.set_broadcast(true)?;
+    info!("LanSdp listener :{port}, source DSP=10151, CSP={scp_port}");
+    let mut receive_buffer = [0u8; 4097];
+    let mut response_buffer = [0u8; 4097];
     let mut beacon_tick = tokio::time::interval(std::time::Duration::from_secs(5));
-
     loop {
         tokio::select! {
-            recv_res = sock.recv_from(&mut rx_buf) => {
-                if let Ok((n, peer)) = recv_res {
-                    let text = String::from_utf8_lossy(&rx_buf[..n]);
-                    if text.contains(&format!("PDID: {}", paths::device_id())) {
-                        continue; // Ignore own multicast echo
-                    }
-                    let peer_ad = parse_sdp_header(&text, "AD").unwrap_or_default();
-                    if let Some(pdid) = parse_sdp_header(&text, "PDID") {
-                        {
-                            let mut st = device_store.write().await;
-                            let _ = st.update_lan_hint(&pdid, &peer.ip().to_string(), &peer_ad);
-                        }
-                        update_qr_account_digest(&peer_ad);
-                        let dn = parse_sdp_header(&text, "DN");
-                        let csp = parse_sdp_header(&text, "CSP").and_then(|v| v.parse::<u16>().ok());
-                        let dt = parse_sdp_header(&text, "DT").and_then(|v| v.parse::<u8>().ok());
-                        discovery::record_lan_sdp_beacon(
-                            &discovery_reg,
-                            &databus_tx,
-                            &device_store,
-                            &peer.ip().to_string(),
-                            &pdid,
-                            dn.as_deref(),
-                            if peer_ad.is_empty() { None } else { Some(peer_ad.as_str()) },
-                            csp,
-                            dt,
-                        )
-                        .await;
-                    }
-                    let reply_method = if text.starts_with("SENSELESS ") {
-                        Some("SENSELESS-ACK")
-                    } else if text.starts_with("QUERY ") {
-                        Some("ANNOUNCE")
-                    } else if text.starts_with("SENSELESS-ACK ") {
-                        info!(
-                            "LanSdp UDP RX SENSELESS-ACK from {peer}: PDID={:?} AD={:?}",
-                            parse_sdp_header(&text, "PDID"),
-                            parse_sdp_header(&text, "AD")
-                        );
-                        None
-                    } else {
-                        None
-                    };
-                    if let Some(rm) = reply_method {
-                        let reply = build_lan_sdp_packet(rm, &pc_name, &peer_ad, &virtual_ip, None);
-                        info!("LanSdp UDP RX from {peer} -> TX {rm} (src 10151)");
-                        let _ = send_sock.send_to(reply.as_bytes(), peer).await;
-                    }
+            result = socket.recv_from(&mut receive_buffer) => {
+                if let Ok((size, peer)) = result {
+                    handle_udp_lan_sdp_packet(&receive_buffer[..size], peer, &send_socket, &pc_name,
+                        &device_store, &discovery_reg, &databus_tx, &virtual_ip, scp_port, &policy).await;
+                }
+            }
+            // Directed ACKs normally return to the advertised DSP source port.
+            result = send_socket.recv_from(&mut response_buffer) => {
+                if let Ok((size, peer)) = result {
+                    handle_udp_lan_sdp_packet(&response_buffer[..size], peer, &send_socket, &pc_name,
+                        &device_store, &discovery_reg, &databus_tx, &virtual_ip, scp_port, &policy).await;
                 }
             }
             _ = beacon_tick.tick() => {
-                if is_connected.load(Ordering::SeqCst) || !ble_adv::is_auto_connect_enabled() {
-                    continue;
+                if !policy.discovery_allowed() { continue; }
+                let peers: Vec<store::PairedDevice> = device_store.read().await.devices.values()
+                    .filter(|device| !policy.blocked_today(&device.device_id)).cloned().collect();
+                if account::local_digest().is_none() && peers.is_empty() { continue; }
+                for method in ["ANNOUNCE", "SENSELESS"] {
+                    let packet = build_lan_sdp_packet(method, &pc_name, &virtual_ip, None, 10151, scp_port);
+                    let _ = send_socket.send_to(packet.as_bytes(), (multicast, port)).await;
                 }
-                let peers: Vec<(String, String, String)> = {
-                    let st = device_store.read().await;
-                    st.devices
-                        .values()
-                        .map(|d| (d.last_ip.clone(), d.account_digest.clone(), d.device_id.clone()))
-                        .collect()
-                };
-                if peers.is_empty() {
-                    continue;
-                }
-                for (ip, ad, pdid) in peers {
-                    let pkt = build_lan_sdp_packet("SENSELESS", &pc_name, &ad, &virtual_ip, Some(&pdid));
-                    let announce = build_lan_sdp_packet("ANNOUNCE", &pc_name, &ad, &virtual_ip, Some(&pdid));
-                    // 1) Multicast ANNOUNCE + SENSELESS (source port must be DSP=10151)
-                    let _ = send_sock.send_to(announce.as_bytes(), (mcast_addr, port)).await;
-                    let _ = send_sock.send_to(pkt.as_bytes(), (mcast_addr, port)).await;
-                    // 2) Directed UDP ANNOUNCE + SENSELESS to phone's SDP port
-                    if !ip.is_empty() && !ip.starts_with("172.31.") {
-                        let _ = send_sock
-                            .send_to(announce.as_bytes(), format!("{ip}:10150"))
-                            .await;
-                        let _ = send_sock
-                            .send_to(pkt.as_bytes(), format!("{ip}:10150"))
-                            .await;
+                for peer in peers {
+                    let ip = if !peer.last_lan_ip.is_empty() { &peer.last_lan_ip } else { &peer.last_ip };
+                    let Ok(ip) = ip.parse::<std::net::Ipv4Addr>() else { continue; };
+                    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast()
+                        || ip.octets()[..2] == [172, 31] { continue; }
+                    for method in ["ANNOUNCE", "SENSELESS"] {
+                        let packet = build_lan_sdp_packet(method, &pc_name, &virtual_ip, Some(&peer.device_id), 10151, scp_port);
+                        let _ = send_socket.send_to(packet.as_bytes(), (ip, port)).await;
                     }
                 }
             }
@@ -2752,7 +3107,7 @@ async fn connect_to_phone_scp(
     )
     .await
     .map_err(|_| anyhow::anyhow!("TCP connect timeout to {addr}"))??;
-    info!("SCP Auto-Reconnect: TCP connected to phone {addr}");
+    info!("SCP Manual: TCP connected to phone {addr}");
 
     // AgentClient::get_agent_address("com.heytap.accessory", "active_connection")
     // = last 4 bytes of SHA-256 = 0x7b08ad12 (required by phone's SCP server to route to active_connection).
@@ -2783,7 +3138,7 @@ async fn connect_to_phone_scp(
     stream.write_all(&hello_frame.encode()).await?;
     let f_hello = read_one_scp_frame(&mut stream, &mut rx_buf).await?;
     let w_hello = scp::ScpWrapData::decode(f_hello.payload.as_slice())?;
-    info!("SCP Auto-Reconnect: <- Server HELLO msg_type={}", w_hello.msg_type);
+    info!("SCP Manual: <- Server HELLO msg_type={}", w_hello.msg_type);
     if w_hello.msg_type != scp::msg_type::HELLO {
         anyhow::bail!("Expected Server HELLO (0), got {}", w_hello.msg_type);
     }
@@ -2825,7 +3180,7 @@ async fn connect_to_phone_scp(
     stream.write_all(&sync_frame.encode()).await?;
     let f_sync = read_one_scp_frame(&mut stream, &mut rx_buf).await?;
     let w_sync = scp::ScpWrapData::decode(f_sync.payload.as_slice())?;
-    info!("SCP Auto-Reconnect: <- Server SYNC msg_type={}", w_sync.msg_type);
+    info!("SCP Manual: <- Server SYNC msg_type={}", w_sync.msg_type);
     if w_sync.msg_type != scp::msg_type::SYNC {
         anyhow::bail!("Expected Server SYNC (1), got {}", w_sync.msg_type);
     }
@@ -2868,7 +3223,7 @@ async fn connect_to_phone_scp(
     stream.write_all(&ufin_frame.encode()).await?;
     let f_sfin = read_one_scp_frame(&mut stream, &mut rx_buf).await?;
     let w_sfin = scp::ScpWrapData::decode(f_sfin.payload.as_slice())?;
-    info!("SCP Auto-Reconnect: <- Server UKEY2_FINISHED msg_type={}", w_sfin.msg_type);
+    info!("SCP Manual: <- Server UKEY2_FINISHED msg_type={}", w_sfin.msg_type);
 
     // 5. Encrypted Client SYNC_SECURE (reusing our saved KSC + alias, or generating fresh if empty)
     let ksc_bytes = hex::decode(&dev.ksc_hex).unwrap_or_else(|_| {
@@ -2914,7 +3269,7 @@ async fn connect_to_phone_scp(
     let w_sec = scp::ScpWrapData::decode(pt_sec.as_slice())?;
     if let Ok(phone_sec) = scp::ScpSyncSecure::decode(w_sec.data.as_slice()) {
         info!(
-            "SCP Auto-Reconnect: <- Server SYNC_SECURE device_id={:?} ksc={}B alias={}",
+            "SCP Manual: <- Server SYNC_SECURE device_id={:?} ksc={}B alias={}",
             phone_sec.device_id,
             phone_sec.ksc.len(),
             hex::encode(&phone_sec.ksc_alias)
@@ -2941,15 +3296,15 @@ async fn connect_to_phone_scp(
         payload: interact_ct,
     };
     stream.write_all(&interact_frame.encode()).await?;
-    info!("SCP Auto-Reconnect: -> TX 'interact hello'");
+    info!("SCP Manual: -> TX 'interact hello'");
 
     let f_act = read_one_scp_frame_timeout(&mut stream, &mut rx_buf, 25).await?;
     if (f_act.b1 & 0x08) != 0 {
         let (pt_act, _) = keys.decrypt_scp(&f_act.payload)?;
         let txt = String::from_utf8_lossy(&pt_act);
-        info!("SCP Auto-Reconnect: <- Server INTERACT reply: {:?}", txt);
+        info!("SCP Manual: <- Server INTERACT reply: {:?}", txt);
         if txt.contains("accept") {
-            info!("*** SCP AUTO-RECONNECT ACCEPTED BY PHONE! ***");
+            info!("SCP request accepted by phone; waiting for authenticated OAF connection");
             // Keep SCP socket briefly open while phone dials our OAF DataTrans :46888
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             return Ok(());
@@ -2965,117 +3320,75 @@ async fn connect_to_phone_scp(
     Ok(())
 }
 
-/// Background auto-reconnect task.
-///
-/// ColorOS `LanServerImpl` unconditionally shows a 20-second confirmation popup
-/// (`DeviceConnectDialogActivity`) whenever a PC dials `<phone>:10152` with `ScpKeyType::UKEY2`
-/// (silent PC-initiated accept on ColorOS requires OPPO's proprietary cloud-account `OOBKEY`).
-/// Therefore background outbound dialing is disabled by default to avoid popup spam on the phone;
-/// LAN SDP announcements keep the PC visible for zero-popup phone-initiated reconnects, and
-/// explicit user-triggered `connect` commands still work on demand. Set `OPLUS_AUTO_DIAL_PROMPT=1`
-/// to opt back into periodic outbound UKEY2 dialing.
-async fn run_auto_reconnect_loop(
-    scp_port: u16,
-    pc_name: String,
-    shared_ksc: SharedKsc,
-    device_store: SharedStore,
+/// Observe current account/network/UI gates and fresh discovery candidates.
+/// Automatic dialing is exclusively reserved for the recovered OOB transport;
+/// no periodic UKEY2 fallback can turn this into a phone confirmation loop.
+async fn run_senseless_state_loop(
+    policy: Arc<seamless::SenselessPolicy>,
+    discovery_reg: discovery::SharedDiscovery,
     is_connected: Arc<AtomicBool>,
-    connect_coord: Arc<discovery::ConnectCoordinator>,
+    ui_clients: Arc<AtomicUsize>,
+    databus_tx: tokio::sync::broadcast::Sender<String>,
+    qr_base_url: String,
 ) {
-    let auto_dial = std::env::var("OPLUS_AUTO_DIAL_PROMPT")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if !auto_dial {
-        info!("Auto-Reconnect: background outbound UKEY2 dial disabled by default to avoid phone confirmation popups (tap PC on phone for zero-popup reconnect, or click Connect in UI; set OPLUS_AUTO_DIAL_PROMPT=1 to opt in)");
-        return;
-    }
-
-    // Wait briefly for listeners to come up
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    let mut backoff_secs = 8u64;
+    let system_bus = zbus::Connection::system().await.ok();
+    let session_bus = zbus::Connection::session().await.ok();
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    let mut last_digest = None;
+    let mut last_state = String::new();
     loop {
-        if !is_connected.load(Ordering::SeqCst) && ble_adv::is_auto_connect_enabled() {
-            // PC-initiated SCP always shows a confirmation prompt on ColorOS. Give the
-            // phone a window to discover our SDP/BLE announcements and dial in silently
-            // before falling back to an outbound prompt-triggering connection.
-            for _ in 0..240 {
-                if is_connected.load(Ordering::SeqCst) {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            }
-            if is_connected.load(Ordering::SeqCst) {
-                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-                continue;
-            }
-            let devs: Vec<store::PairedDevice> = {
-                let st = device_store.read().await;
-                st.devices.values().cloned().collect()
-            };
-            for dev in devs {
-                if is_connected.load(Ordering::SeqCst) {
-                    continue;
-                }
-                // Build ordered candidate IPs: skip unreachable 172.31.* USB TUN IP if `oplus_usb0` is down,
-                // and always fall back to `last_lan_ip` so switching USB -> Wi-Fi reconnects immediately.
-                let usb_tun_up = std::path::Path::new("/sys/class/net/oplus_usb0").exists();
-                let mut candidates: Vec<String> = Vec::new();
-                if !dev.last_ip.is_empty() && (!dev.last_ip.starts_with("172.31.") || usb_tun_up) {
-                    candidates.push(dev.last_ip.clone());
-                }
-                if !dev.last_lan_ip.is_empty() && !candidates.contains(&dev.last_lan_ip) {
-                    candidates.push(dev.last_lan_ip.clone());
-                }
-                if candidates.is_empty() {
-                    continue;
-                }
-                let mut connected_ok = false;
-                for target_ip in candidates {
-                    if is_connected.load(Ordering::SeqCst) {
-                        connected_ok = true;
-                        break;
-                    }
-                    let Some(_lease) = connect_coord
-                        .try_acquire(&is_connected, &target_ip, &dev.device_id)
-                        .await
-                    else {
-                        info!("Auto-Reconnect: skipping {target_ip} (already connected or connect in-flight)");
-                        connected_ok = true;
-                        break;
-                    };
-                    info!(
-                        "Auto-Reconnect: attempting zero-tap SCP connect to {} ({}:{})...",
-                        dev.device_name, target_ip, scp_port
-                    );
-                    match connect_to_phone_scp(
-                        &target_ip,
-                        scp_port,
-                        &pc_name,
-                        &dev,
-                        shared_ksc.clone(),
-                        device_store.clone(),
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            connected_ok = true;
-                            break;
-                        }
-                        Err(e) => {
-                            info!("Auto-Reconnect attempt to {target_ip} failed: {e}");
-                        }
-                    }
-                }
-                if connected_ok {
-                    backoff_secs = 8;
-                } else {
-                    backoff_secs = (backoff_secs * 2).min(30);
-                }
-            }
-        } else {
-            backoff_secs = 8;
+        tick.tick().await;
+        if let Err(error) = policy.refresh_preferences() {
+            warn!("Unable to read automatic-connection preference: {error}");
         }
-        tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
+        let identity = account::identity_scope();
+        policy.set_account(identity.as_deref(), account::auth_ready());
+        let connected = is_connected.load(Ordering::SeqCst);
+        policy.set_connected(connected);
+        let ui_active = ui_clients.load(Ordering::SeqCst) > 0;
+        policy.refresh_ui_active(&ui_clients);
+        let network_online = if let Some(bus) = system_bus.as_ref() {
+            match zbus::Proxy::new(bus, "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager", "org.freedesktop.NetworkManager").await {
+                Ok(proxy) => tokio::time::timeout(std::time::Duration::from_secs(1), proxy.get_property::<u32>("State"))
+                    .await.ok().and_then(Result::ok).is_some_and(|state| state >= 50),
+                Err(_) => false,
+            }
+        } else { false };
+        policy.set_network_online(network_online);
+        let screen_locked = if let Some(bus) = session_bus.as_ref() {
+            match zbus::Proxy::new(bus, "org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver").await {
+                Ok(proxy) => tokio::time::timeout(std::time::Duration::from_secs(1), proxy.call::<_, _, bool>("GetActive", &()))
+                    .await.ok().and_then(Result::ok).unwrap_or(true),
+                Err(_) => true,
+            }
+        } else { true };
+        policy.set_screen_locked(screen_locked);
+        let digest = account::local_digest();
+        if digest != last_digest {
+            refresh_qr_account_digest(&qr_base_url);
+            if let Err(error) = account::sync() { warn!("Unable to update local account state: {error}"); }
+            last_digest = digest;
+        }
+        let candidates = discovery_reg.read().await.same_account_candidates(std::time::Instant::now());
+        let mut blocked = std::collections::BTreeMap::<String, usize>::new();
+        for candidate in &candidates {
+            match policy.try_auto(&candidate.device_id, &candidate.ip, seamless::Direction::Outbound, true) {
+                Ok(_lease) => { *blocked.entry("oob_transport_pending".to_string()).or_default() += 1; }
+                Err(reason) => { *blocked.entry(format!("{reason:?}")).or_default() += 1; }
+            }
+        }
+        let state = serde_json::json!({
+            "event":"senseless_state", "enabled":ble_adv::is_auto_connect_enabled(),
+            "discovery_allowed":policy.discovery_allowed(), "account_ready":account::auth_ready(),
+            "candidate_count":candidates.len(), "connected":connected, "ui_active":ui_active,
+            "network_online":network_online, "screen_locked":screen_locked,
+            "transport_ready":false, "blocked":blocked,
+        }).to_string();
+        if state != last_state {
+            let _ = std::fs::write(paths::runtime_file("oplus-connectd-seamless.json"), &state);
+            let _ = databus_tx.send(state.clone());
+            last_state = state;
+        }
     }
 }
 
@@ -3164,21 +3477,22 @@ fn qr_base_url_for_account() -> &'static str {
     qr::DEFAULT_QR_BASE_URL
 }
 
-fn update_qr_account_digest(ad: &str) {
-    if ad.len() != 6 || !ad.chars().all(|c| c.is_ascii_hexdigit()) {
-        return;
-    }
-    let Ok(raw) = std::fs::read_to_string(crate::paths::runtime_file("oplus-connectd-qr.json")) else {
-        return;
-    };
-    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return;
-    };
-    if let Some(lan) = v.get_mut("lan_connect").and_then(|x| x.as_object_mut()) {
-        lan.insert("acc".into(), serde_json::Value::String(ad.to_uppercase()));
-        if let Ok(json) = serde_json::to_string(&v) {
-            let _ = std::fs::write(crate::paths::runtime_file("oplus-connectd-qr.json"), json);
-        }
+fn refresh_qr_account_digest(base_url: &str) {
+    let path = paths::runtime_file("oplus-connectd-qr.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else { return; };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) else { return; };
+    let Some(lan) = value.get_mut("lan_connect").and_then(serde_json::Value::as_object_mut) else { return; };
+    let digest = account::local_digest().unwrap_or_else(|| "000000".to_string());
+    lan.insert("acc".into(), serde_json::Value::String(digest));
+    let json = value.to_string();
+    let temporary = path.with_extension("tmp");
+    if std::fs::write(&temporary, &json).and_then(|_| std::fs::rename(&temporary, &path)).is_err() { return; }
+    let url = format!("{base_url}?param={json}");
+    if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
+        let svg = code.render::<qrcode::render::svg::Color>().min_dimensions(384,384).quiet_zone(true).build();
+        let svg_path = paths::runtime_file("oplus-connectd-qr.svg");
+        let temporary = svg_path.with_extension("tmp");
+        let _ = std::fs::write(&temporary, svg).and_then(|_| std::fs::rename(temporary, svg_path));
     }
 }
 
@@ -3239,17 +3553,14 @@ async fn main() -> anyhow::Result<()> {
     } else {
         detect_local_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string())
     };
-    let account_digest = read_saved_account_json()
-        .and_then(|acc| {
-            acc.get("account_digest")
-                .and_then(|x| x.as_str())
-                .map(|d| d.to_uppercase())
-        })
-        .filter(|d| d.len() == 6 && d.chars().all(|c| c.is_ascii_hexdigit()))
-        .unwrap_or_else(|| "000000".to_string());
     if let Err(error) = account::sync() {
         warn!("Unable to publish local account state: {error}");
     }
+    let account_digest = account::local_digest().unwrap_or_else(|| "000000".to_string());
+    let seamless_policy = seamless::SenselessPolicy::load()?;
+    let identity = account::identity_scope();
+    seamless_policy.set_account(identity.as_deref(), account::auth_ready());
+    let ui_clients = Arc::new(AtomicUsize::new(0));
     let qr_payload = qr::LanConnectQr {
         lan_connect: qr::QrInfo {
             addr: format!("{}:{}", local_ip, args.scp_port),
@@ -3341,6 +3652,8 @@ async fn main() -> anyhow::Result<()> {
     {
         let cmd_tx_os = cmd_tx.clone();
         let oshare_rx_tx_srv = oshare_rx_tx.clone();
+        let ui_clients = ui_clients.clone();
+        let ui_policy = seamless_policy.clone();
         tokio::spawn(async move {
             let sock_path = paths::runtime_file("oplus-connectd-oshare.sock");
             let _ = std::fs::remove_file(&sock_path);
@@ -3350,28 +3663,8 @@ async fn main() -> anyhow::Result<()> {
                     loop {
                         if let Ok((stream, _)) = listener.accept().await {
                             let tx = cmd_tx_os.clone();
-                            let mut rx = oshare_rx_tx_srv.subscribe();
-                            tokio::spawn(async move {
-                                use tokio::io::AsyncBufReadExt;
-                                let (rd, mut wr) = stream.into_split();
-                                let write_task = tokio::spawn(async move {
-                                    while let Ok(json_line) = rx.recv().await {
-                                        let mut out = json_line.replace('\n', "");
-                                        out.push('\n');
-                                        if wr.write_all(out.as_bytes()).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                });
-                                let mut lines = tokio::io::BufReader::new(rd).lines();
-                                while let Ok(Some(line)) = lines.next_line().await {
-                                    let trimmed = line.trim();
-                                    if !trimmed.is_empty() {
-                                        let _ = tx.send(format!("oshare_raw {trimmed}"));
-                                    }
-                                }
-                                write_task.abort();
-                            });
+                            let rx = oshare_rx_tx_srv.subscribe();
+                            tokio::spawn(serve_oshare_bridge(stream, tx, rx, ui_clients.clone(), ui_policy.clone()));
                         }
                     }
                 }
@@ -3442,14 +3735,14 @@ async fn main() -> anyhow::Result<()> {
     }
 
     {
-        let scp_p = args.scp_port;
-        let pc_n = args.name.clone();
-        let ksc_c = shared_ksc.clone();
-        let st_c = device_store.clone();
-        let conn_c = is_connected.clone();
-        let coord_c = connect_coord.clone();
+        let policy = seamless_policy.clone();
+        let registry = discovery_reg.clone();
+        let connected = is_connected.clone();
+        let clients = ui_clients.clone();
+        let tx = databus_rx_tx.clone();
+        let qr_base_url = base_url.to_string();
         tokio::spawn(async move {
-            run_auto_reconnect_loop(scp_p, pc_n, ksc_c, st_c, conn_c, coord_c).await;
+            run_senseless_state_loop(policy, registry, connected, clients, tx, qr_base_url).await;
         });
     }
 
@@ -3463,6 +3756,8 @@ async fn main() -> anyhow::Result<()> {
         let conn_c = is_connected.clone();
         let coord_c = connect_coord.clone();
         let disc_c = discovery_reg.clone();
+        let policy_c = seamless_policy.clone();
+        let qr_base_url = base_url.to_string();
         let usb_tun_slot: Arc<tokio::sync::Mutex<Option<usb_tun::UsbTunHandle>>> =
             Arc::new(tokio::sync::Mutex::new(None));
         tokio::spawn(async move {
@@ -3472,6 +3767,46 @@ async fn main() -> anyhow::Result<()> {
                     if let Err(error) = account::sync() {
                         warn!("Unable to update local account state: {error}");
                     }
+                    let identity = account::identity_scope();
+                    policy_c.set_account(identity.as_deref(), account::auth_ready());
+                    refresh_qr_account_digest(&qr_base_url);
+                    continue;
+                }
+                if trimmed == "discovery pause" {
+                    policy_c.set_discovery_enabled(false);
+                    continue;
+                }
+                if trimmed == "discovery resume" {
+                    policy_c.set_discovery_enabled(true);
+                    continue;
+                }
+                if matches!(trimmed, "senseless" | "connect auto") {
+                    if let Err(error) = policy_c.refresh_preferences() {
+                        warn!("Unable to refresh automatic-connection setting: {error}");
+                    }
+                    // Background connection is reserved for the OOB transport.
+                    // The periodic LanSdp task discovers fresh same-account peers.
+                    continue;
+                }
+                if trimmed == "disconnect" {
+                    if let Ok(raw) = std::fs::read(paths::runtime_file("oplus-connectd-state.json")) {
+                        if let Ok(state) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                            let mut device_id = state.get("device_id").and_then(serde_json::Value::as_str)
+                                .and_then(discovery::normalize_protocol_device_id);
+                            if device_id.is_none() {
+                                if let Some(peer) = state.get("peer").and_then(serde_json::Value::as_str) {
+                                    device_id = st_c.read().await.devices.values()
+                                        .find(|device| device.last_ip == peer || device.last_lan_ip == peer)
+                                        .map(|device| device.device_id.clone());
+                                }
+                            }
+                            if let Some(device_id) = device_id {
+                                if let Err(error) = suppress_manual_reconnect(&policy_c, &device_id) {
+                                    warn!("Unable to persist manual-disconnect suppression: {error}");
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 if trimmed == "connect" || trimmed.starts_with("connect ") {
@@ -3480,9 +3815,15 @@ async fn main() -> anyhow::Result<()> {
                         continue;
                     }
                     let arg = trimmed.strip_prefix("connect").unwrap_or("").trim().to_string();
+                    let target_query = arg.split_whitespace().next().unwrap_or("");
+                    let target_query = target_query.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(target_query);
                     let dev = {
                         let st = st_c.read().await;
-                        st.devices.values().next().cloned()
+                        discovery::normalize_protocol_device_id(&arg).and_then(|id| st.devices.get(&id).cloned())
+                            .or_else(|| st.devices.values().find(|device| device.last_ip == target_query || device.last_lan_ip == target_query).cloned())
+                            .or_else(|| if arg.is_empty() || arg == "usb" || st.devices.len() == 1 {
+                                st.devices.values().next().cloned()
+                            } else { None })
                     };
                     let Some(dev) = dev else {
                         warn!("Control `connect` requested but no paired device is stored yet");
@@ -3510,7 +3851,9 @@ async fn main() -> anyhow::Result<()> {
                     let tun_slot = usb_tun_slot.clone();
                     let conn_flag = conn_c.clone();
                     let coord = coord_c.clone();
+                    let policy = policy_c.clone();
                     tokio::spawn(async move {
+                        let _discovery_pause = policy.pause();
                         if is_usb_req {
                             // Try official `usbtun_ipv4` / `vgate0` tunnel first for full native TCP+UDP over USB
                             let mut guard = tun_slot.lock().await;
@@ -3542,10 +3885,26 @@ async fn main() -> anyhow::Result<()> {
                             info!("Control `connect` deduplicated: already connected or connecting to {target_ip} ({})", dev.device_id);
                             return;
                         };
+                        let mut policy_lease = match policy.try_manual(&dev.device_id, &target_ip, seamless::Direction::Outbound) {
+                            Ok(lease) => lease,
+                            Err(reason) => {
+                                info!("Control `connect` blocked: {reason:?}");
+                                return;
+                            }
+                        };
                         info!("Control `connect`: dialing phone SCP at {target_ip}:{target_port}...");
-                        match connect_to_phone_scp(&target_ip, target_port, &pc_name, &dev, ksc, store).await {
-                            Ok(()) => info!("Control `connect` to {target_ip}:{target_port} succeeded!"),
-                            Err(e) => warn!("Control `connect` to {target_ip}:{target_port} failed: {e}"),
+                        tokio::select! {
+                            _ = policy_lease.cancelled() => info!("Control `connect` cancelled after account/session change"),
+                            result = connect_to_phone_scp(&target_ip, target_port, &pc_name, &dev, ksc, store) => match result {
+                                Ok(()) if conn_flag.load(Ordering::SeqCst) => {
+                                    if let Err(error) = policy.note_success(&dev.device_id, true) {
+                                        warn!("Unable to clear manual-disconnect suppression: {error}");
+                                    }
+                                    info!("Control `connect` authenticated successfully");
+                                }
+                                Ok(()) => info!("Control `connect` accepted; waiting for authenticated data connection"),
+                                Err(error) => warn!("Control `connect` to {target_ip}:{target_port} failed: {error}"),
+                            },
                         }
                     });
                 }
@@ -3559,8 +3918,9 @@ async fn main() -> anyhow::Result<()> {
         let pc_name_dt = args.name.clone();
         let cmd_tx_dt = cmd_tx.clone();
         let conn_dt = is_connected.clone();
+        let policy_dt = seamless_policy.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_datatrans_server(dt_port, ksc_clone, store_clone, pc_name_dt, cmd_tx_dt, conn_dt).await {
+            if let Err(e) = run_datatrans_server(dt_port, ksc_clone, store_clone, pc_name_dt, cmd_tx_dt, conn_dt, policy_dt).await {
                 error!("OAF DataTrans server on :{dt_port} failed: {e}");
             }
         });
@@ -3579,6 +3939,8 @@ async fn main() -> anyhow::Result<()> {
     let disc_probe = discovery_reg.clone();
     let tx_probe = databus_rx_tx.clone();
     let probe_ip = local_ip.clone();
+    let probe_scp_port = args.scp_port;
+    let probe_policy = seamless_policy.clone();
     tokio::spawn(async move {
         match TcpListener::bind(("0.0.0.0", probe_port)).await {
             Ok(listener) => {
@@ -3594,6 +3956,8 @@ async fn main() -> anyhow::Result<()> {
                             disc_probe.clone(),
                             tx_probe.clone(),
                             probe_ip.clone(),
+                            probe_scp_port,
+                            probe_policy.clone(),
                         ));
                     }
                 }
@@ -3605,19 +3969,21 @@ async fn main() -> anyhow::Result<()> {
     let udp_port = args.probe_port;
     let pc_name_udp = args.name.clone();
     let store_udp = device_store.clone();
-    let conn_udp = is_connected.clone();
     let disc_udp = discovery_reg.clone();
     let tx_udp = databus_rx_tx.clone();
     let udp_ip = local_ip.clone();
+    let udp_scp_port = args.scp_port;
+    let udp_policy = seamless_policy.clone();
     tokio::spawn(async move {
         if let Err(e) = run_udp_lansdp_and_senseless(
             udp_port,
             pc_name_udp,
             store_udp,
-            conn_udp,
             disc_udp,
             tx_udp,
             udp_ip,
+            udp_scp_port,
+            udp_policy,
         )
         .await
         {
@@ -3627,8 +3993,9 @@ async fn main() -> anyhow::Result<()> {
 
     let store_ble = device_store.clone();
     let conn_ble = is_connected.clone();
+    let policy_ble = seamless_policy.clone();
     tokio::spawn(async move {
-        ble_adv::run_ble_wakeup_advertiser(store_ble, conn_ble).await;
+        ble_adv::run_ble_wakeup_advertiser(store_ble, conn_ble, policy_ble).await;
     });
 
     let listener = TcpListener::bind(("0.0.0.0", args.scp_port)).await?;
@@ -3636,12 +4003,23 @@ async fn main() -> anyhow::Result<()> {
     info!("Scan the QR code above with ColorOS 17 O+ Connect (or Camera / Quick Connect)...");
 
     loop {
-        let (stream, _) = listener.accept().await?;
-        tokio::spawn(handle_scp_client(
-            stream,
-            args.name.clone(),
-            shared_ksc.clone(),
-            device_store.clone(),
-        ));
+        let (stream, peer) = listener.accept().await?;
+        let mut lease = match seamless_policy.try_manual("", &peer.ip().to_string(), seamless::Direction::Inbound) {
+            Ok(lease) => lease,
+            Err(reason) => {
+                info!("Inbound SCP connection deferred: {reason:?}");
+                continue;
+            }
+        };
+        let pc_name = args.name.clone();
+        let ksc = shared_ksc.clone();
+        let store = device_store.clone();
+        let policy = seamless_policy.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = lease.cancelled() => info!("Inbound SCP cancelled after account/session change"),
+                _ = handle_scp_client(stream, pc_name, ksc, store, policy) => {},
+            }
+        });
     }
 }

@@ -41,7 +41,7 @@ class StartupReconnectTests(unittest.TestCase):
         self.controller.maybe_reconnect()
         self.controller.maybe_reconnect()
         with self.listener.accept()[0] as connection:
-            self.assertEqual(connection.recv(1024), b"connect\n")
+            self.assertEqual(connection.recv(1024), b"senseless\n")
         with self.assertRaises(TimeoutError):
             self.listener.accept()
 

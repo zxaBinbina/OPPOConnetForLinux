@@ -31,5 +31,6 @@ base64 = "0.22"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 webrtc = "0.12"
 bytes = "1"
+libc = "0.2"
 gstreamer = "0.23"
 gstreamer-app = "0.23"

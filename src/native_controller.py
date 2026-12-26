@@ -80,6 +80,7 @@ class NativeController(QObject):
     notificationsOn = value_property("notificationsOn", bool, preferencesChanged)
     hideDetails = value_property("hideDetails", bool, preferencesChanged)
     autoConnect = value_property("autoConnect", bool, preferencesChanged)
+    autoConnectHint = value_property("autoConnectHint", str, preferencesChanged)
     accountLoggedIn = value_property("accountLoggedIn", bool, accountChanged)
     accountName = value_property("accountName", str, accountChanged)
     accountAvatar = value_property("accountAvatar", str, accountChanged)
@@ -141,7 +142,8 @@ class NativeController(QObject):
                          remoteEnabled=False, remoteBusy=False, remoteReady=False, remoteActive=False,
                          remoteStatus="disabled", remoteMessage="", remoteDeviceCode="", remotePassword="",
                          remoteAllowPassword=True, remoteLockAfterEnd=True, remotePeer="", remoteHistory=[],
-                         notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True, logs="")
+                         notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True,
+                         autoConnectHint="自动发现同账号设备，免确认连接正在完善", logs="")
         self._remote_bridge = RemoteBridge(paths, attach=attach, parent=self)
         self._remote_bridge.changed.connect(self._sync_remote_state)
         self._remote_bridge.message.connect(self.toast.emit)
@@ -287,6 +289,18 @@ class NativeController(QObject):
                     expandActive=bool(screen_state.get("expand_active")),
                     expandMode=int(screen_state.get("expand_mode", 0) or 0))
         self._sync_account_state()
+        seamless = self.paths.read_json("oplus-connectd-seamless.json", {}) if running else {}
+        if not self.data["autoConnect"]:
+            automatic_hint = "已关闭自动连接"
+        elif connected:
+            automatic_hint = "已连接；手动断开后当天暂停自动连接"
+        elif not self.data["accountLoggedIn"]:
+            automatic_hint = "登录手机使用的同一账号后自动发现设备"
+        elif not seamless.get("transport_ready"):
+            automatic_hint = "同账号设备发现已启用，免确认连接认证尚未就绪"
+        else:
+            automatic_hint = "自动连接同账号设备，手动断开后当天暂停"
+        self.update(self.preferencesChanged, autoConnectHint=automatic_hint)
         self._notes_bridge.renew_if_needed()
         if time.monotonic() - self.last_remote_check >= 5.0:
             self.refreshRemoteStatus()
@@ -312,7 +326,9 @@ class NativeController(QObject):
                 and not self.startup_reconnect_attempted
                 and (self.paths.runtime / "oplus-connectd.sock").exists()):
             self.startup_reconnect_attempted = True
-            self.command("connect")
+            # Automatic startup must use the authenticated senseless path. An
+            # ordinary outbound UKEY2 connect asks the phone for confirmation.
+            self.command("senseless")
 
     @Slot()
     def maybe_list_files(self):

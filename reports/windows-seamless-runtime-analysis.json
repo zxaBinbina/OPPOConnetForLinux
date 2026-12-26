@@ -1,0 +1,639 @@
+{
+  "source_sha256": "d74cf6d1a2d0fcf20ee30d94a34c80ee1cae73788ae800031c2741f8546757cf",
+  "file_bytes": 130990,
+  "complete_prefix_bytes": 130720,
+  "discarded_tail_bytes": 270,
+  "recovery_requested": true,
+  "record_error": {
+    "reason": "truncated record",
+    "offset": 130720,
+    "metadata_length": 262,
+    "data_length": 199,
+    "metadata_bytes": 262,
+    "data_bytes": 0
+  },
+  "records": 302,
+  "data_bytes": 49604,
+  "operations": {
+    "sendto": 118,
+    "recvfrom": 141,
+    "recv": 20,
+    "send": 23
+  },
+  "invalid_metadata_records": 0,
+  "self_loop_records_skipped": 50,
+  "sdp": {
+    "methods": {
+      "tx": {
+        "SENSELESS": 16,
+        "QUERY": 62,
+        "ANNOUNCE": 47
+      },
+      "rx": {
+        "QUERY": 47,
+        "SENSELESS-ACK": 2,
+        "ANNOUNCE": 27
+      }
+    },
+    "digest_comparison": {
+      "equal": 76
+    },
+    "all_peer_digests_match": true,
+    "field_byte_lengths": {
+      "CSP": [
+        [
+          5,
+          92
+        ]
+      ],
+      "DMS": [
+        [
+          1,
+          201
+        ]
+      ],
+      "DN": [
+        [
+          15,
+          125
+        ],
+        [
+          32,
+          76
+        ]
+      ],
+      "DSP": [
+        [
+          5,
+          201
+        ]
+      ],
+      "DT": [
+        [
+          1,
+          201
+        ]
+      ],
+      "NS": [
+        [
+          10,
+          201
+        ]
+      ],
+      "NSDATA": [
+        [
+          0,
+          76
+        ]
+      ],
+      "VIRTUAL_IP": [
+        [
+          13,
+          201
+        ]
+      ]
+    }
+  },
+  "tcp_connections": 2,
+  "scp_sessions": 2,
+  "framing": {
+    "unrecognized_datagram": 21,
+    "Hello": 4,
+    "Sync": 4,
+    "OobkeyBuild": 2,
+    "OobkeyProcess": 8,
+    "OobkeyFinished": 2,
+    "opaque_after_oob_finished": 10
+  },
+  "incomplete_tcp_streams": 0,
+  "incomplete_tcp_bytes": 0,
+  "sessions": [
+    {
+      "index": 1,
+      "connection_index": 1,
+      "initiator": "windows",
+      "frames": 15,
+      "types": {
+        "Hello": 2,
+        "Sync": 2,
+        "OobkeyBuild": 1,
+        "OobkeyProcess": 4,
+        "OobkeyFinished": 1,
+        "opaque_after_oob_finished": 5
+      },
+      "oob_finished_observed": true,
+      "sync_key_types": {
+        "tx": {
+          "OOBKEY": 1
+        },
+        "rx": {
+          "BOTH": 1
+        }
+      },
+      "duration_ms": 115,
+      "events": [
+        {
+          "direction": "tx",
+          "payload_bytes": 54,
+          "encrypted_flag": false,
+          "type": "Hello",
+          "body_bytes": 52,
+          "offset_ms": 0
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 54,
+          "encrypted_flag": false,
+          "type": "Hello",
+          "body_bytes": 52,
+          "offset_ms": 10
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 41,
+          "encrypted_flag": false,
+          "type": "Sync",
+          "body_bytes": 37,
+          "key_type": "OOBKEY",
+          "offset_ms": 11
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 54,
+          "encrypted_flag": false,
+          "type": "Sync",
+          "body_bytes": 50,
+          "key_type": "BOTH",
+          "offset_ms": 22
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 24,
+          "encrypted_flag": false,
+          "type": "OobkeyBuild",
+          "body_bytes": 20,
+          "oob": {
+            "operation": 0,
+            "fields": {
+              "op": {
+                "type": "integer",
+                "digits": 1
+              },
+              "ver": {
+                "type": "array",
+                "items": 1
+              }
+            },
+            "unknown_fields": 0,
+            "version_enum": "512",
+            "version_type": "integer_array"
+          },
+          "offset_ms": 23
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 22,
+          "encrypted_flag": false,
+          "type": "OobkeyProcess",
+          "body_bytes": 18,
+          "oob": {
+            "operation": 1,
+            "fields": {
+              "op": {
+                "type": "integer",
+                "digits": 1
+              },
+              "ver": {
+                "type": "integer",
+                "digits": 3
+              }
+            },
+            "unknown_fields": 0,
+            "version_enum": "512",
+            "version_type": "integer"
+          },
+          "offset_ms": 39
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 203,
+          "encrypted_flag": false,
+          "type": "OobkeyProcess",
+          "body_bytes": 198,
+          "oob": {
+            "operation": 200,
+            "fields": {
+              "id": {
+                "type": "string",
+                "bytes": 44
+              },
+              "keyId": {
+                "type": "string",
+                "bytes": 14
+              },
+              "keyListVer": {
+                "type": "integer",
+                "digits": 1
+              },
+              "op": {
+                "type": "integer",
+                "digits": 3
+              },
+              "region": {
+                "type": "string",
+                "bytes": 2
+              },
+              "salt": {
+                "type": "string",
+                "bytes": 44
+              },
+              "ts": {
+                "type": "integer",
+                "digits": 13
+              },
+              "type": {
+                "type": "integer",
+                "digits": 1
+              }
+            },
+            "unknown_fields": 0
+          },
+          "offset_ms": 40
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 273,
+          "encrypted_flag": false,
+          "type": "OobkeyProcess",
+          "body_bytes": 268,
+          "oob": {
+            "operation": 201,
+            "fields": {
+              "ets": {
+                "type": "string",
+                "bytes": 32
+              },
+              "id": {
+                "type": "string",
+                "bytes": 44
+              },
+              "keyId": {
+                "type": "string",
+                "bytes": 66
+              },
+              "keyListVer": {
+                "type": "integer",
+                "digits": 1
+              },
+              "op": {
+                "type": "integer",
+                "digits": 3
+              },
+              "salt": {
+                "type": "string",
+                "bytes": 44
+              },
+              "type": {
+                "type": "integer",
+                "digits": 1
+              }
+            },
+            "unknown_fields": 0
+          },
+          "offset_ms": 64
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 55,
+          "encrypted_flag": false,
+          "type": "OobkeyProcess",
+          "body_bytes": 51,
+          "oob": {
+            "operation": 204,
+            "fields": {
+              "ets": {
+                "type": "string",
+                "bytes": 32
+              },
+              "op": {
+                "type": "integer",
+                "digits": 3
+              }
+            },
+            "unknown_fields": 0
+          },
+          "offset_ms": 64
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 16,
+          "encrypted_flag": false,
+          "type": "OobkeyFinished",
+          "body_bytes": 12,
+          "offset_ms": 97
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 60,
+          "encrypted_flag": false,
+          "type": "opaque_after_oob_finished",
+          "offset_ms": 98
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 60,
+          "encrypted_flag": true,
+          "type": "opaque_after_oob_finished",
+          "offset_ms": 106
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 30,
+          "encrypted_flag": false,
+          "type": "opaque_after_oob_finished",
+          "offset_ms": 106
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 22,
+          "encrypted_flag": true,
+          "type": "opaque_after_oob_finished",
+          "offset_ms": 115
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 33,
+          "encrypted_flag": false,
+          "type": "opaque_after_oob_finished",
+          "offset_ms": 115
+        }
+      ],
+      "omitted_events": 0
+    },
+    {
+      "index": 2,
+      "connection_index": 2,
+      "initiator": "windows",
+      "frames": 15,
+      "types": {
+        "Hello": 2,
+        "Sync": 2,
+        "OobkeyBuild": 1,
+        "OobkeyProcess": 4,
+        "OobkeyFinished": 1,
+        "opaque_after_oob_finished": 5
+      },
+      "oob_finished_observed": true,
+      "sync_key_types": {
+        "tx": {
+          "OOBKEY": 1
+        },
+        "rx": {
+          "BOTH": 1
+        }
+      },
+      "duration_ms": 177,
+      "events": [
+        {
+          "direction": "tx",
+          "payload_bytes": 54,
+          "encrypted_flag": false,
+          "type": "Hello",
+          "body_bytes": 52,
+          "offset_ms": 0
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 54,
+          "encrypted_flag": false,
+          "type": "Hello",
+          "body_bytes": 52,
+          "offset_ms": 85
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 41,
+          "encrypted_flag": false,
+          "type": "Sync",
+          "body_bytes": 37,
+          "key_type": "OOBKEY",
+          "offset_ms": 86
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 54,
+          "encrypted_flag": false,
+          "type": "Sync",
+          "body_bytes": 50,
+          "key_type": "BOTH",
+          "offset_ms": 95
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 24,
+          "encrypted_flag": false,
+          "type": "OobkeyBuild",
+          "body_bytes": 20,
+          "oob": {
+            "operation": 0,
+            "fields": {
+              "op": {
+                "type": "integer",
+                "digits": 1
+              },
+              "ver": {
+                "type": "array",
+                "items": 1
+              }
+            },
+            "unknown_fields": 0,
+            "version_enum": "512",
+            "version_type": "integer_array"
+          },
+          "offset_ms": 96
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 22,
+          "encrypted_flag": false,
+          "type": "OobkeyProcess",
+          "body_bytes": 18,
+          "oob": {
+            "operation": 1,
+            "fields": {
+              "op": {
+                "type": "integer",
+                "digits": 1
+              },
+              "ver": {
+                "type": "integer",
+                "digits": 3
+              }
+            },
+            "unknown_fields": 0,
+            "version_enum": "512",
+            "version_type": "integer"
+          },
+          "offset_ms": 106
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 203,
+          "encrypted_flag": false,
+          "type": "OobkeyProcess",
+          "body_bytes": 198,
+          "oob": {
+            "operation": 200,
+            "fields": {
+              "id": {
+                "type": "string",
+                "bytes": 44
+              },
+              "keyId": {
+                "type": "string",
+                "bytes": 14
+              },
+              "keyListVer": {
+                "type": "integer",
+                "digits": 1
+              },
+              "op": {
+                "type": "integer",
+                "digits": 3
+              },
+              "region": {
+                "type": "string",
+                "bytes": 2
+              },
+              "salt": {
+                "type": "string",
+                "bytes": 44
+              },
+              "ts": {
+                "type": "integer",
+                "digits": 13
+              },
+              "type": {
+                "type": "integer",
+                "digits": 1
+              }
+            },
+            "unknown_fields": 0
+          },
+          "offset_ms": 107
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 273,
+          "encrypted_flag": false,
+          "type": "OobkeyProcess",
+          "body_bytes": 268,
+          "oob": {
+            "operation": 201,
+            "fields": {
+              "ets": {
+                "type": "string",
+                "bytes": 32
+              },
+              "id": {
+                "type": "string",
+                "bytes": 44
+              },
+              "keyId": {
+                "type": "string",
+                "bytes": 66
+              },
+              "keyListVer": {
+                "type": "integer",
+                "digits": 1
+              },
+              "op": {
+                "type": "integer",
+                "digits": 3
+              },
+              "salt": {
+                "type": "string",
+                "bytes": 44
+              },
+              "type": {
+                "type": "integer",
+                "digits": 1
+              }
+            },
+            "unknown_fields": 0
+          },
+          "offset_ms": 127
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 55,
+          "encrypted_flag": false,
+          "type": "OobkeyProcess",
+          "body_bytes": 51,
+          "oob": {
+            "operation": 204,
+            "fields": {
+              "ets": {
+                "type": "string",
+                "bytes": 32
+              },
+              "op": {
+                "type": "integer",
+                "digits": 3
+              }
+            },
+            "unknown_fields": 0
+          },
+          "offset_ms": 128
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 16,
+          "encrypted_flag": false,
+          "type": "OobkeyFinished",
+          "body_bytes": 12,
+          "offset_ms": 159
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 60,
+          "encrypted_flag": false,
+          "type": "opaque_after_oob_finished",
+          "offset_ms": 161
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 60,
+          "encrypted_flag": true,
+          "type": "opaque_after_oob_finished",
+          "offset_ms": 169
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 30,
+          "encrypted_flag": false,
+          "type": "opaque_after_oob_finished",
+          "offset_ms": 170
+        },
+        {
+          "direction": "rx",
+          "payload_bytes": 22,
+          "encrypted_flag": true,
+          "type": "opaque_after_oob_finished",
+          "offset_ms": 175
+        },
+        {
+          "direction": "tx",
+          "payload_bytes": 33,
+          "encrypted_flag": false,
+          "type": "opaque_after_oob_finished",
+          "offset_ms": 177
+        }
+      ],
+      "omitted_events": 0
+    }
+  ],
+  "raw_content_published": false,
+  "account_values_published": false,
+  "linux_account_authentication_verified": false
+}

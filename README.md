@@ -1,12 +1,12 @@
 # 非官方 OPPO 互联 Linux 版 — 移植研究
 
-这是针对目录中 O+ Connect 17.100.15 Windows 安装包的移植项目。当前主路线为 Rust 原生连接后端和中文 Qt 桌面界面；原 Wine 实验保留供研究和回滚。手机配对和数据同步仍需端到端验证。
+这是针对目录中 O+ Connect 17.100.15 Windows 安装包的移植项目。当前主路线为 Rust 原生连接后端和中文 Qt 桌面界面；原 Wine 实验保留供研究和回滚。常规手机配对与数据同步已有实机验证，同账号免确认连接和官方手机远控仍在移植中。
 
 官方 Windows “远程控制电脑”的被控接收端研究见 [控制面逆向记录](reports/Windows远程控制接收端逆向.md)、[媒体、输入与握手协议](reports/Windows远控媒体输入与握手协议.md) 和 [成功会话抓包分析](reports/Windows远控成功会话抓包分析.md)。已恢复部分桌面消息、VK/UTF-16 输入、P2P/转发切换，以及 Oray UDP/CRC、RSA 握手、KCP 私有头与两个加密分支；成功抓包确认手机直连和多种传输并存。完整加密内层媒体/输入与 Saddc/ORTC 选择仍待恢复，兼容官方手机的 Linux 远控接收端尚未实现。
 
 2026-12-26 更新：已实现远控云信令、单层/双层业务消息解析，以及独立的 Linux 桌面采集和键鼠输入进程；SDK 登录、业务复用及完整媒体封装仍待恢复。新增四个官方 DLL 的记录入口，Windows 中文测试脚本按 ANSI / GBK 打包。实现、验证和人工测试挂起清单见 [远控移植续接进展](reports/远控移植续接进展.md)。软件英文显示名沿用用户指定的 `Official OPPO Connect For Linux`。
 
-同账号、同局域网自动连接的专项研究见 [Windows 同账号局域网无感连接逆向](reports/Windows同账号局域网无感连接逆向.md)。已恢复 LanSdp 无感发现报文、账号摘要筛选、NSDP 云候选入口及暂停/黑名单/退避机制，并梳理其与远控接收端的账号关联；完整同账号认证握手仍待恢复，本轮仅产出文档。
+当前优先推进同账号免确认连接：本机 Heytap 发现摘要、LanSdp 校验与自动连接策略已接入；真实官方录制包含两次 OOBKEY 协商，均到达 Finished 并进入后续加密通信，本机摘要与 Windows、手机对应一致。Linux 端完整认证仍待 NDSF 授权、TrustRing 和 OOB 适配，自动认证就绪状态保持关闭。实现、录制分析及待办见 [同账号无感连接实现进展](reports/同账号无感连接实现进展.md)，此前静态研究见 [Windows 同账号局域网无感连接逆向](reports/Windows同账号局域网无感连接逆向.md)。
 
 完整功能清单、依赖与验证结果见 [移植分析](reports/移植分析.md)。
 
@@ -24,14 +24,14 @@
 
 需要系统 Rust / Cargo、PySide6、GStreamer 运行库，以及 `wl-clipboard` 和 KDE 通知服务。当前 Fedora 缺失的 GStreamer app 开发文件由构建脚本下载并解包到项目 `work/native-sysroot`，不需要管理员权限。Cargo 依赖使用仓库中的锁文件。
 
-界面提供扫码配对、文件列表与分页、收发文件、通知、剪贴板设置及托盘。实验配对数据位于 `work/native-config`；IPC 位于用户运行目录下按项目区分的私有目录。接收文件使用系统下载目录中的 `O+Connect` 子目录。文件编辑回写和便签账号同步尚未完成。
+界面提供扫码配对、文件列表与分页、收发文件、编辑回写、通知、剪贴板设置、统一账号、云便签及托盘。实验配对数据位于 `work/native-config`；IPC 位于用户运行目录下按项目区分的私有目录。接收文件使用系统下载目录中的 `O+Connect` 子目录。具体实机结果见 [当前进展](reports/当前进展.md)。
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_native*.py' -v
 ./scripts/run-native.sh --smoke-test --screenshot logs/native-smoke.png
 ```
 
-自动运行检查已确认原生服务、二维码生成、Qt 界面、本地控制及 OShare 通道可用，后端协议测试 22 项通过、1 项上游忽略。以上不代表手机配对和文件传输已经验证。详情见 [原生实现](reports/原生实现.md)。
+当前完整后端测试 67 项通过、1 项上游 Portal 交互测试忽略，release 构建通过。常规配对、文件传输、剪贴板和通知已有实机验证；同账号无感认证与官方手机远控仍须完成实现及端到端验证。早期原生路线记录见 [原生实现](reports/原生实现.md)。
 
 桌面安装脚本将原生入口和 Dolphin 的“通过 OPPO 互联发送到手机”菜单写入当前用户目录；`./scripts/uninstall-desktop.sh` 可移除这些入口。菜单发送需要原生客户端已连接手机。`python3 tools/probe_native.py` 使用合成设备检查 OAF 认证与断开状态，不代表真实手机配对。
 
@@ -113,3 +113,9 @@ python3 tools/build_desktop_entry.py --compat
 桌面入口生成器只写项目 `dist` 目录；安装脚本需在用户桌面环境执行，将入口写入当前用户的应用目录。
 
 安装包和解包产物仅用于本地研究，不纳入本仓库的代码提交。
+
+## 许可证
+
+本项目自有代码采用 [MITNC-1.1（MIT + No Capture）](LICENSE)，版权归 `zxabinbina`（2026）所有。许可证原文取自 [the-shop/mitnc 的 1.1 版本](https://github.com/the-shop/mitnc/blob/8dea197056e82416279401cd7223d6ff8ad0f198/LICENSE)。
+
+第三方代码保留原许可证；原生后端上游的 MIT 声明和来源分别见 [native/oplus-connectd/LICENSE](native/oplus-connectd/LICENSE) 与 [UPSTREAM.md](native/oplus-connectd/UPSTREAM.md)。
