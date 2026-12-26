@@ -112,6 +112,12 @@ pub fn peer_authenticated(device_id: &str) -> bool {
     let binding: [u8;32] = Sha256::digest(session.to_string().as_bytes()).into();
     authenticated_peers().lock().unwrap_or_else(|e|e.into_inner()).get(&device_id.to_ascii_uppercase()) == Some(&binding)
 }
+pub(crate) fn peer_has_account_binding(device_id: &str) -> bool {
+    authenticated_peers().lock().unwrap_or_else(|e|e.into_inner()).contains_key(&device_id.to_ascii_uppercase())
+}
+pub(crate) fn clear_peer_authenticated(device_id: &str) {
+    authenticated_peers().lock().unwrap_or_else(|e|e.into_inner()).remove(&device_id.to_ascii_uppercase());
+}
 
 fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_secs_f64()).unwrap_or(0.0)

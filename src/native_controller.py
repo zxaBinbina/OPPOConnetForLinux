@@ -143,7 +143,7 @@ class NativeController(QObject):
                          remoteStatus="disabled", remoteMessage="", remoteDeviceCode="", remotePassword="",
                          remoteAllowPassword=True, remoteLockAfterEnd=True, remotePeer="", remoteHistory=[],
                          notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True,
-                         autoConnectHint="自动发现同账号设备，免确认连接正在完善", logs="")
+                         autoConnectHint="自动发现并连接同账号设备", logs="")
         self._remote_bridge = RemoteBridge(paths, attach=attach, parent=self)
         self._remote_bridge.changed.connect(self._sync_remote_state)
         self._remote_bridge.message.connect(self.toast.emit)
@@ -296,8 +296,14 @@ class NativeController(QObject):
             automatic_hint = "已连接；手动断开后当天暂停自动连接"
         elif not self.data["accountLoggedIn"]:
             automatic_hint = "登录手机使用的同一账号后自动发现设备"
+        elif not seamless.get("account_ready"):
+            automatic_hint = "正在准备同账号设备的连接认证"
         elif not seamless.get("transport_ready"):
-            automatic_hint = "同账号设备发现已启用，免确认连接认证尚未就绪"
+            automatic_hint = "正在启动自动连接服务"
+        elif seamless.get("blocked", {}).get("ManuallyDisconnected"):
+            automatic_hint = "已手动断开，今天暂停自动连接；点击连接可恢复"
+        elif seamless.get("blocked", {}).get("RetryBackoff"):
+            automatic_hint = "正在等待重试，将自动连接同账号设备"
         else:
             automatic_hint = "自动连接同账号设备，手动断开后当天暂停"
         self.update(self.preferencesChanged, autoConnectHint=automatic_hint)

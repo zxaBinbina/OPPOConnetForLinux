@@ -6,7 +6,8 @@
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hkdf::Hkdf;
-use p256::{ecdsa::Signature as P256Signature, elliptic_curve::sec1::ToEncodedPoint, PublicKey};
+use p256::{ecdsa::Signature as P256Signature, elliptic_curve::sec1::ToEncodedPoint,
+    pkcs8::DecodePublicKey, PublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -18,6 +19,7 @@ pub const VERSION_512: u16 = 512;
 /// Local implementation budget, not an asserted official protocol maximum.
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_KEY_ID_BYTES: usize = 256;
+const MAX_OFFERED_VERSIONS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -106,6 +108,38 @@ pub fn decode_public_key(bytes: &OpaqueBytes<64>) -> Result<PublicKey, Error> {
     PublicKey::from_sec1_bytes(&point).map_err(|_| Error::InvalidKey)
 }
 
+/// The phone's local wire format is the bare 64-byte P-256 point. Its service
+/// signature verifier reconstructs SPKI before checking the registration proof.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RegisteredKey(Vec<u8>);
+impl RegisteredKey {
+    pub fn from_public_key(key: &PublicKey) -> Result<Self, Error> {
+        Ok(Self(encode_public_key(key).as_bytes().to_vec()))
+    }
+    pub fn public_key(&self) -> Result<PublicKey, Error> {
+        match self.0.len() {
+            64 => decode_public_key(&OpaqueBytes::new(self.0.as_slice().try_into().map_err(|_|Error::InvalidKey)?)),
+            65 if self.0[0] == 4 => PublicKey::from_sec1_bytes(&self.0).map_err(|_|Error::InvalidKey),
+            91 => PublicKey::from_public_key_der(&self.0).map_err(|_|Error::InvalidKey),
+            _ => Err(Error::InvalidKey),
+        }
+    }
+    fn from_value(value: Value) -> Result<Self, Error> {
+        let encoded = value.as_str().ok_or(Error::InvalidField)?;
+        if !matches!(encoded.len(),88|124) { return Err(Error::InvalidField); }
+        let key=Self(STANDARD.decode(encoded).map_err(|_|Error::InvalidField)?);
+        key.public_key()?; Ok(key)
+    }
+}
+impl Serialize for RegisteredKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok,S::Error> {
+        serializer.serialize_str(&STANDARD.encode(&self.0))
+    }
+}
+impl fmt::Debug for RegisteredKey {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result { f.write_str("RegisteredKey { redacted }") }
+}
+
 /// 0x140ad43a4: salt is client||server and info is server||client, using
 /// their Base64 text, rather than the decoded salts.
 pub struct SessionKey([u8; 32]);
@@ -152,12 +186,37 @@ impl Drop for SessionKey { fn drop(&mut self) { self.0.fill(0); } }
 pub const SERVER_TIMESTAMP_OFFSET: u64 = 3_600_000;
 pub const CLIENT_TIMESTAMP_OFFSET: u64 = 7_200_000;
 
-/// 0x140ad196d/0x140aac95e: each sender signs its own salt first, then
-/// the peer's salt, then the Base64 text of the temporary P-256 point.
+/// Diagnostics retain only known field names, types and lengths, never values.
+pub fn diagnostic_shape(message: &ScpWrapData) -> String {
+    if message.data.len() > MAX_BODY_BYTES { return "oversized".into(); }
+    let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(&message.data) else {
+        return "non-json".into();
+    };
+    let names = ["ver", "id", "keyId", "keyListVer", "type", "region", "salt", "ts", "ets", "tpk", "tpks", "pk", "pkv", "pks"];
+    let op = fields.get("op").and_then(Value::as_u64).filter(|value| matches!(value, 0 | 1 | 200..=205));
+    let mut shape = vec![format!("op={op:?}")];
+    for name in names {
+        if let Some(value) = fields.get(name) {
+            let kind = match value {
+                Value::String(value) => format!("string({})", value.len()),
+                Value::Array(value) => format!("array({})", value.len()),
+                Value::Object(value) => format!("object({})", value.len()),
+                Value::Number(_) => "number".into(),
+                Value::Bool(_) => "boolean".into(),
+                Value::Null => "null".into(),
+            };
+            shape.push(format!("{name}:{kind}"));
+        }
+    }
+    shape.join(",")
+}
+
+/// Phone x8.i.s/v and account.negotiate.v2.d: temporary point text first,
+/// followed by the sender's salt and the peer's salt, all as Base64 text.
 pub fn key_change_signing_input(own_salt: &OpaqueBytes<32>, peer_salt: &OpaqueBytes<32>,
     public_key: &OpaqueBytes<64>) -> Vec<u8> {
-    format!("{}{}{}", STANDARD.encode(own_salt.as_bytes()), STANDARD.encode(peer_salt.as_bytes()),
-        STANDARD.encode(public_key.as_bytes())).into_bytes()
+    format!("{}{}{}", STANDARD.encode(public_key.as_bytes()), STANDARD.encode(own_salt.as_bytes()),
+        STANDARD.encode(peer_salt.as_bytes())).into_bytes()
 }
 
 pub struct SessionKeys { key: SessionKey, iv: [u8; 12] }
@@ -250,8 +309,8 @@ fn serialize_optional_proof<S: serde::Serializer>(value: &Option<OpaqueBytes<24>
 pub struct KeyChange {
     pub tpk: OpaqueBytes<64>,
     pub tpks: Signature,
-    pub pk: Option<OpaqueBytes<64>>,
-    pub pkv: u32,
+    pub pk: Option<RegisteredKey>,
+    pub pkv: u64,
     pub pks: Option<Signature>,
 }
 
@@ -321,6 +380,15 @@ fn region_valid(value: &str) -> bool {
     value.len() == 2 && value.bytes().all(|byte| byte.is_ascii_uppercase())
 }
 
+fn validate_version_offer(versions: &[u16]) -> Result<(), Error> {
+    if versions.is_empty() || versions.len() > MAX_OFFERED_VERSIONS || !versions.contains(&VERSION_512) {
+        return Err(Error::UnsupportedVersion);
+    }
+    let distinct: std::collections::BTreeSet<_> = versions.iter().copied().collect();
+    if distinct.len() != versions.len() {return Err(Error::InvalidField);}
+    Ok(())
+}
+
 impl Message {
     pub fn decode(message: &ScpWrapData) -> Result<Self, Error> {
         if message.data.len() > MAX_BODY_BYTES { return Err(Error::BodyTooLarge); }
@@ -332,10 +400,11 @@ impl Message {
             (msg_type::OOBKEY_BUILD, 0) => {
                 let offered = wire.ver.ok_or(Error::InvalidField)?;
                 let versions = offered.as_array().ok_or(Error::InvalidField)?;
-                if versions.len() != 1 { return Err(Error::UnsupportedVersion); }
-                let version = versions[0].as_u64().ok_or(Error::InvalidField)?;
-                if version != u64::from(VERSION_512) { return Err(Error::UnsupportedVersion); }
-                Self::ClientVersion(ClientVersion::default())
+                if versions.is_empty() || versions.len() > MAX_OFFERED_VERSIONS { return Err(Error::UnsupportedVersion); }
+                let versions=versions.iter().map(|value|value.as_u64().and_then(|version|u16::try_from(version).ok())
+                    .ok_or(Error::InvalidField)).collect::<Result<Vec<_>,_>>()?;
+                validate_version_offer(&versions)?;
+                Self::ClientVersion(ClientVersion {ver:versions})
             }
             (msg_type::OOBKEY_PROCESS, 1) => {
                 if integer(wire.ver)? != u64::from(VERSION_512) { return Err(Error::UnsupportedVersion); }
@@ -352,14 +421,15 @@ impl Message {
                 key_list_ver: integer(wire.key_list_ver)?,
                 account_type: integer(wire.account_type)?.try_into().map_err(|_| Error::InvalidField)?,
                 salt: OpaqueBytes::from_value(wire.salt)?,
-                ets: match wire.ets { Some(Value::String(ref value)) if value.is_empty() => None,
+                ets: match wire.ets { None | Some(Value::Null) => None,
+                    Some(Value::String(ref value)) if value.is_empty() => None,
                     value => Some(OpaqueBytes::from_value(value)?) },
             }),
             (msg_type::OOBKEY_PROCESS, op @ (202 | 203)) => {
                 let value = KeyChange {
                     tpk: OpaqueBytes::from_value(wire.tpk)?, tpks: Signature::from_value(wire.tpks)?,
-                    pk: wire.pk.map(|value| OpaqueBytes::from_value(Some(value))).transpose()?,
-                    pkv: integer(wire.pkv)?.try_into().map_err(|_| Error::InvalidField)?,
+                    pk: wire.pk.map(RegisteredKey::from_value).transpose()?,
+                    pkv: wire.pkv.map(|value| integer(Some(value))).transpose()?.unwrap_or(0),
                     pks: wire.pks.map(|value| Signature::from_value(Some(value))).transpose()?,
                 };
                 if op == 202 { Self::ClientKeyChange(value) } else { Self::ServerKeyChange(value) }
@@ -376,13 +446,14 @@ impl Message {
 
     fn validate(&self) -> Result<(), Error> {
         match self {
-            Self::ClientVersion(version) if version.ver != [VERSION_512] => Err(Error::UnsupportedVersion),
+            Self::ClientVersion(version) => validate_version_offer(&version.ver),
             Self::ServerVersion(version) if version.ver != VERSION_512 => Err(Error::UnsupportedVersion),
             Self::ClientHello(hello) if !key_id_valid(&hello.key_id) || !region_valid(&hello.region) => Err(Error::InvalidField),
             Self::ServerHello(hello) if !key_id_valid(&hello.key_id) => Err(Error::InvalidField),
             Self::ClientKeyChange(change) | Self::ServerKeyChange(change) => {
+                if change.pkv > i64::MAX as u64 {return Err(Error::InvalidField);}
                 decode_public_key(&change.tpk)?;
-                if let Some(key) = change.pk.as_ref() { decode_public_key(key)?; }
+                if let Some(key) = change.pk.as_ref() { key.public_key()?; }
                 Ok(())
             },
             _ => Ok(()),
@@ -476,6 +547,18 @@ mod tests {
     }
 
     #[test]
+    fn key_change_signature_matches_independent_openssl_tpk_first_vector() {
+        use p256::ecdsa::{signature::Verifier, VerifyingKey};
+        let public=hex::decode("3059301306072a8648ce3d020106082a8648ce3d030107034200047e82334d9c969e3c394cfeb40af24d850038a9ab65b7ab8270aff86869fe626e906122d5a82c1c436c679b12ff53b33fa19e4c1a1249d61406d829280f201371").unwrap();
+        let signature=hex::decode("3045022100d137a7efccfc23564bf67b930ea2baba1116bacc21ada0556e50dee5818b2d5702202ebf0d23bd9c873c71d0de9ba30abd00df447229e348670d5ff0ae7258b4e7f7").unwrap();
+        let key=VerifyingKey::from(PublicKey::from_public_key_der(&public).unwrap());
+        let signature=P256Signature::from_der(&signature).unwrap();
+        let client=OpaqueBytes::new([17;32]); let server=OpaqueBytes::new([34;32]); let temporary=OpaqueBytes::new([51;64]);
+        key.verify(&key_change_signing_input(&client,&server,&temporary),&signature).unwrap();
+        let old_order=format!("{}{}{}",STANDARD.encode(client.as_bytes()),STANDARD.encode(server.as_bytes()),STANDARD.encode(temporary.as_bytes()));
+        assert!(key.verify(old_order.as_bytes(),&signature).is_err());
+    }
+    #[test]
     fn hkdf_and_timestamp_proofs_match_independent_python_vectors() {
         let client = OpaqueBytes::new([17; 32]);
         let server = OpaqueBytes::new([34; 32]);
@@ -540,6 +623,15 @@ mod tests {
     }
 
     #[test]
+    fn inbound_phone_version_list_selects_the_supported_profile_without_downgrading() {
+        let offer=ScpWrapData {msg_type:msg_type::OOBKEY_BUILD,data:br#"{"op":0,"ver":[256,512]}"#.to_vec()};
+        assert_eq!(Message::decode(&offer).unwrap(),Message::ClientVersion(ClientVersion {ver:vec![256,512]}));
+        for versions in [vec![256],vec![512,512],(0..17).chain([512]).collect()] {
+            let bad=Message::ClientVersion(ClientVersion {ver:versions});
+            assert!(bad.encode().is_err());
+        }
+    }
+    #[test]
     fn unsupported_or_mistyped_versions_cannot_be_selected() {
         for version in [json!([512]), json!("512"), json!(512.0), json!(true), json!(513), Value::Null] {
             let mut negotiation = ClientVersionNegotiation::default();
@@ -589,11 +681,17 @@ mod tests {
     #[test]
     fn required_fields_types_and_text_budgets_are_checked() {
         for (message, fields) in [(client(), vec!["id","keyId","keyListVer","type","region","salt","ts"]),
-                                  (server(), vec!["id","keyId","keyListVer","type","salt","ets"])] {
+                                  (server(), vec!["id","keyId","keyListVer","type","salt"])] {
             for field in fields {
                 let mut missing = value(message.clone()); missing.as_object_mut().unwrap().remove(field);
                 assert!(Message::decode(&process(missing)).is_err());
             }
+        }
+        for absent in [None, Some(Value::Null), Some(json!(""))] {
+            let mut hello=value(server());
+            hello.as_object_mut().unwrap().remove("ets");
+            if let Some(value)=absent {hello["ets"]=value;}
+            assert!(matches!(Message::decode(&process(hello)).unwrap(), Message::ServerHello(ServerHello {ets:None,..})));
         }
         for (field, bad) in [("type", json!(true)), ("keyListVer", json!(0.0)), ("ts", json!(-1)),
                              ("keyId", json!("x".repeat(MAX_KEY_ID_BYTES+1))), ("keyId", json!("private\nvalue")),

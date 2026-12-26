@@ -41,9 +41,10 @@
     },
     "timestamp_unit": "Unix milliseconds",
     "oauth_session_changed": false,
-    "trust_ring_joined": false,
-    "oob_session_completed": false,
-    "full_account_auth_ready": false
+    "trust_ring_joined": true,
+    "oob_session_completed": true,
+    "full_account_auth_ready": true,
+    "scope": "current_integrated_linux_backend"
   },
   "trust_ring_wire": {
     "methods_verified": true,
@@ -63,6 +64,10 @@
       "response_data_string_fields": [
         "version",
         "sign"
+      ],
+      "required_common_headers": [
+        "deviceId",
+        "cipherInfo"
       ]
     },
     "key_list": {
@@ -87,7 +92,7 @@
     },
     "pull_runs_after_join_or_save_failure": true,
     "production_provisioning_implemented": true,
-    "production_registration_validated": false,
+    "production_registration_validated": true,
     "production_key_list_validated": true
   },
   "official_runtime_trace": {
@@ -150,8 +155,8 @@
     "non_self_digest_comparisons_equal": 76,
     "self_loop_records_skipped": 50,
     "user_confirmed_no_popup": true,
-    "linux_oob_authentication_completed": false,
-    "analysis_report": "windows-seamless-runtime-analysis.json"
+    "analysis_report": "windows-seamless-runtime-analysis.json",
+    "does_not_contain_linux_session": true
   },
   "network_restoration": {
     "vm_network": "default NAT",
@@ -163,33 +168,35 @@
     "normal_https_verification_status": 200
   },
   "validation": {
-    "native_passed": 102,
+    "native_passed": 113,
     "native_ignored": 1,
     "native_release_built": true,
     "controller_passed": 9,
     "recorder_passed": 11,
     "analysis_passed": 16,
     "synthetic_frida_samples": 12,
-    "oob_wire_tests_passed": 8,
+    "oob_wire_tests_passed": 14,
     "oob_runtime_messages_accepted": 10,
     "oob_runtime_version_pairs_512": 2,
     "ndsf_component_passed": 18,
     "ndsf_native_live_validated": true,
-    "native_release_sha256": "3342cfdbda9ebc4487f5f22189ab1a8ed278d6f6a89474f12bf75c1fb8e96aff",
-    "real_linux_backend_restarted": false,
+    "native_release_sha256": "c8e8629d27fd3ff026e82498730c460915416032449c57c4e4c56ee124af8b81",
+    "real_linux_backend_restarted": true,
     "native_client_python_passed": 17,
     "trust_ring_regressions_passed": 11,
     "oob_id_regressions_passed": 2,
     "oob_runtime_account_ids_matched": 4,
     "trust_ring_native_live_keys_synced": true,
-    "trust_ring_native_live_registered": false
+    "trust_ring_native_live_registered": true,
+    "oob_client_tests_passed": 4,
+    "oob_server_tests_passed": 3
   },
   "raw_credentials_published": false,
   "trustring_continuation": {
     "profile": "Heytap/CN",
     "registration_signature": "P256_SHA256_ASN1_DER",
     "registration_device_type": "0",
-    "registration_device_id_prefix": "0_",
+    "registration_device_id_prefix": "none",
     "certificate_upgrade_business_code": 200,
     "certificate_chain_verified": true,
     "key_list_data_type": "json_string_with_cipher_and_iv",
@@ -202,16 +209,105 @@
     "verified_account_device_keys": 1,
     "registration_request_sent": true,
     "registration_http_status": 200,
-    "registration_business_success": false,
-    "registration_business_error": 500,
-    "registration_error_label": "server internal error",
-    "registration_failure_origin_determined": false,
-    "local_device_registered": false,
+    "registration_business_success": true,
+    "registration_business_error": null,
+    "registration_error_label": null,
+    "registration_failure_origin_determined": true,
+    "local_device_registered": true,
     "oob_hello_id_derivation": "sha256_utf8_sso_id_then_raw_32_byte_salt",
     "oob_hello_ids_checked": 4,
     "oob_hello_ids_matched": 4,
-    "complete_linux_silent_connection_verified": false,
+    "complete_linux_silent_connection_verified": true,
     "account_session_unchanged_after_live_probe": true,
-    "raw_account_material_published": false
-  }
+    "raw_account_material_published": false,
+    "registration_signature_key_id_prefix": "0_",
+    "oob_key_id_prefix": "0_",
+    "registration_fix": "include_official_common_deviceId_and_cipherInfo_headers",
+    "previous_registration_business_error": 500
+  },
+  "updated_date": "2026-12-27",
+  "status": "implemented_and_device_tested",
+  "verified_profile": "Heytap/CN",
+  "oob_profile": {
+    "version": 512,
+    "phone_client_version_offer": [
+      256,
+      512
+    ],
+    "public_key_wire_bytes": 64,
+    "service_public_key_der_bytes": 91,
+    "signature": "P256_SHA256_ASN1_DER",
+    "signature_input": "base64_tpk_then_base64_sender_salt_then_base64_peer_salt",
+    "handshake_hkdf": "SHA256_ECDH32_salt_client_then_server_text_info_server_then_client_text",
+    "timestamp_plaintext": "big_endian_u64_milliseconds",
+    "server_timestamp_offset_ms": 3600000,
+    "client_finished_offset_ms": 7200000,
+    "scp_finished_iv_bytes": 12,
+    "scp_cipher": "AES256_GCM",
+    "interaction": "interact hello",
+    "automatic_ukey2_fallback": false,
+    "inbound_implemented": true,
+    "inbound_protocol_regression_passed": true,
+    "phone_initiated_live_tested": false
+  },
+  "linux_live_acceptance": {
+    "automatic_oob_and_oaf_connected": true,
+    "user_confirmed_no_popup": true,
+    "wifi_recovery_cached_oob_connected": true,
+    "no_local_pairing_and_cache": {
+      "started_without_local_pairing_and_cache": true,
+      "unpaired_lansdp_candidate_observed": true,
+      "full_key_change_observed": true,
+      "oaf_connected": true,
+      "user_confirmed_no_confirmation_popup": true
+    },
+    "manual_disconnect": {
+      "blacklist_written_for_current_account_today": true,
+      "sticky": false,
+      "automatic_oob_dials_during_pause": 0,
+      "disconnected_during_pause": true,
+      "explicit_reconnect_connected": true,
+      "current_account_blacklist_cleared": true,
+      "reconnect_used_oob": true,
+      "reconnect_used_ukey2": false
+    },
+    "account_session_restoration": {
+      "disconnected_after_session_invalidation": true,
+      "automatic_auth_disabled_while_signed_out": true,
+      "session_restored_exactly": true,
+      "automatically_reconnected_after_restore": true,
+      "account_ready_after_restore": true
+    },
+    "release": {
+      "release_installed": true,
+      "release_bytes": 31374416,
+      "release_sha256": "c8e8629d27fd3ff026e82498730c460915416032449c57c4e4c56ee124af8b81",
+      "backend_license_present": true,
+      "project_license_present": true,
+      "loaded_release_sha256_matches": true,
+      "backend_count": 1,
+      "connected": true,
+      "file_ready": true,
+      "oob_handshake_observed": true,
+      "oaf_authentication_observed": true
+    },
+    "release_connected_time_local": "2026-12-27 00:32:07"
+  },
+  "phone_protocol_sources": [
+    {
+      "component": "DSF.apk",
+      "sha256": "620b81309640470ab5eaef9bf669c807c917375dfe4b72469806f73852c984e6",
+      "verified_classes": [
+        "ha.a.c/e",
+        "com.oplus.ndsf.server.account.negotiate.v2.d",
+        "x8.i.s/v",
+        "com.oplus.ndsf.server.account.negotiate.ProtocolVersion"
+      ]
+    },
+    {
+      "component": "AccessoryFramework.apk",
+      "sha256": "04d4058a68f5307ede58661db0c56cfe7e8c9ee7bb3ced36a6e62a3907a5a8d0",
+      "full_decompilation_claimed": false
+    }
+  ]
 }

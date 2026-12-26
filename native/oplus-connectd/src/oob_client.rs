@@ -11,19 +11,28 @@ use crate::{oobkey::{self, ClientHandshakeFinished, ClientHello, ClientVersionNe
     KeyChange, Message, OpaqueBytes, ServerHello, SessionKey, SessionKeys, Signature}, scp::{msg_type, ScpWrapData}, trustring};
 
 pub struct Material<'a> {
-    identity: &'a trustring::Identity,
-    ring: &'a trustring::Ring,
-    registration: Option<&'a trustring::Registration>,
+    pub(crate) identity: &'a trustring::Identity,
+    pub(crate) ring: &'a trustring::Ring,
+    pub(crate) registration: Option<&'a trustring::Registration>,
 }
 impl<'a> Material<'a> {
     pub fn from_provisioned(credentials: &'a trustring::Provisioned) -> Result<Self, Error> {
         if !credentials.registered { return Err(Error::InvalidState); }
         Ok(Self { identity: &credentials.identity, ring: &credentials.ring, registration: credentials.registration.as_ref() })
     }
-    fn peer_key(&self, id: &str) -> Option<PublicKey> {
-        let bare = id.strip_prefix("1_")?;
-        if bare.len() != 64 || !bare.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-        self.ring.keys.iter().find(|key| key.key_id == id || key.key_id == bare).map(|key| key.public_key)
+    pub(crate) fn peer_key(&self, id: &str) -> Option<PublicKey> {
+        let (kind, bare) = id.split_once('_')?;
+        if !matches!((kind, bare.len()), ("0", 12) | ("1", 64))
+            || !bare.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        self.ring.keys.iter().find(|key| key.key_id.eq_ignore_ascii_case(id)
+            || key.key_id.eq_ignore_ascii_case(bare)).map(|key| key.public_key)
+    }
+    pub(crate) fn key_change(&self, own: &OpaqueBytes<32>, peer: &OpaqueBytes<32>, tpk: OpaqueBytes<64>) -> Result<KeyChange, Error> {
+        let tpks = Signature::from_der(self.identity.sign(&oobkey::key_change_signing_input(own, peer, &tpk)))?;
+        let pkv = self.registration.map(|value| value.version).unwrap_or(0);
+        let pks = self.registration.map(|value| STANDARD.decode(&value.signature).map_err(|_| Error::InvalidProof)
+            .and_then(Signature::from_der)).transpose()?;
+        Ok(KeyChange { tpk, tpks, pk: self.registration.map(|_| oobkey::RegisteredKey::from_public_key(&self.identity.verification_key())).transpose()?, pkv, pks })
     }
 }
 
@@ -97,7 +106,7 @@ impl<'a> Client<'a> {
                 let Message::ServerKeyChange(change) = Message::decode(message)? else { return Err(Error::InvalidState); };
                 let server = self.server.as_ref().ok_or(Error::InvalidState)?;
                 let peer = self.peer_key.ok_or(Error::InvalidState)?;
-                if change.pk.as_ref().map(oobkey::decode_public_key).transpose()?.is_some_and(|key| key != peer) {
+                if change.pk.as_ref().map(oobkey::RegisteredKey::public_key).transpose()?.is_some_and(|key| key != peer) {
                     return Err(Error::InvalidProof);
                 }
                 let signature = P256Signature::from_der(change.tpks.as_bytes()).map_err(|_| Error::InvalidProof)?;
@@ -115,12 +124,7 @@ impl<'a> Client<'a> {
         let server = self.server.as_ref().ok_or(Error::InvalidState)?;
         let ephemeral = EphemeralSecret::random(&mut OsRng);
         let tpk = oobkey::encode_public_key(&ephemeral.public_key());
-        let tpks = Signature::from_der(self.material.identity.sign(&oobkey::key_change_signing_input(&self.salt, &server.salt, &tpk)))?;
-        let registration = self.material.registration;
-        let pkv = registration.map(|value| u32::try_from(value.version)).transpose().map_err(|_| Error::InvalidField)?.unwrap_or(0);
-        let pks = registration.map(|value| STANDARD.decode(&value.signature).map_err(|_| Error::InvalidProof)
-            .and_then(Signature::from_der)).transpose()?;
-        let change = KeyChange { tpk, tpks, pk: registration.map(|_| oobkey::encode_public_key(&self.material.identity.verification_key())), pkv, pks };
+        let change = self.material.key_change(&self.salt, &server.salt, tpk)?;
         self.ephemeral = Some(ephemeral);
         self.stage = Stage::KeyChange;
         Message::ClientKeyChange(change).encode()
@@ -139,14 +143,10 @@ impl<'a> Client<'a> {
         }
         let server = self.server.as_ref().ok_or(Error::InvalidState)?;
         let key = self.key.take().ok_or(Error::InvalidState)?;
-        // Both official client/server callbacks derive the next cached key from
-        // this session's key and salts (0x140a738c2 / 0x140a72a9a).
-        let cached = SessionKey::derive(key.as_bytes(), &self.salt, &server.salt)?;
         let peer = self.peer_key.ok_or(Error::InvalidState)?;
-        let path = cache_path(scope, self.material.identity, &server.key_id, &peer)?;
         self.stage = Stage::Complete;
-        Ok(Negotiated { cipher: SessionKeys::new(key, message.data.as_slice().try_into().map_err(|_| Error::InvalidField)?),
-            peer_key_id: server.key_id.clone(), cache: cached, path })
+        Negotiated::from_session(&self.material, scope, &server.key_id, &peer, &self.salt, &server.salt, key,
+            message.data.as_slice().try_into().map_err(|_| Error::InvalidField)?)
     }
 }
 
@@ -157,6 +157,13 @@ pub struct Negotiated {
     path: PathBuf,
 }
 impl Negotiated {
+    pub(crate) fn from_session(material: &Material<'_>, scope: &str, peer_id: &str, peer: &PublicKey,
+        client: &OpaqueBytes<32>, server: &OpaqueBytes<32>, key: SessionKey, iv: [u8;12]) -> Result<Self, Error> {
+        // Both official callbacks rotate the cached key (0x140a738c2/0x140a72a9a).
+        let cache = SessionKey::derive(key.as_bytes(), client, server)?;
+        let path = cache_path(scope, material.identity, peer_id, peer)?;
+        Ok(Self { cipher:SessionKeys::new(key, iv), peer_key_id:peer_id.into(), cache, path })
+    }
     /// Call after the peer's encrypted SYNC_SECURE is authenticated.
     pub fn commit_cache(&self) -> std::io::Result<()> { write_cache(&self.path, &self.cache) }
 }
@@ -172,7 +179,7 @@ fn cache_path(scope: &str, identity: &trustring::Identity, peer_id: &str, peer: 
     let name = hex::encode(Sha256::digest(binding.to_string().as_bytes()));
     Ok(crate::paths::config_dir().join(format!("oob-session-{name}.json")))
 }
-fn read_cache(scope: &str, identity: &trustring::Identity, id: &str, key: &PublicKey) -> Option<SessionKey> {
+pub(crate) fn read_cache(scope: &str, identity: &trustring::Identity, id: &str, key: &PublicKey) -> Option<SessionKey> {
     let path = cache_path(scope, identity, id, key).ok()?;
     let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).ok()?;
     let metadata = file.metadata().ok()?;
@@ -222,6 +229,20 @@ mod tests {
         client
     }
     #[test]
+    fn phone_hello_without_ets_starts_a_signed_key_exchange() {
+        let own = trustring::Identity::generate("001122334455").unwrap();
+        let peer = trustring::Identity::generate("synthetic-phone").unwrap();
+        let ring = ring(&peer);
+        let mut client = start(&own, &ring);
+        let mut encoded = serde_json::to_value(hello(&client, "synthetic-account")).unwrap();
+        encoded.as_object_mut().unwrap().remove("ets");
+        encoded["op"] = 201.into();
+        let message = ScpWrapData { msg_type: msg_type::OOBKEY_PROCESS, data: serde_json::to_vec(&encoded).unwrap() };
+        let reply = client.handle(&message, SCOPE).unwrap();
+        assert!(matches!(Message::decode(&reply).unwrap(), Message::ClientKeyChange(_)));
+        assert_eq!(client.stage, Stage::KeyChange);
+    }
+    #[test]
     fn fresh_client_validates_signed_ecdh_and_encrypts_for_the_synthetic_server() {
         let own = trustring::Identity::generate("001122334455").unwrap();
         let peer = trustring::Identity::generate("synthetic-phone").unwrap();
@@ -237,7 +258,7 @@ mod tests {
         let secret = ephemeral.diffie_hellman(&oobkey::decode_public_key(&change.tpk).unwrap());
         let server_key = SessionKey::derive(secret.raw_secret_bytes(), &client.salt, &server.salt).unwrap();
         let response = KeyChange { tpks: Signature::from_der(peer.sign(&oobkey::key_change_signing_input(&server.salt, &client.salt, &tpk))).unwrap(),
-            tpk, pk: Some(oobkey::encode_public_key(&peer.verification_key())), pkv: 1, pks: None };
+            tpk, pk: Some(oobkey::RegisteredKey::from_public_key(&peer.verification_key()).unwrap()), pkv: 1, pks: None };
         let finish = client.handle(&Message::ServerKeyChange(response).encode().unwrap(), SCOPE).unwrap();
         let Message::ClientHandshakeFinished(finish) = Message::decode(&finish).unwrap() else { panic!("expected finished proof"); };
         server_key.verify_timestamp(&client.salt, &server.salt, client.timestamp, oobkey::CLIENT_TIMESTAMP_OFFSET, &finish.ets).unwrap();

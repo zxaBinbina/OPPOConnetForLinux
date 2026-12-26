@@ -3,8 +3,9 @@ mod account;
 mod ndsf;
 mod trustring;
 mod oob_client;
+mod oob_server;
 mod scp_connect;
-use scp_connect::{connect_to_phone_scp, OutboundAuthentication};
+use scp_connect::{connect_to_phone_scp, Cipher, OutboundAuthentication};
 #[cfg(test)]
 use scp_connect::read_one_scp_frame;
 mod seamless;
@@ -339,7 +340,16 @@ async fn handle_scp_client(
     let mut rx_buf = Vec::with_capacity(65536);
     let mut tmp = vec![0u8; 65536];
     let mut ukey2_state: Option<ukey2::Ukey2Server> = None;
-    let mut session_keys: Option<ukey2::Ukey2SessionKeys> = None;
+    let mut session_keys: Option<Cipher> = None;
+    let oob_session = account::read_session();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok();
+    let oob_credentials = oob_session.as_ref().and_then(|session| now.and_then(|time|
+        trustring::credentials_for_session(session, time.as_secs_f64()))).filter(|value| value.registered);
+    let oob_scope = account::identity_scope();
+    let mut oob_state = None;
+    let mut selected_key_type = scp::key_type::EMPTY;
+    let mut automatic = false;
+    let mut scp_session_id = None;
     let mut peer_device_name = String::new();
     let mut peer_model_id = String::new();
     let mut peer_protocol_id = String::new();
@@ -356,7 +366,17 @@ async fn handle_scp_client(
                 rx_buf.extend_from_slice(&tmp[..n]);
                 while let Some((frame, consumed)) = scp::ScpFrame::parse(&rx_buf) {
                     rx_buf.drain(..consumed);
-                    let is_enc = (frame.b1 & 0x08) != 0;
+                    if frame.b0 != 0x40 || frame.b1 & 0x04 != 0
+                        || scp_session_id.is_some_and(|id| id != frame.session_id) {
+                        warn!("SCP rejected invalid client frame binding"); return;
+                    }
+                    scp_session_id = Some(frame.session_id);
+                    if selected_key_type == scp::key_type::OOBKEY
+                        && (account::read_session().as_ref() != oob_session.as_ref() || !account::auth_ready()) {
+                        info!("Inbound OOB stopped after account credentials changed"); return;
+                    }
+                    let is_enc = (frame.b1 & 0x08) != 0
+                        || (selected_key_type == scp::key_type::OOBKEY && session_keys.is_some());
                     let struct_type = frame.b1 & 0x03;
                     info!(
                         "SCP RX frame: b0=0x{:02x} b1=0x{:02x} enc={} struct={} flags=0x{:04x} sid=0x{:08x} payload={}B",
@@ -380,12 +400,12 @@ async fn handle_scp_client(
                                     pt
                                 }
                                 Err(e) => {
-                                    warn!("  Decrypt failed: {e} raw={}", hex::encode(&frame.payload));
+                                    warn!("SCP decryption failed: {e}");
                                     continue;
                                 }
                             }
                         } else {
-                            warn!("  Encrypted frame received before UKEY2 finished!");
+                            warn!("Encrypted SCP frame arrived before authentication finished");
                             continue;
                         }
                     } else {
@@ -405,6 +425,10 @@ async fn handle_scp_client(
                             if !is_enc || peer_protocol_id.is_empty() {
                                 warn!("SCP ignored interaction before authenticated secure sync");
                                 continue;
+                            }
+                            if automatic && (!policy.discovery_allowed() || !account::auth_ready()
+                                || policy.blocked_today(&peer_protocol_id)) {
+                                info!("Inbound automatic interaction blocked by current policy"); return;
                             }
                             if payload_bytes == b"reconnect interact hello"
                                 && (peer_protocol_id.is_empty() || policy.blocked_today(&peer_protocol_id))
@@ -484,14 +508,34 @@ async fn handle_scp_client(
                                 }
                                 scp::msg_type::SYNC => {
                                     if let Ok(sync) = scp::ScpSyncData::decode(wrap.data.as_slice()) {
+                                        if selected_key_type != scp::key_type::EMPTY || is_enc { return; }
                                         info!("  -> ScpSyncData: {:?}", sync);
                                         peer_device_name = sync.device_name.clone();
                                         peer_model_id = sync.model_id.clone();
+                                        let wants_oob = sync.key_type == scp::key_type::OOBKEY
+                                            || (sync.key_type == scp::key_type::BOTH && sync.active_trigger_mode == 0);
+                                        automatic = wants_oob && sync.active_trigger_mode == 0;
+                                        selected_key_type = if wants_oob {
+                                            let (Some(credentials), Some(session), Some(scope)) =
+                                                (&oob_credentials, &oob_session, &oob_scope) else {
+                                                    info!("Inbound OOB deferred until account credentials are ready"); return;
+                                                };
+                                            if automatic && !policy.discovery_allowed() { return; }
+                                            let Some(id) = session["user"]["ssoId"].as_str() else {return;};
+                                            let Ok(material) = oob_client::Material::from_provisioned(credentials) else {return;};
+                                            let timestamp = now.map(|time|time.as_millis() as u64).unwrap_or(0);
+                                            let Ok(server) = oob_server::Server::new(material,id,timestamp) else {return;};
+                                            if scope.is_empty() {return;}
+                                            oob_state=Some(server);
+                                            scp::key_type::OOBKEY
+                                        } else if matches!(sync.key_type, scp::key_type::UKEY2 | scp::key_type::BOTH) {
+                                            scp::key_type::UKEY2
+                                        } else { return; };
                                         let resp_sync = scp::ScpSyncData {
                                             device_name: pc_name.clone(),
-                                            key_type: scp::key_type::UKEY2,
-                                            custom_data: Vec::new(),
-                                            device_type: 11,
+                                            key_type: selected_key_type,
+                                            custom_data: if wants_oob { scp::ScpCustomPort {port:46888}.encode_to_vec() } else {Vec::new()},
+                                            device_type: if wants_oob {6} else {11},
                                             active_trigger_mode: 0,
                                             model_id: "93CA67".to_string(),
                                             link_type: 1,
@@ -511,18 +555,21 @@ async fn handle_scp_client(
                                         if !is_enc || session_keys.is_none()
                                             || discovery::normalize_protocol_device_id(&sec.device_id).is_none()
                                             || !matches!(sec.ksc.len(), 16 | 32)
+                                            || (selected_key_type == scp::key_type::OOBKEY && sec.ksc_alias.len() != 6)
                                         {
                                             warn!("SCP rejected unauthenticated or malformed secure sync");
-                                            continue;
+                                            return;
+                                        }
+                                        if !peer_protocol_id.is_empty() && !peer_protocol_id.eq_ignore_ascii_case(&sec.device_id) {return;}
+                                        if automatic && (!policy.discovery_allowed() || policy.blocked_today(&sec.device_id)) {
+                                            info!("Inbound secure sync blocked by automatic connection policy"); return;
                                         }
                                         peer_protocol_id = sec.device_id.to_uppercase();
                                         info!(
-                                            "  -> *** ScpSyncSecure *** device_id={:?}, ksc={}B ({}), ksc_alias={}B ({})",
+                                            "SCP authenticated secure sync device_id={:?}, ksc={}B, ksc_alias={}B",
                                             sec.device_id,
                                             sec.ksc.len(),
-                                            hex::encode(&sec.ksc),
-                                            sec.ksc_alias.len(),
-                                            hex::encode(&sec.ksc_alias)
+                                            sec.ksc_alias.len()
                                         );
                                         {
                                             let mut guard = shared_ksc.write().await;
@@ -572,7 +619,15 @@ async fn handle_scp_client(
                                                         ct,
                                                     );
                                                     info!("  <- TX Encrypted Server SYNC_SECURE ({}B)", resp.len());
-                                                    let _ = stream.write_all(&resp).await;
+                                                    if stream.write_all(&resp).await.is_err() {return;}
+                                                    if let Cipher::Oob(negotiated) = keys {
+                                                        if let Err(error) = negotiated.commit_cache() {
+                                                            warn!("Unable to save inbound OOB session cache: {error}");
+                                                        }
+                                                        if let Some(session) = &oob_session {
+                                                            account::record_peer_authenticated(session,&sec.device_id);
+                                                        }
+                                                    } else { account::clear_peer_authenticated(&sec.device_id); }
                                                 }
                                                 Err(e) => warn!("  Failed encrypting SYNC_SECURE: {e}"),
                                             }
@@ -580,6 +635,7 @@ async fn handle_scp_client(
                                     }
                                 }
                                 scp::msg_type::UKEY2_INIT => {
+                                    if selected_key_type != scp::key_type::UKEY2 || session_keys.is_some() || is_enc {return;}
                                     match ukey2::Ukey2Server::handle_client_init(&wrap.data) {
                                         Ok((state, server_init_bytes)) => {
                                             ukey2_state = Some(state);
@@ -595,15 +651,12 @@ async fn handle_scp_client(
                                     }
                                 }
                                 scp::msg_type::UKEY2_FINISHED => {
+                                    if selected_key_type != scp::key_type::UKEY2 || session_keys.is_some() || is_enc {return;}
                                     if let Some(state) = ukey2_state.take() {
                                         match state.handle_client_finished(&wrap.data) {
                                             Ok(keys) => {
-                                                info!(
-                                                    "  *** UKEY2 HANDSHAKE SUCCEEDED! *** auth={}.. secret={}..",
-                                                    hex::encode(&keys.auth_string[..8]),
-                                                    hex::encode(&keys.next_protocol_secret[..8])
-                                                );
-                                                session_keys = Some(keys);
+                                                info!("UKEY2 manual handshake succeeded");
+                                                session_keys = Some(Cipher::Ukey2(keys));
                                                 let ack = scp::build_wrap_frame(
                                                     &frame,
                                                     scp::msg_type::UKEY2_FINISHED,
@@ -614,6 +667,24 @@ async fn handle_scp_client(
                                             }
                                             Err(e) => warn!("  UKEY2 ClientFinished error: {e}"),
                                         }
+                                    }
+                                }
+                                scp::msg_type::OOBKEY_BUILD | scp::msg_type::OOBKEY_PROCESS => {
+                                    if selected_key_type != scp::key_type::OOBKEY || is_enc || session_keys.is_some() {return;}
+                                    let (Some(server), Some(scope)) = (oob_state.as_mut(),oob_scope.as_deref()) else {return;};
+                                    info!(shape=%oobkey::diagnostic_shape(&wrap),"Inbound SCP OOB received");
+                                    let response = match server.handle(&wrap,scope) {
+                                        Ok(response) => response,
+                                        Err(error) => {
+                                            if error == oobkey::Error::UnknownPeerKey {trustring::request_refresh();}
+                                            warn!(reason=%error,"Inbound OOB authentication failed"); return;
+                                        },
+                                    };
+                                    let response = scp::build_wrap_frame(&frame,response.msg_type,response.data);
+                                    if stream.write_all(&response).await.is_err() {return;}
+                                    if let Some(negotiated) = server.take_negotiated() {
+                                        session_keys=Some(Cipher::Oob(negotiated));
+                                        info!("Inbound OOB handshake proof completed; awaiting encrypted secure sync");
                                     }
                                 }
                                 scp::msg_type::DISCONNECT => {
@@ -744,6 +815,8 @@ async fn run_datatrans_server(
             let mut app_cipher: Option<databus::AppCipher> = None;
             let mut pending_auth: Option<(Vec<u8>, [u8; 8], i64)> = None;
             let mut peer_dev_id: Option<[u8; 6]> = None;
+            let mut oob_account_binding: Option<serde_json::Value> = None;
+            let mut account_tick = tokio::time::interval(std::time::Duration::from_secs(1));
             let mut oshare_provider_agent_id: Option<u16> = None;
             let mut oshare_router = oshare::OShareRouter::default();
             let mut pending_oshare_raw: Vec<String> = Vec::new();
@@ -770,6 +843,13 @@ async fn run_datatrans_server(
 
             loop {
                 tokio::select! {
+                    _ = account_tick.tick() => {
+                        if oob_account_binding.as_ref().is_some_and(|session| account::read_session().as_ref() != Some(session)) {
+                            info!("Closed same-account OAF connection after account session changed");
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                    }
                     Ok(cmdline) = cmd_rx.recv() => {
                         let line = cmdline.trim();
                         if line.is_empty() {
@@ -782,7 +862,13 @@ async fn run_datatrans_server(
                             "help" | "?" => {
                                 info!("Commands: root | ls [path] | recent | get <phone_path> | put <local_path> | notifs | dismiss <id|all> | reply <id> <text> | cast [pkg|stop] | expand [start [1|2]|stop|status] | disconnect | help");
                             }
-                            "account" => {} // handled by the global control subscriber
+                            "account" => {
+                                if oob_account_binding.as_ref().is_some_and(|session| account::read_session().as_ref() != Some(session)) {
+                                    info!("Closed same-account OAF connection after account sync");
+                                    let _ = stream.shutdown().await;
+                                    return;
+                                }
+                            }
                             "disconnect" => {
                                 if let Some(device_id) = peer_dev_id {
                                     if let Err(error) = suppress_manual_reconnect(&policy, &hex::encode_upper(device_id)) {
@@ -1675,6 +1761,12 @@ async fn run_datatrans_server(
                                                 .find_ksc_by_device_id(&dev_id_hex),
                                         };
                                         if let Some(ksc) = ksc_opt {
+                                            if account::peer_has_account_binding(&dev_id_hex) {
+                                                if !account::peer_authenticated(&dev_id_hex) {
+                                                    warn!("OAF rejected an obsolete same-account authentication binding"); return;
+                                                }
+                                                oob_account_binding = account::read_session();
+                                            }
                                             if !oaf::verify_ksc_nonce(&ksc, &req.qc, req.tc, &req.rc) {
                                                 warn!("KSC AuthRequest proof invalid for {dev_id_hex}; closing connection");
                                                 return;
@@ -1708,6 +1800,9 @@ async fn run_datatrans_server(
                                         let proof_valid = pending_auth.take().map(|(ksc, qs, tc)|
                                             oaf::verify_ksc_nonce(&ksc, &qs, tc, &cfm.rc2)).unwrap_or(false);
                                         if cfm.status == 0 && app_cipher.is_some() && proof_valid {
+                                            if oob_account_binding.as_ref().is_some_and(|session| account::read_session().as_ref() != Some(session)) {
+                                                warn!("OAF account session changed before authentication confirmation"); return;
+                                            }
                                             if conn_flag.swap(true, Ordering::SeqCst) {
                                                 warn!("Another authenticated OAF connection is already active");
                                                 return;
@@ -3069,6 +3164,20 @@ async fn run_udp_lansdp_and_senseless(
     }
 }
 
+async fn wait_for_oaf_connection(connected: &AtomicBool, device_id: &str, budget: std::time::Duration) -> anyhow::Result<()> {
+    let deadline=tokio::time::Instant::now()+budget;
+    loop {
+        let target_connected=connected.load(Ordering::SeqCst)
+            && std::fs::read(paths::runtime_file("oplus-connectd-state.json")).ok()
+                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+                .is_some_and(|state| state["connected"]==true
+                    && state["device_id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(device_id)));
+        if target_connected {return Ok(());}
+        if tokio::time::Instant::now()>=deadline {anyhow::bail!("Authenticated OAF connection for target device did not arrive");}
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Observe current account/network/UI gates and fresh discovery candidates.
 /// Automatic dialing is exclusively reserved for the recovered OOB transport;
 /// no periodic UKEY2 fallback can turn this into a phone confirmation loop.
@@ -3144,15 +3253,17 @@ async fn run_senseless_state_loop(
                         let attempt = async {
                             connect_to_phone_scp(&dev.last_ip, port, &name, &dev, ksc, store,
                                 OutboundAuthentication::SameAccount { credentials, session }).await?;
-                            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-                            while !connected.load(Ordering::SeqCst) {
-                                if tokio::time::Instant::now() >= deadline { anyhow::bail!("Authenticated OAF connection did not arrive"); }
-                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            }
+                            wait_for_oaf_connection(&connected,&dev.device_id,std::time::Duration::from_secs(15)).await?;
                             anyhow::Ok(())
                         };
                         tokio::select! {
-                            _ = lease.cancelled() => info!("Silent SCP attempt cancelled by connection policy"),
+                            _ = lease.cancelled() => {
+                                if connected.load(Ordering::SeqCst) && account::peer_authenticated(&dev.device_id)
+                                    && wait_for_oaf_connection(&connected,&dev.device_id,std::time::Duration::from_secs(1)).await.is_ok() {
+                                    let _ = policy.note_success(&dev.device_id,false);
+                                    info!("Silent SCP and OAF authentication completed");
+                                } else {info!("Silent SCP attempt cancelled by connection policy");}
+                            },
                             result = tokio::time::timeout(std::time::Duration::from_secs(60), attempt) => match result {
                                 Ok(Ok(())) => { let _ = policy.note_success(&dev.device_id, false); info!("Silent SCP and OAF authentication completed"); },
                                 result => { let delay = policy.record_failure(&dev.device_id);
@@ -3646,6 +3757,13 @@ async fn main() -> anyhow::Result<()> {
                     let conn_flag = conn_c.clone();
                     let coord = coord_c.clone();
                     let policy = policy_c.clone();
+                    let authentication = if !is_usb_req {
+                        account::read_session().and_then(|session| {
+                            let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+                            trustring::credentials_for_session(&session,now).filter(|credentials|credentials.registered)
+                                .map(|credentials|OutboundAuthentication::SameAccount {credentials,session})
+                        }).unwrap_or(OutboundAuthentication::Manual)
+                    } else {OutboundAuthentication::Manual};
                     tokio::spawn(async move {
                         let _discovery_pause = policy.pause();
                         if is_usb_req {
@@ -3687,16 +3805,19 @@ async fn main() -> anyhow::Result<()> {
                             }
                         };
                         info!("Control `connect`: dialing phone SCP at {target_ip}:{target_port}...");
+                        let attempt=async {
+                            connect_to_phone_scp(&target_ip,target_port,&pc_name,&dev,ksc,store,authentication).await?;
+                            wait_for_oaf_connection(&conn_flag,&dev.device_id,std::time::Duration::from_secs(15)).await
+                        };
                         tokio::select! {
                             _ = policy_lease.cancelled() => info!("Control `connect` cancelled after account/session change"),
-                            result = connect_to_phone_scp(&target_ip, target_port, &pc_name, &dev, ksc, store, OutboundAuthentication::Manual) => match result {
-                                Ok(()) if conn_flag.load(Ordering::SeqCst) => {
+                            result = attempt => match result {
+                                Ok(()) => {
                                     if let Err(error) = policy.note_success(&dev.device_id, true) {
                                         warn!("Unable to clear manual-disconnect suppression: {error}");
                                     }
                                     info!("Control `connect` authenticated successfully");
                                 }
-                                Ok(()) => info!("Control `connect` accepted; waiting for authenticated data connection"),
                                 Err(error) => warn!("Control `connect` to {target_ip}:{target_port} failed: {error}"),
                             },
                         }

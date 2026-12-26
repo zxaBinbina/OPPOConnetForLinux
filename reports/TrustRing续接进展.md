@@ -1,30 +1,34 @@
-# TrustRing 与 OOB 标识续接
+# TrustRing 与 OOB 验证
 
-日期：2026-12-26。续接提交 `8c42509`，优先推进同账号免确认连接。
+更新：2026-12-27，适配 Heytap/CN 与 OOB 512。
 
-**密钥查询已实测走通，本机登记和完整免确认连接仍未完成。**
+**TrustRing 本机登记、设备公钥查询、服务签名验证和完整 OOB 连接已通过生产后端实机验证。** 当前 release 已加载，手机及文件通道已连接；验收记录见 [同账号无感连接](同账号无感连接实现进展.md)。
 
-## 实现
+登记业务 500 的原因是漏掉官方公共请求头 `deviceId`、`cipherInfo`。官方 `devicespace.exe` 的 `0x140a91ed5` 加入这两个头；补齐后，同一持久化身份的生产 Rust `provision()` 登记及拉环成功，验证了一个同账号手机公钥。
 
-- 新增原生 `trustring.rs`。登记请求按字段名排序生成原版 `key=value` 签名材料，使用 P-256 / SHA-256 DER 签名、Base64 SPKI 公钥、字符串设备类型 `"0"` 和 `0_<PDID>` 电脑标识。私钥按完整账号命名空间保存，文件权限 `0600`，不覆盖并发创建的身份，校验所属账号、设备和文件类型。
-- 证书升级响应使用整数业务 `code=200`，与 TrustRing 接口的布尔 `success` 分开处理。证书校验有效期和原版嵌入的 OPlus Service CA E1 签名链；公开证书及回归样本的来源见 `native/oplus-connectd/certs/README.md`。
-- 密钥查询使用新 P-256 临时公钥和 32 字节随机盐，通过 ECDH、HKDF-SHA256（空 info）派生 32 字节密钥。真实 `data` 是包含 `cipher / iv` 的 JSON 字符串，AES-256-GCM 使用 12 字节 IV 和 16 字节标签。原版适配器还接受直接签名的明文 data，两个分支均必须通过列表签名校验。
-- 列表签名覆盖原版序列化的 `list`、当前账号派生的 `ownerId` 和版本；owner 输入为 `Base64(SHA-256(ssoId))`，来自本机账号而不是响应字段。实际公钥是 124 字节的 Base64 SPKI，另支持恢复的 SEC1 格式，检查曲线、格式和重复 keyId。
-- 后台 worker 等待会话绑定的 NDSF 授权，按原版顺序在登记失败后仍查询。账号退出、切换、续期和失效后丢弃旧结果，失败使用退避。状态区分 `trust_ring_keys_synced` 和 `trust_ring_validated`；本机必须出现在已签名列表中且公钥一致，才能认定登记完成。
-- OOB Hello 的 32 字节 id 已恢复为 `SHA-256(UTF-8 ssoId || 原始 32 字节 salt)`，生产 `oobkey::derive_account_id` 已实现。这与发现的 24 位 AD 不同；标识匹配仍不能替代设备密钥证明。
+| 标识位置 | 编码 |
+| --- | --- |
+| 登记正文及 `deviceId` 请求头 | 裸 12 字节 PDID |
+| 服务登记签名的 `keyId` | `0_<PDID>` |
+| PC 的 OOB `keyId` | `0_<PDID>` |
 
-## 实测与验证
+登记使用 P-256 / SHA-256 DER 签名、Base64 SPKI 公钥、字符串设备类型 `0`。登记服务签名覆盖 `keyId`、`ownerId`、`pk`、`version`；`ownerId = Base64(SHA-256(ssoId))`。证书必须通过内置 OPlus Service CA E1 签名链及有效期校验，列表必须通过当前账号绑定的服务签名校验。
 
-生产 Rust 模块的隔离实测完成了证书链验证、响应解密、服务签名验证和 P-256 公钥解析，取得 **1 个同账号手机公钥**。本机公钥登记返回 HTTP 200、业务 `success=false / code=500`，服务消息为 `server internal error`。当前没有官方登记成功的运行态对照，不能断言错误来自服务端，也不能声称 Linux 登记成功。
+OIPC 使用新 P-256 ECDH 临时公钥及 32 字节盐、HKDF-SHA256 空 info、AES-256-GCM 解密真实 keyList 的 JSON 字符串封装。云登记的公钥为 91 字节 SPKI（Base64 124 字节）；OOB 的长期及临时公钥采用无 SEC1 `0x04` 前缀的 64 字节点（Base64 88 字节）。手机在核验登记签名时把长期公钥重建为 SPKI。
 
-直接复用生产 OOB / SCP 模块的离线 harness 在两次官方会话的双向 Hello 中 **4/4 标识匹配**，10 个 OOB 明文消息仍全部解码成功，版本协商均为 512。Finished 与后续密文没有被当作认证成功的证据。
+手机 NDSF 代码及真实握手确认了以下规则：
 
-完整原生 Rust 测试 **102 项通过、1 项 Portal 交互测试忽略**；Python 原生客户端 **17 项通过**。新增 TrustRing 11 项回归覆盖登记签名、SPKI / SEC1、证书链、响应加密、签名绑定、私钥持久化和会话状态失效；OOB 标识新增 2 项回归。
+- Hello 标识是 `SHA-256(UTF-8 ssoId || 原始 32 字节 salt)`；24 位发现摘要只筛选候选。
+- 设备签名输入是 `Base64(tpk) || Base64(senderSalt) || Base64(peerSalt)`。签名为 P-256 / SHA-256 ASN.1 DER。
+- 握手 HKDF 的 salt 为两端盐的 Base64 文本 `client || server`，info 为 `server || client`；HKDF 输入的 ECDH 共享秘密与输出密钥均为 32 字节。
+- 时间证明的 nonce 是 `SHA-256(Base64(clientSalt) || Base64(serverSalt))[:12]`。明文为大端 u64：服务端证明增加 3,600,000 ms，客户端 Finished 增加 7,200,000 ms。
+- ServerHello 的 `ets` 可以省略、为空或为 null；没有可用缓存时进入完整签名交换。Finished 的 12 字节正文作为 SCP IV 已通过加密 SYNC_SECURE 实测验证。
+- OOB 发送 `interact hello`，Sync 的 key type 为 2；手机自动接受。Windows 记录中的客户端后续密文使用隐式加密标志，生产发送端及接收端均支持。
 
-日志：`logs/trustring-native-full-tests.log`、`logs/trustring-native-python-tests.log`、`logs/trustring-native-live-result.log`、`logs/oobkey-account-id-probe.log`。真实账号会话文件在隔离实测前后相同；真实后端没有重启，Windows 虚拟机保持关机。
+出站与入站均使用签名验证过的 TrustRing 公钥。手机主动发起的版本列表为 `[256,512]`，服务端选择支持的 512，不降级到 UKEY2。协议输入有长度、类型和状态限制；错误及诊断只保留固定标签、字段类型和长度。
 
-## 剩余
+身份及缓存按完整账号范围保存，文件权限 0600，拒绝符号链接并采用原子更新。未知公钥会请求刷新可信列表；账号退出或会话改变后，旧自动认证记录不再有效，已建立的同账号 OAF 连接关闭。缓存只在加密 SYNC_SECURE 验证后提交，已连接只在实际 OAF KSC 证明完成后发布。
 
-继续定位登记请求与官方成功路径的差异，并完成 OOB 证明、最终 Finished 和 SCP 会话加密。`account::auth_ready()`、`peer_authenticated()` 与传输就绪门禁仍关闭。当前还不具备手机免确认连接验收条件。
+本轮 Rust **113 项通过、1 项 Portal 交互测试忽略**，Python 原生客户端 **17 项通过**。真实验证覆盖完整交换、缓存重连、无本地历史记录、Wi-Fi 恢复、断开抑制与账号会话恢复。手机主动发起的入站路径有协议回归，未单独作实机发起验收。
 
-新 release 构建已原子更新至 `dist/native/oplus-connectd`，两份许可证保留；SHA-256 为 `3342cfdbda9ebc4487f5f22189ab1a8ed278d6f6a89474f12bf75c1fb8e96aff`。构建日志为 `logs/trustring-native-release.log`，运行中的后端未重启。
+release SHA-256：`c8e8629d27fd3ff026e82498730c460915416032449c57c4e4c56ee124af8b81`。公开结构化结果见 [证据索引](windows-seamless-implementation-evidence.json)；未公开真实账号令牌、私钥、会话密钥与签名材料。
