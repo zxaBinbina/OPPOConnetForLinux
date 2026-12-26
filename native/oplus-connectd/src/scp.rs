@@ -9,6 +9,7 @@ pub mod msg_type {
     pub const UKEY2_FINISHED: i32 = 4;
     pub const OOBKEY_BUILD: i32 = 5;
     pub const OOBKEY_PROCESS: i32 = 6;
+    pub const OOBKEY_FINISHED: i32 = 7;
     pub const DISCONNECT: i32 = 65535;
 }
 

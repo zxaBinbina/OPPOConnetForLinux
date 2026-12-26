@@ -84,13 +84,17 @@
     "normal_https_verification_status": 200
   },
   "validation": {
-    "native_passed": 67,
+    "native_passed": 75,
     "native_ignored": 1,
     "native_release_built": true,
     "controller_passed": 9,
     "recorder_passed": 11,
     "analysis_passed": 16,
     "synthetic_frida_samples": 12,
+    "oob_wire_tests_passed": 8,
+    "oob_runtime_messages_accepted": 10,
+    "oob_runtime_version_pairs_512": 2,
+    "native_release_sha256": "5adf461aa275d8b5c69ce4b8ae729ade51a891db02c810ba838350d532a3b7fa",
     "real_linux_backend_restarted": false
   },
   "raw_credentials_published": false

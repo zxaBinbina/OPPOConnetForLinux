@@ -17,6 +17,7 @@ mod oshare;
 mod oshare_transfer;
 mod qr;
 mod scp;
+mod oobkey;
 mod store;
 mod ukey2;
 
