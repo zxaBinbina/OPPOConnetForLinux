@@ -1809,6 +1809,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webrtc",
+ "x509-parser",
  "zbus",
  "zip",
 ]

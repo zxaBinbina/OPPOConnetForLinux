@@ -6,6 +6,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fmt;
 
 use crate::scp::{msg_type, ScpWrapData};
@@ -71,6 +72,20 @@ impl<const N: usize> fmt::Debug for OpaqueBytes<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpaqueBytes").field("length", &N).finish_non_exhaustive()
     }
+}
+
+/// The Hello account identifier is SHA-256(UTF-8 ssoId || the raw 32-byte salt).
+/// 0x140ad8cd8 hashes these slices in this order. Both directions in the two
+/// captured official sessions match this derivation; it is separate from the 24-bit AD.
+/// Matching this identifier alone does not establish possession of a device key.
+pub fn derive_account_id(account: &str, salt: &OpaqueBytes<32>) -> Result<OpaqueBytes<32>, Error> {
+    if account.is_empty() || account.len() > 256 || account.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(Error::InvalidField);
+    }
+    let mut hash = Sha256::new();
+    hash.update(account.as_bytes());
+    hash.update(salt.as_bytes());
+    Ok(OpaqueBytes::new(hash.finalize().into()))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -287,6 +302,23 @@ impl ClientVersionNegotiation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hello_identifier_uses_raw_salt_and_sso_id_without_the_discovery_prefix() {
+        let salt = OpaqueBytes::new(std::array::from_fn(|index| index as u8));
+        let id = derive_account_id("synthetic-account", &salt).unwrap();
+        assert_eq!(hex::encode(id.as_bytes()), "4c5dadf0f6cbedfe1dd075cb277a3d225e9e038b247ecd78c1a47d4fb08bac86");
+        assert_ne!(id, derive_account_id("synthetic-account", &OpaqueBytes::new([0; 32])).unwrap());
+        assert_ne!(id, derive_account_id("another-account", &salt).unwrap());
+    }
+
+    #[test]
+    fn hello_identifier_rejects_missing_or_unbounded_account_inputs() {
+        let salt = OpaqueBytes::new([0; 32]);
+        for account in [String::new(), "a".repeat(257), "bad\naccount".to_string()] {
+            assert_eq!(derive_account_id(&account, &salt), Err(Error::InvalidField));
+        }
+    }
     use serde_json::json;
 
     fn process(value: Value) -> ScpWrapData {

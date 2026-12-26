@@ -17,6 +17,8 @@ pub struct AccountState {
     pub same_account_auth_ready: bool,
     pub account_digest: String,
     pub ndsf_auth_validated: bool,
+    pub trust_ring_validated: bool,
+    pub trust_ring_keys_synced: bool,
     pub auth_status: &'static str,
 }
 
@@ -33,6 +35,8 @@ fn state_from_session(session: &Value, now: f64) -> AccountState {
         same_account_auth_ready: false,
         account_digest: digest,
         ndsf_auth_validated: false,
+        trust_ring_validated: false,
+        trust_ring_keys_synced: false,
         auth_status: if logged_in { "ndsf_pending" } else { "signed_out" },
     }
 }
@@ -111,6 +115,13 @@ pub fn sync() -> std::io::Result<()> {
     let instant = now();
     let ndsf = crate::ndsf::status_for_session(&session, instant);
     let state = state_with_ndsf_status(&session, instant, ndsf);
+    let mut state = state;
+    if state.ndsf_auth_validated {
+        let trust = crate::trustring::status_for_session(&session, instant);
+        state.trust_ring_validated = trust.validated;
+        state.trust_ring_keys_synced = trust.keys_synced;
+        state.auth_status = trust.phase;
+    }
     let path = crate::paths::runtime_file("oplus-connectd-account.json");
     let temporary = path.with_extension("tmp");
     let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true)

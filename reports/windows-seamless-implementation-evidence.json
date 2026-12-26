@@ -50,21 +50,45 @@
     "public_key": {
       "path": "/publicKey/accessToken",
       "method": "POST",
-      "request_string_fields": ["auth", "deviceId", "deviceType", "pk", "sign"],
-      "request_signed_i64_fields": ["timestamp"],
-      "response_data_string_fields": ["version", "sign"]
+      "request_string_fields": [
+        "auth",
+        "deviceId",
+        "deviceType",
+        "pk",
+        "sign"
+      ],
+      "request_signed_i64_fields": [
+        "timestamp"
+      ],
+      "response_data_string_fields": [
+        "version",
+        "sign"
+      ]
     },
     "key_list": {
       "path": "/keyList/accessToken",
       "method": "POST",
-      "request_string_fields": ["auth"],
-      "request_signed_i64_fields": ["timestamp"],
+      "request_string_fields": [
+        "auth"
+      ],
+      "request_signed_i64_fields": [
+        "timestamp"
+      ],
       "cipher_info_is_http_header": true,
-      "response_data_string_fields": ["ownerId", "version", "sign"],
-      "response_list_item_string_fields": ["key", "keyId"]
+      "response_data_string_fields": [
+        "ownerId",
+        "version",
+        "sign"
+      ],
+      "response_list_item_string_fields": [
+        "key",
+        "keyId"
+      ]
     },
     "pull_runs_after_join_or_save_failure": true,
-    "production_provisioning_implemented": false
+    "production_provisioning_implemented": true,
+    "production_registration_validated": false,
+    "production_key_list_validated": true
   },
   "official_runtime_trace": {
     "archive": "seamless-trace-20261225-204711.zip",
@@ -89,14 +113,38 @@
     "oob_finished_messages_observed": 2,
     "post_oob_opaque_frames_per_session": 5,
     "windows_opaque_frames_without_encrypted_bit_per_session": 3,
-    "oob_operation_sequence": [0, 1, 200, 201, 204],
+    "oob_operation_sequence": [
+      0,
+      1,
+      200,
+      201,
+      204
+    ],
     "client_version_field_type": "array",
-    "client_versions": [512],
+    "client_versions": [
+      512
+    ],
     "server_version": 512,
-    "oob_field_names": ["op", "ver", "id", "keyId", "keyListVer", "type", "region", "salt", "ts", "ets"],
+    "oob_field_names": [
+      "op",
+      "ver",
+      "id",
+      "keyId",
+      "keyListVer",
+      "type",
+      "region",
+      "salt",
+      "ts",
+      "ets"
+    ],
     "valid_lansdp_packets": 251,
-    "senseless_csp_ports": [10152, 10502],
-    "ack_csp_ports": [10152],
+    "senseless_csp_ports": [
+      10152,
+      10502
+    ],
+    "ack_csp_ports": [
+      10152
+    ],
     "windows_phone_normalized_ad_match": true,
     "local_heytap_ad_matches_runtime": true,
     "non_self_digest_comparisons_equal": 76,
@@ -115,7 +163,7 @@
     "normal_https_verification_status": 200
   },
   "validation": {
-    "native_passed": 89,
+    "native_passed": 102,
     "native_ignored": 1,
     "native_release_built": true,
     "controller_passed": 9,
@@ -127,8 +175,43 @@
     "oob_runtime_version_pairs_512": 2,
     "ndsf_component_passed": 18,
     "ndsf_native_live_validated": true,
-    "native_release_sha256": "5267e09abc10e7e28706dbb5f01beedb63bf94ca5bbaeb3b454d7c6014fc623d",
-    "real_linux_backend_restarted": false
+    "native_release_sha256": "3342cfdbda9ebc4487f5f22189ab1a8ed278d6f6a89474f12bf75c1fb8e96aff",
+    "real_linux_backend_restarted": false,
+    "native_client_python_passed": 17,
+    "trust_ring_regressions_passed": 11,
+    "oob_id_regressions_passed": 2,
+    "oob_runtime_account_ids_matched": 4,
+    "trust_ring_native_live_keys_synced": true,
+    "trust_ring_native_live_registered": false
   },
-  "raw_credentials_published": false
+  "raw_credentials_published": false,
+  "trustring_continuation": {
+    "profile": "Heytap/CN",
+    "registration_signature": "P256_SHA256_ASN1_DER",
+    "registration_device_type": "0",
+    "registration_device_id_prefix": "0_",
+    "certificate_upgrade_business_code": 200,
+    "certificate_chain_verified": true,
+    "key_list_data_type": "json_string_with_cipher_and_iv",
+    "oipc_key_schedule": "P256_ECDH_HKDF_SHA256_empty_info_32_bytes",
+    "oipc_response_encryption": "AES256_GCM_12_byte_iv_16_byte_tag",
+    "key_list_service_signature_verified": true,
+    "key_list_owner_input": "base64_sha256_local_sso_id",
+    "observed_public_key_encoding": "base64_spki",
+    "observed_public_key_text_bytes": 124,
+    "verified_account_device_keys": 1,
+    "registration_request_sent": true,
+    "registration_http_status": 200,
+    "registration_business_success": false,
+    "registration_business_error": 500,
+    "registration_error_label": "server internal error",
+    "registration_failure_origin_determined": false,
+    "local_device_registered": false,
+    "oob_hello_id_derivation": "sha256_utf8_sso_id_then_raw_32_byte_salt",
+    "oob_hello_ids_checked": 4,
+    "oob_hello_ids_matched": 4,
+    "complete_linux_silent_connection_verified": false,
+    "account_session_unchanged_after_live_probe": true,
+    "raw_account_material_published": false
+  }
 }

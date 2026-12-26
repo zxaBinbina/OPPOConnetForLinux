@@ -6,7 +6,7 @@
 
 2026-12-26 更新：已实现远控云信令、单层/双层业务消息解析，以及独立的 Linux 桌面采集和键鼠输入进程；SDK 登录、业务复用及完整媒体封装仍待恢复。新增四个官方 DLL 的记录入口，Windows 中文测试脚本按 ANSI / GBK 打包。实现、验证和人工测试挂起清单见 [远控移植续接进展](reports/远控移植续接进展.md)。软件英文显示名沿用用户指定的 `Official OPPO Connect For Linux`。
 
-当前优先推进同账号免确认连接：本机 Heytap 发现摘要、LanSdp 校验与自动连接策略已接入；真实官方录制包含两次 OOBKEY 协商，均到达 Finished 并进入后续加密通信，本机摘要与 Windows、手机对应一致。OOB 512 的报文编解码与版本协商已实现，真实录制中的 10 个明文 OOB 消息均通过生产解码器。Linux 端完整认证仍待 NDSF 授权、TrustRing 和 OOB 证明/会话加密适配，自动认证就绪状态保持关闭。实现、录制分析及待办见 [同账号无感连接实现进展](reports/同账号无感连接实现进展.md)，此前静态研究见 [Windows 同账号局域网无感连接逆向](reports/Windows同账号局域网无感连接逆向.md)。
+当前优先推进同账号免确认连接：本机 Heytap 发现摘要、LanSdp 校验与自动连接策略已接入；真实官方录制包含两次 OOBKEY 协商，均到达 Finished 并进入后续加密通信，本机摘要与 Windows、手机对应一致。OOB 512 编解码与版本协商已实现，10 个明文消息全部通过生产解码器，含盐账号标识在 4 个 Hello 中匹配。NDSF 授权和 TrustRing 密钥查询已实测走通，新增登记签名、证书链校验、OIPC 解密与会话绑定的后台同步。本机登记仍返回业务 500，OOB 证明和会话加密尚未完成，自动认证就绪状态保持关闭。最新实现与验证见 [TrustRing 续接进展](reports/TrustRing续接进展.md)，录制与此前阶段见 [同账号无感连接实现进展](reports/同账号无感连接实现进展.md)。
 
 完整功能清单、依赖与验证结果见 [移植分析](reports/移植分析.md)。
 
@@ -31,7 +31,7 @@ python3 -m unittest discover -s tests -p 'test_native*.py' -v
 ./scripts/run-native.sh --smoke-test --screenshot logs/native-smoke.png
 ```
 
-当前完整后端测试 75 项通过、1 项上游 Portal 交互测试忽略，release 构建通过。常规配对、文件传输、剪贴板和通知已有实机验证；同账号无感认证与官方手机远控仍须完成实现及端到端验证。早期原生路线记录见 [原生实现](reports/原生实现.md)。
+当前完整后端测试 102 项通过、1 项上游 Portal 交互测试忽略，release 构建通过。常规配对、文件传输、剪贴板和通知已有实机验证；同账号无感认证与官方手机远控仍须完成实现及端到端验证。早期原生路线记录见 [原生实现](reports/原生实现.md)。
 
 桌面安装脚本将原生入口和 Dolphin 的“通过 OPPO 互联发送到手机”菜单写入当前用户目录；`./scripts/uninstall-desktop.sh` 可移除这些入口。菜单发送需要原生客户端已连接手机。`python3 tools/probe_native.py` 使用合成设备检查 OAF 认证与断开状态，不代表真实手机配对。
 

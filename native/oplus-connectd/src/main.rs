@@ -1,6 +1,7 @@
 mod paths;
 mod account;
 mod ndsf;
+mod trustring;
 mod seamless;
 mod ble_adv;
 mod cast;
@@ -3559,6 +3560,7 @@ async fn main() -> anyhow::Result<()> {
         warn!("Unable to publish local account state: {error}");
     }
     ndsf::spawn_worker();
+    trustring::spawn_worker();
     let account_digest = account::local_digest().unwrap_or_else(|| "000000".to_string());
     let seamless_policy = seamless::SenselessPolicy::load()?;
     let identity = account::identity_scope();
