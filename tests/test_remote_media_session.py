@@ -4,7 +4,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from remote_input import InputDispatcher
-from remote_media_protocol import FrameFeedback, H264AccessUnit, ImageFrame
+from remote_media_protocol import FrameFeedback, H264AccessUnit, ImageFrame, VpxH264AccessUnit
 from remote_media_session import DesktopMediaSession
 from remote_protocol import DesktopMessage, ProtocolError
 
@@ -47,16 +47,17 @@ class MediaSessionTests(unittest.TestCase):
                 self.session.start(authorized=value)
         self.assertEqual(self.capture.started, 0)
         self.session.start(authorized=True)
-        self.session.frame_id = 65535
+        self.session.frame_id = 0xFFFFFFFF
         self.capture.append()
         self.capture.append(keyframe=False)
         self.assertTrue(self.session.pump())
         self.assertTrue(self.session.pump())
         messages = [DesktopMessage.decode(raw) for raw in self.output]
-        self.assertEqual([message.type_label for message in messages], ["01 0c", "01 09", "01 0f", "01 09", "01 0f"])
-        ids = [H264AccessUnit.decode(ImageFrame.decode(message).payload).frame_id
-               for message in messages if message.kind == 9]
-        self.assertEqual(ids, [65535, 0])
+        self.assertEqual([message.type_label for message in messages], ["01 0c", "01 0a", "01 0f", "01 0a", "01 0f"])
+        ids = [VpxH264AccessUnit.decode(ImageFrame.decode(message).payload).frame_id
+               for message in messages if message.kind == 10]
+        self.assertEqual(ids, [0xFFFFFFFF, 0])
+        self.assertEqual(messages[2].header_flags, bytes((0, 5, 0)))
         self.session.close()
 
     def test_feedback_controls_bounded_sending_and_future_feedback_does_not_free_space(self):
@@ -82,7 +83,7 @@ class MediaSessionTests(unittest.TestCase):
                 self.session.start(authorized=True)
                 self.capture.append()
                 self.session.pump()
-                self.session.feed(bytes.fromhex("040000001f00000011000000"))
+                self.session.feed(bytes.fromhex("040000000400000011000000"))
                 if failure == "timeout":
                     self.now += 3
                     with self.assertRaisesRegex(ProtocolError, "feedback timed out"):
@@ -98,7 +99,7 @@ class MediaSessionTests(unittest.TestCase):
 
     def test_send_failure_closes_capture_before_reuse(self):
         self.session.start(authorized=True)
-        self.session.feed(bytes.fromhex("040000001f00000011000000"))
+        self.session.feed(bytes.fromhex("040000000400000011000000"))
         self.capture.append()
         self.session.send = lambda data: (_ for _ in ()).throw(OSError("transport closed"))
         with self.assertRaises(OSError):
@@ -116,8 +117,8 @@ class MediaSessionTests(unittest.TestCase):
         self.capture.append()
         def send(raw):
             message = DesktopMessage.decode(raw)
-            if message.kind == 9:
-                unit = H264AccessUnit.decode(ImageFrame.decode(message).payload)
+            if message.kind == 10:
+                unit = VpxH264AccessUnit.decode(ImageFrame.decode(message).payload)
                 self.session.feed(FrameFeedback(unit.frame_id).message().encode())
         self.session.send = send
         self.session.pump()
@@ -130,12 +131,23 @@ class MediaSessionTests(unittest.TestCase):
                 self.session.start(authorized=True)
                 self.capture.append()
                 self.capture.frames[0].update(changes)
-                self.session.feed(bytes.fromhex("040000001f00000011000000"))
+                self.session.feed(bytes.fromhex("040000000400000011000000"))
                 with self.assertRaises(ProtocolError):
                     self.session.pump()
                 self.assertFalse(self.session.active)
                 self.assertFalse(self.capture.input.held_keys)
                 self.assertFalse(self.session.pending)
+
+    def test_legacy_h264_keeps_its_16_bit_counter_as_an_explicit_family(self):
+        session = DesktopMediaSession(self.capture, self.output.append, codec_family="h264_legacy")
+        session.start(authorized=True)
+        session.frame_id = 65535
+        self.capture.append()
+        session.pump()
+        self.assertEqual(session.frame_id, 0)
+        message = DesktopMessage.decode(self.output[-2])
+        self.assertEqual(H264AccessUnit.decode(ImageFrame.decode(message).payload).frame_id, 65535)
+        session.close()
 
 
 if __name__ == "__main__":

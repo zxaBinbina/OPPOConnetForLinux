@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
-  "analysis_date": "2026-12-20",
+  "schema_version": 2,
+  "analysis_date": "2026-12-27",
   "scope": "Official Windows controlled PC / future Linux receiver; documentation and static analysis only",
   "sample": {
     "version": "17.100.15",
@@ -107,272 +107,154 @@
         "0x180144d1d"
       ],
       "record_stride": 32,
-      "method": "constant assignment reconstruction, no original code execution",
+      "method": "isolated execution of pinned native initializer; corrected record layout",
       "entries": [
         {
-          "entry_address": "0x180470700",
+          "entry_address": "0x1804706f0",
           "handler": "0x1801453c0",
+          "key_bytes": "03",
+          "key_length": 1,
+          "this_adjustment": 0
+        },
+        {
+          "entry_address": "0x180470710",
+          "handler": "0x180145220",
           "key_bytes": "04",
           "key_length": 1,
-          "assignment_instructions": [
-            "0x1801447e1",
-            "0x180144805",
-            "0x18014480b",
-            "0x180144812",
-            "0x180144843",
-            "0x180144931"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470720",
-          "handler": "0x180145220",
+          "entry_address": "0x180470730",
+          "handler": "0x180145280",
           "key_bytes": "1f",
           "key_length": 1,
-          "assignment_instructions": [
-            "0x180144825",
-            "0x18014482b",
-            "0x180144832",
-            "0x180144872",
-            "0x18014493c",
-            "0x180144943"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470740",
-          "handler": "0x180145280",
+          "entry_address": "0x180470750",
+          "handler": "0x180145080",
           "key_bytes": "09",
           "key_length": 1,
-          "assignment_instructions": [
-            "0x180144854",
-            "0x18014485a",
-            "0x180144861",
-            "0x1801448a1",
-            "0x18014494e",
-            "0x180144955"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470760",
-          "handler": "0x180145080",
+          "entry_address": "0x180470770",
+          "handler": "0x180145010",
           "key_bytes": "0a",
           "key_length": 1,
-          "assignment_instructions": [
-            "0x180144883",
-            "0x180144889",
-            "0x180144890",
-            "0x1801448d0",
-            "0x180144960",
-            "0x180144967"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470780",
-          "handler": "0x180145010",
+          "entry_address": "0x180470790",
+          "handler": "0x18016e750",
           "key_bytes": "32",
           "key_length": 1,
-          "assignment_instructions": [
-            "0x1801448b2",
-            "0x1801448b8",
-            "0x1801448bf",
-            "0x1801448f9",
-            "0x180144972",
-            "0x180144979"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804707a0",
-          "handler": "0x18016e750",
+          "entry_address": "0x1804707b0",
+          "handler": "0x180145320",
           "key_bytes": "f2 23",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x1801448e5",
-            "0x1801448eb",
-            "0x18014490e",
-            "0x180144984",
-            "0x18014498d"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804707c0",
-          "handler": "0x180145320",
+          "entry_address": "0x1804707d0",
+          "handler": "0x180145830",
           "key_bytes": "f2 24",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144919",
-            "0x18014491f",
-            "0x180144998",
-            "0x18014499f",
-            "0x1801449a8"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804707e0",
-          "handler": "0x180145830",
+          "entry_address": "0x1804707f0",
+          "handler": "0x180144fb0",
           "key_bytes": "19 03",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x1801449c1",
-            "0x1801449c7",
-            "0x1801449ef",
-            "0x180144b03",
-            "0x180144b0c"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470800",
-          "handler": "0x180144fb0",
+          "entry_address": "0x180470810",
+          "handler": "0x180145850",
           "key_bytes": "19 01",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x1801449db",
-            "0x1801449e1",
-            "0x180144a18",
-            "0x180144b17",
-            "0x180144b20"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470820",
-          "handler": "0x180145850",
+          "entry_address": "0x180470830",
+          "handler": "0x1801457b0",
           "key_bytes": "f2 50",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144a00",
-            "0x180144a06",
-            "0x180144a41",
-            "0x180144b2b",
-            "0x180144b34"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470840",
-          "handler": "0x1801457b0",
+          "entry_address": "0x180470850",
+          "handler": "0x180145420",
           "key_bytes": "f2 4a",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144a29",
-            "0x180144a2f",
-            "0x180144a6a",
-            "0x180144b3f",
-            "0x180144b48"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470860",
-          "handler": "0x180145420",
+          "entry_address": "0x180470870",
+          "handler": "0x1801454a0",
           "key_bytes": "f2 4c",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144a52",
-            "0x180144a58",
-            "0x180144a93",
-            "0x180144b53",
-            "0x180144b5c"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470880",
-          "handler": "0x1801454a0",
+          "entry_address": "0x180470890",
+          "handler": "0x18016e750",
           "key_bytes": "f2 0b",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144a7b",
-            "0x180144a81",
-            "0x180144aa8",
-            "0x180144b67",
-            "0x180144b70"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804708a0",
-          "handler": "0x18016e750",
+          "entry_address": "0x1804708b0",
+          "handler": "0x180145520",
           "key_bytes": "f2 82",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144ab3",
-            "0x180144ab9",
-            "0x180144ad1",
-            "0x180144b7b",
-            "0x180144b84"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804708c0",
-          "handler": "0x180145520",
+          "entry_address": "0x1804708d0",
+          "handler": "0x180145730",
           "key_bytes": "f2 49",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144adc",
-            "0x180144ae2",
-            "0x180144af4",
-            "0x180144b8f",
-            "0x180144b98"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804708e0",
-          "handler": "0x180145730",
+          "entry_address": "0x1804708f0",
+          "handler": "0x180145630",
           "key_bytes": "f2 47",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144ba9",
-            "0x180144baf",
-            "0x180144bd7",
-            "0x180144c85",
-            "0x180144c8e"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470900",
-          "handler": "0x180145630",
+          "entry_address": "0x180470910",
+          "handler": "0x1801450f0",
           "key_bytes": "f2 4d",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144bc3",
-            "0x180144bc9",
-            "0x180144c00",
-            "0x180144ca0",
-            "0x180144ca9"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470920",
-          "handler": "0x1801450f0",
+          "entry_address": "0x180470930",
+          "handler": "0x1801456c0",
           "key_bytes": "f2 12",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144be8",
-            "0x180144bee",
-            "0x180144c15",
-            "0x180144cb4",
-            "0x180144cbd"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470940",
-          "handler": "0x1801456c0",
+          "entry_address": "0x180470950",
+          "handler": "0x180145340",
           "key_bytes": "f2 90",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144c20",
-            "0x180144c26",
-            "0x180144c3e",
-            "0x180144cc8",
-            "0x180144cd1"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470960",
-          "handler": "0x180145340",
+          "entry_address": "0x180470970",
+          "handler": "0x180144f30",
           "key_bytes": "f2 b1",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x180144c4d",
-            "0x180144c53",
-            "0x180144c67",
-            "0x180144cdc",
-            "0x180144ce5"
-          ]
+          "this_adjustment": 0
         }
       ]
     },
@@ -383,385 +265,217 @@
         "0x18013abcc"
       ],
       "record_stride": 32,
-      "method": "constant assignment reconstruction, no original code execution",
+      "method": "isolated execution of pinned native initializer; corrected record layout",
       "entries": [
         {
-          "entry_address": "0x180470220",
+          "entry_address": "0x180470210",
           "handler": "0x18013c490",
+          "key_bytes": "01 36",
+          "key_length": 2,
+          "this_adjustment": 0
+        },
+        {
+          "entry_address": "0x180470230",
+          "handler": "0x18013be50",
           "key_bytes": "01 17",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a491",
-            "0x18013a4b7",
-            "0x18013a4bd",
-            "0x18013a4e9",
-            "0x18013a5d6"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470240",
-          "handler": "0x18013be50",
+          "entry_address": "0x180470250",
+          "handler": "0x18013b780",
           "key_bytes": "01 0c",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a4d1",
-            "0x18013a4d7",
-            "0x18013a512",
-            "0x18013a5e1",
-            "0x18013a5f1"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470260",
-          "handler": "0x18013b780",
+          "entry_address": "0x180470270",
+          "handler": "0x18013bde0",
           "key_bytes": "01 1a",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a4fa",
-            "0x18013a500",
-            "0x18013a53b",
-            "0x18013a5fc",
-            "0x18013a605"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470280",
-          "handler": "0x18013bde0",
+          "entry_address": "0x180470290",
+          "handler": "0x18013c1a0",
           "key_bytes": "01 34",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a523",
-            "0x18013a529",
-            "0x18013a564",
-            "0x18013a610",
-            "0x18013a619"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804702a0",
-          "handler": "0x18013c1a0",
+          "entry_address": "0x1804702b0",
+          "handler": "0x18013c0a0",
           "key_bytes": "01 3b",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a54c",
-            "0x18013a552",
-            "0x18013a58d",
-            "0x18013a624",
-            "0x18013a62d"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804702c0",
-          "handler": "0x18013c0a0",
+          "entry_address": "0x1804702d0",
+          "handler": "0x18013bfe0",
           "key_bytes": "01 1d",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a579",
-            "0x18013a57f",
-            "0x18013a5a2",
-            "0x18013a638",
-            "0x18013a641"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804702e0",
-          "handler": "0x18013bfe0",
+          "entry_address": "0x1804702f0",
+          "handler": "0x18013c330",
           "key_bytes": "01 10",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a5ad",
-            "0x18013a5b3",
-            "0x18013a5c7",
-            "0x18013a64c",
-            "0x18013a655"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470300",
-          "handler": "0x18013c330",
+          "entry_address": "0x180470310",
+          "handler": "0x18013b6d0",
           "key_bytes": "01 11",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a5ea",
-            "0x18013a660",
-            "0x18013a669",
-            "0x18013a66f",
-            "0x18013a7a8"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470320",
-          "handler": "0x18013b6d0",
+          "entry_address": "0x180470330",
+          "handler": "0x18013b8a0",
           "key_bytes": "01 0a",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a692",
-            "0x18013a698",
-            "0x18013a6c4",
-            "0x18013a7b3",
-            "0x18013a7c3"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470340",
-          "handler": "0x18013b8a0",
+          "entry_address": "0x180470350",
+          "handler": "0x18013b600",
           "key_bytes": "01 19",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a6ac",
-            "0x18013a6b2",
-            "0x18013a6ed",
-            "0x18013a7ce",
-            "0x18013a7d7"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470360",
-          "handler": "0x18013b600",
+          "entry_address": "0x180470370",
+          "handler": "0x18013b570",
           "key_bytes": "01 39",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a6d5",
-            "0x18013a6db",
-            "0x18013a723",
-            "0x18013a7e2",
-            "0x18013a7eb"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470380",
-          "handler": "0x18013b570",
+          "entry_address": "0x180470390",
+          "handler": "0x18013b300",
           "key_bytes": "01 1c",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a702",
-            "0x18013a708",
-            "0x18013a736",
-            "0x18013a7f6",
-            "0x18013a7ff"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804703a0",
-          "handler": "0x18013b300",
+          "entry_address": "0x1804703b0",
+          "handler": "0x18013b4d0",
           "key_bytes": "01 b4",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a70f",
-            "0x18013a715",
-            "0x18013a75f",
-            "0x18013a80a",
-            "0x18013a813"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804703c0",
-          "handler": "0x18013b4d0",
+          "entry_address": "0x1804703d0",
+          "handler": "0x18013c3e0",
           "key_bytes": "f2 17",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a74b",
-            "0x18013a751",
-            "0x18013a774",
-            "0x18013a81e",
-            "0x18013a827"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804703e0",
-          "handler": "0x18013c3e0",
+          "entry_address": "0x1804703f0",
+          "handler": "0x18013c540",
           "key_bytes": "f2 16",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a77f",
-            "0x18013a785",
-            "0x18013a799",
-            "0x18013a832",
-            "0x18013a83b"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470400",
-          "handler": "0x18013c540",
+          "entry_address": "0x180470410",
+          "handler": "0x18013ba20",
           "key_bytes": "f2 81",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a7bc",
-            "0x18013a846",
-            "0x18013a84f",
-            "0x18013a855",
-            "0x18013a85c"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470420",
-          "handler": "0x18013ba20",
+          "entry_address": "0x180470430",
+          "handler": "0x18013ba90",
           "key_bytes": "f2 18",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a87c",
-            "0x18013a882",
-            "0x18013a89a",
-            "0x18013a9ae",
-            "0x18013a9b7"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470440",
-          "handler": "0x18013ba90",
+          "entry_address": "0x180470450",
+          "handler": "0x18013b300",
           "key_bytes": "f2 1c",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a8b4",
-            "0x18013a8bf",
-            "0x18013a8c5",
-            "0x18013a9c9",
-            "0x18013a9d2"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470460",
-          "handler": "0x18013b300",
+          "entry_address": "0x180470470",
+          "handler": "0x18013c5b0",
           "key_bytes": "f2 12",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a8cc",
-            "0x18013a8d2",
-            "0x18013a8ea",
-            "0x18013a9dd",
-            "0x18013a9e6"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470480",
-          "handler": "0x18013c5b0",
+          "entry_address": "0x180470490",
+          "handler": "0x18013b860",
           "key_bytes": "f2 1b",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a8f9",
-            "0x18013a8ff",
-            "0x18013a913",
-            "0x18013a9f1",
-            "0x18013a9fa"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804704a0",
-          "handler": "0x18013b860",
+          "entry_address": "0x1804704b0",
+          "handler": "0x18013b350",
           "key_bytes": "20 15",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a922",
-            "0x18013a928",
-            "0x18013a92f",
-            "0x18013aa05",
-            "0x18013aa0e"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804704c0",
-          "handler": "0x18013b350",
+          "entry_address": "0x1804704d0",
+          "handler": "0x18013b430",
           "key_bytes": "20 19",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a94f",
-            "0x18013a96d",
-            "0x18013a973",
-            "0x18013aa19",
-            "0x18013aa22"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804704e0",
+          "entry_address": "0x1804704f0",
           "handler": "0x18013b430",
           "key_bytes": "20 1b",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a962",
-            "0x18013a97a",
-            "0x18013a980",
-            "0x18013aa2d",
-            "0x18013aa36"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470500",
-          "handler": "0x18013b430",
+          "entry_address": "0x180470510",
+          "handler": "0x18013bd00",
           "key_bytes": "0c 00",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a987",
-            "0x18013a98d",
-            "0x18013a99b",
-            "0x18013aa41",
-            "0x18013aa4a"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470520",
-          "handler": "0x18013bd00",
+          "entry_address": "0x180470530",
+          "handler": "0x18013bc90",
           "key_bytes": "0c 02",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013a9c2",
-            "0x18013aa55",
-            "0x18013aa64",
-            "0x18013aa6a",
-            "0x18013ab3f"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470540",
-          "handler": "0x18013bc90",
+          "entry_address": "0x180470550",
+          "handler": "0x18013bd20",
           "key_bytes": "0c 03",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013aa82",
-            "0x18013aa88",
-            "0x18013aab4",
-            "0x18013ab4a",
-            "0x18013ab5a"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470560",
-          "handler": "0x18013bd20",
+          "entry_address": "0x180470570",
+          "handler": "0x18013bd60",
           "key_bytes": "0c 08",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013aa9c",
-            "0x18013aaa2",
-            "0x18013aac9",
-            "0x18013ab65",
-            "0x18013ab6e"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180470580",
-          "handler": "0x18013bd60",
+          "entry_address": "0x180470590",
+          "handler": "0x18013bb80",
           "key_bytes": "0c 06",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18013aad4",
-            "0x18013aada",
-            "0x18013aaf2",
-            "0x18013ab79",
-            "0x18013ab82"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1804705a0",
-          "handler": "0x18013bb80",
+          "entry_address": "0x1804705b0",
+          "handler": "0x18013b330",
           "key_bytes": "f0",
           "key_length": 1,
-          "assignment_instructions": [
-            "0x18013ab01",
-            "0x18013ab07",
-            "0x18013ab0e",
-            "0x18013ab21",
-            "0x18013ab8d",
-            "0x18013ab94"
-          ]
+          "this_adjustment": 0
         }
       ]
     },
@@ -772,91 +486,62 @@
         "0x18002c4b3"
       ],
       "record_stride": 32,
-      "method": "constant assignment reconstruction, no original code execution",
+      "method": "isolated execution of pinned native initializer; corrected record layout",
       "entries": [
         {
-          "entry_address": "0x180262220",
+          "entry_address": "0x180262210",
           "handler": "0x18002c950",
+          "key_bytes": "30 01",
+          "key_length": 2,
+          "this_adjustment": 0
+        },
+        {
+          "entry_address": "0x180262230",
+          "handler": "0x18002c9b0",
           "key_bytes": "30 02",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18002c2e1",
-            "0x18002c307",
-            "0x18002c30d",
-            "0x18002c339",
-            "0x18002c410"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180262240",
-          "handler": "0x18002c9b0",
+          "entry_address": "0x180262250",
+          "handler": "0x18002cb10",
           "key_bytes": "30 04",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18002c321",
-            "0x18002c327",
-            "0x18002c362",
-            "0x18002c41b",
-            "0x18002c42b"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180262260",
-          "handler": "0x18002cb10",
+          "entry_address": "0x180262270",
+          "handler": "0x18002ca40",
           "key_bytes": "30 10",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18002c34a",
-            "0x18002c350",
-            "0x18002c38b",
-            "0x18002c436",
-            "0x18002c43f"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x180262280",
-          "handler": "0x18002ca40",
+          "entry_address": "0x180262290",
+          "handler": "0x18002cab0",
           "key_bytes": "30 11",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18002c373",
-            "0x18002c379",
-            "0x18002c3a0",
-            "0x18002c44a",
-            "0x18002c453"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1802622a0",
-          "handler": "0x18002cab0",
+          "entry_address": "0x1802622b0",
+          "handler": "0x18002c870",
           "key_bytes": "30 15",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18002c3ab",
-            "0x18002c3b1",
-            "0x18002c3c9",
-            "0x18002c45e",
-            "0x18002c467"
-          ]
+          "this_adjustment": 0
         },
         {
-          "entry_address": "0x1802622c0",
-          "handler": "0x18002c870",
+          "entry_address": "0x1802622d0",
+          "handler": "0x18002c810",
           "key_bytes": "30 16",
           "key_length": 2,
-          "assignment_instructions": [
-            "0x18002c3d8",
-            "0x18002c3de",
-            "0x18002c3f2",
-            "0x18002c472",
-            "0x18002c47b"
-          ]
+          "this_adjustment": 0
         }
       ]
     }
   },
   "keyboard": {
-    "type_sequence": "1f",
+    "type_sequence": "04",
     "minimum_payload": 4,
     "fields": [
       {
@@ -889,7 +574,7 @@
     ]
   },
   "text": {
-    "type_sequence": "09",
+    "type_sequence": "1f",
     "count_type": "u32 LE code-unit count",
     "encoding": "UTF-16LE",
     "required_payload": "4 + 2 * count",
@@ -902,7 +587,7 @@
     ]
   },
   "mouse": {
-    "type_sequence": "04",
+    "type_sequence": "03",
     "minimum_payload": 8,
     "opcode_offset": 0,
     "aux_offsets": [
@@ -1024,7 +709,7 @@
     ]
   },
   "lock_sync": {
-    "type_sequence": "f2 4a",
+    "type_sequence": "f2 50",
     "minimum_full_buffer": 20,
     "u32_le_offset_full": 16,
     "bits": {
@@ -1037,7 +722,7 @@
     ]
   },
   "relative_mode": {
-    "type_sequence": "f2 4c",
+    "type_sequence": "f2 4a",
     "minimum_full_buffer": 20,
     "mode_dword_offset_full": 16,
     "contains_xy_deltas": false,
@@ -1047,7 +732,7 @@
     ]
   },
   "media_selection": {
-    "type_sequence": "f2 17",
+    "type_sequence": "01 b4",
     "payload": "u32 LE; 0 Saddc / nonzero ORTC",
     "handler": "0x18013b4d0",
     "controller_mode2_ortc_condition": "mode == 2 AND (self+0x504 bit2) AND self+0x70a enabled",
@@ -1125,7 +810,7 @@
     "rectangle_meaning": "left/top/right/bottom; derived from width/height subtraction",
     "compressed_body_offset_full": 24,
     "compressed_body_length": "u32(full+8) - 8",
-    "private_codec_metadata_recovered": false,
+    "private_codec_metadata_recovered": true,
     "h264_sps_probe_body_offset": 20,
     "vpx_subtype_offset_body": 12,
     "vpx_subtype_minimum_body_size": 20,
@@ -1316,7 +1001,7 @@
     ]
   },
   "audio": {
-    "recovered_rtp_type_sequence": "30 16",
+    "recovered_rtp_type_sequence": "30 15",
     "rtp_handler": "0x18002c870",
     "rtp_minimum_payload": 16,
     "rtp_size_check": "u32(payload+0) + 16 <= payload length",
@@ -1324,8 +1009,8 @@
     "local_rtp_listener_id": 21,
     "listener_id_is_wire_id": false,
     "rtcp_handler": "0x18002c810",
-    "rtcp_wire_id": "unknown",
-    "sound_info_type_sequence": "30 10",
+    "rtcp_wire_id": "30 16",
+    "sound_info_type_sequence": "30 04",
     "sound_info_minimum_payload": 20,
     "pc_system_audio_send_direction_recovered": false,
     "evidence": [
@@ -2478,85 +2163,85 @@
       "name": "Ctrl down",
       "source": "constructed from static findings; not a captured phone message",
       "type_sequence": [
-        "1f"
+        "04"
       ],
       "length": 12,
-      "hex": "04 00 00 00 1f 00 00 00 11 00 00 00"
+      "hex": "04 00 00 00 04 00 00 00 11 00 00 00"
     },
     {
       "name": "C down",
       "source": "constructed from static findings; not a captured phone message",
       "type_sequence": [
-        "1f"
+        "04"
       ],
       "length": 12,
-      "hex": "04 00 00 00 1f 00 00 00 43 00 00 00"
+      "hex": "04 00 00 00 04 00 00 00 43 00 00 00"
     },
     {
       "name": "C up",
       "source": "constructed from static findings; not a captured phone message",
       "type_sequence": [
-        "1f"
+        "04"
       ],
       "length": 12,
-      "hex": "04 00 00 00 1f 00 00 00 43 00 01 00"
+      "hex": "04 00 00 00 04 00 00 00 43 00 01 00"
     },
     {
       "name": "Ctrl up",
       "source": "constructed from static findings; not a captured phone message",
       "type_sequence": [
-        "1f"
+        "04"
       ],
       "length": 12,
-      "hex": "04 00 00 00 1f 00 00 00 11 00 01 00"
+      "hex": "04 00 00 00 04 00 00 00 11 00 01 00"
     },
     {
       "name": "UTF-16 text: 中",
       "source": "constructed from static findings; not a captured phone message",
       "type_sequence": [
-        "09"
+        "1f"
       ],
       "length": 14,
-      "hex": "06 00 00 00 09 00 00 00 01 00 00 00 2d 4e"
+      "hex": "06 00 00 00 1f 00 00 00 01 00 00 00 2d 4e"
     },
     {
       "name": "Mouse movement center candidate",
       "source": "constructed from static findings; not a captured phone message",
       "type_sequence": [
-        "04"
+        "03"
       ],
       "length": 16,
-      "hex": "08 00 00 00 04 00 00 00 01 00 00 00 00 40 00 40"
+      "hex": "08 00 00 00 03 00 00 00 01 00 00 00 00 40 00 40"
     },
     {
       "name": "Select ORTC",
       "source": "constructed from static findings; not a captured phone message",
       "type_sequence": [
-        "f2",
-        "17"
+        "01",
+        "b4"
       ],
       "length": 20,
-      "hex": "0c 00 00 00 f2 00 00 00 04 00 00 00 17 00 00 00 01 00 00 00"
+      "hex": "0c 00 00 00 01 00 00 00 04 00 00 00 b4 00 00 00 01 00 00 00"
     },
     {
       "name": "Select Saddc",
       "source": "constructed from static findings; not a captured phone message",
       "type_sequence": [
-        "f2",
-        "17"
+        "01",
+        "b4"
       ],
       "length": 20,
-      "hex": "0c 00 00 00 f2 00 00 00 04 00 00 00 17 00 00 00 00 00 00 00"
+      "hex": "0c 00 00 00 01 00 00 00 04 00 00 00 b4 00 00 00 00 00 00 00"
     },
     {
       "name": "Lock states: Num=1 Caps=1 Scroll=1",
       "source": "constructed from static findings; not a captured phone message",
       "type_sequence": [
         "f2",
-        "4a"
+        "50"
       ],
       "length": 20,
-      "hex": "0c 00 00 00 f2 00 00 00 04 00 00 00 4a 00 00 00 07 00 00 00"
+      "hex": "0c 00 00 00 f2 00 00 00 04 00 00 00 50 00 00 00 07 00 00 00"
     }
   ],
   "assembly_evidence": [
@@ -7623,10 +7308,31 @@
   ],
   "limitations": [
     "Builtin decompiler has malformed branches; reviewed facts use raw assembly",
-    "Ghidra is unavailable after an interrupted engine download",
-    "No live Windows/phone session in this research phase",
     "Protocol IDs are scoped to SDK business objects, not a universal raw-network dispatcher",
     "ORTC automatic failure fallback and phone mode priority remain unknown",
-    "Codec-specific metadata, audio direction and outer transport/auth framing remain incomplete"
-  ]
+    "Codec-specific metadata, audio direction and outer transport/auth framing remain incomplete",
+    "Successful Windows reference recorded; official phone to Linux authorization and channel lifecycle still incomplete"
+  ],
+  "dispatch_table_correction": {
+    "previous_error": "handler was paired with the next entry key because fields were offset by 16 bytes",
+    "record_stride": 32,
+    "key_offset": 0,
+    "key_count_offset": 8,
+    "handler_offset": 16,
+    "this_adjustment_offset": 24,
+    "verification": "isolated native initializer execution and successful Windows reference recording",
+    "input_entries": 21,
+    "desktop_entries": 30,
+    "audio_entries": 7
+  },
+  "live_reference_session": {
+    "source_sha256": "3ead7511cadedc105588072d77617a46a5b64333343b4e7b03987b380b11f94a",
+    "user_confirmed_success": true,
+    "geometry": "1920x1080",
+    "image_type": "01 0a",
+    "codec_subtype": 3,
+    "frame_end_marker": 5,
+    "raw_content_published": false,
+    "official_phone_to_linux_test": false
+  }
 }

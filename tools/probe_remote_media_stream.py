@@ -13,9 +13,11 @@ import sys
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "src"))
-from remote_media_protocol import FrameFeedback, H264AccessUnit, ImageFrame
-from remote_media_session import DesktopMediaSession
+from remote_media_protocol import FrameFeedback, ImageFrame, VpxH264AccessUnit
 from remote_protocol import DesktopStream, KcpStream, OrayPacket, TransportCrypto
+from remote_sdk_protocol import SdkPeerPacket, SdkPeerStream, SdkSessionData, SdkStream
+from remote_sdk_session import DesktopSdkSession
+from remote_sdk_transport import SdkPeerReceiver
 
 import gi
 gi.require_version("Gst", "1.0")
@@ -69,7 +71,10 @@ class SyntheticCapture:
         self.closed = True
 
 
-def decode_frames(frames, original):
+def decode_frames(frames, original, *, geometry=(160, 120), require_distinct=True):
+    if not frames or len(frames) != len(original):
+        raise RuntimeError("Decoder needs matching access units and timing references")
+    expected_geometry = geometry
     pipeline = Gst.parse_launch("appsrc name=wire format=time ! h264parse ! avdec_h264 ! videoconvert ! "
                                 "video/x-raw,format=I420 ! appsink name=decoded sync=false max-buffers=4 drop=false")
     source, sink = (pipeline.get_by_name(name) for name in ("wire", "decoded"))
@@ -84,15 +89,16 @@ def decode_frames(frames, original):
             assert source.emit("push-buffer", buffer) == Gst.FlowReturn.OK
         assert source.emit("end-of-stream") == Gst.FlowReturn.OK
         digests = []
-        for _ in range(3):
+        for _ in frames:
             sample = sink.emit("try-pull-sample", 5 * Gst.SECOND)
             if sample is None:
-                raise RuntimeError("libav did not decode all three delivered access units")
+                raise RuntimeError("libav did not decode all delivered access units")
             geometry = sample.get_caps().get_structure(0)
-            assert (geometry.get_value("width"), geometry.get_value("height")) == (160, 120)
+            assert (geometry.get_value("width"), geometry.get_value("height")) == expected_geometry
             buffer = sample.get_buffer()
             digests.append(hashlib.sha256(buffer.extract_dup(0, buffer.get_size())).hexdigest())
-        assert len(set(digests)) == 3
+        if require_distinct:
+            assert len(set(digests)) == len(frames)
         return digests
     finally:
         pipeline.set_state(Gst.State.NULL)
@@ -101,15 +107,17 @@ def decode_frames(frames, original):
 def probe():
     Gst.init(None)
     frames = synthetic_frames()
-    sender, receiver = KcpStream(mtu=300), KcpStream(mtu=300)
+    sender, receiver = KcpStream(mtu=300, stream_mode=True), KcpStream(mtu=300, stream_mode=True)
     key = bytes(range(32))
     crypto = TransportCrypto.oppo_17_100_15(key, 2)
     capture = SyntheticCapture(frames)
-    session = DesktopMediaSession(capture, sender.send)
+    session = DesktopSdkSession(capture, sender.send)
     stream, delivered, message_types = DesktopStream(), [], []
+    peer, sdk = SdkPeerStream(), SdkStream()
+    peer_receiver = SdkPeerReceiver(lambda packet: receiver.send(packet.stream_frame()))
     randomizer = random.Random(27)
     dropped, datagrams, received_count = 0, 0, 0
-    session.start(authorized=True)
+    session.start(authorized=True, stream_id=7)
     try:
         for _ in frames:
             assert session.pump()
@@ -126,31 +134,48 @@ def probe():
                     wire = OrayPacket(0x0D, source, destination, crypto.encrypt(packet)).encode()
                     target.input(crypto.decrypt(OrayPacket.decode(wire).content), now)
             while (data := receiver.receive()) is not None:
-                for message in stream.feed(data):
-                    message_types.append(message.type_label)
-                    if message.group == 1 and message.kind == 9:
-                        delivered.append(H264AccessUnit.decode(ImageFrame.decode(message).payload))
+                for packet in peer.feed(data):
+                    for body in peer_receiver.accept(packet):
+                        for business in sdk.feed(body):
+                            assert business.reserved_prefix == 0
+                            for message in stream.feed(SdkSessionData.decode(business).data):
+                                message_types.append(message.type_label)
+                                if message.group == 1 and message.kind == 10:
+                                    delivered.append(VpxH264AccessUnit.decode(ImageFrame.decode(message).payload))
             while (feedback := sender.receive()) is not None:
-                received_count += session.feed(feedback)
+                received_count += session.feed_reliable(feedback)
             if len(delivered) == 3 and not sender._sent:
                 break
         assert [frame.frame_id for frame in delivered] == [0, 1, 2]
-        assert message_types == ["01 0c", "01 09", "01 0f", "01 09", "01 0f", "01 09", "01 0f"]
+        assert message_types == ["01 0c", "01 0a", "01 0f", "01 0a", "01 0f", "01 0a", "01 0f"]
         hashes = decode_frames(delivered, frames)
         for frame in delivered:
-            receiver.send(FrameFeedback(frame.frame_id).message().encode())
+            feedback = SdkSessionData(FrameFeedback(frame.frame_id).message().encode()).message()
+            receiver.send(SdkPeerPacket(0, 0, feedback.encode(), frame.frame_id + 1).stream_frame())
+        receiver.send(SdkPeerPacket(0x73, 3, bytes(range(16))).stream_frame())
+        keepalive_replies = 0
         for now in range(10000, 20000, 20):
             for origin, target in ((sender, receiver), (receiver, sender)):
                 for packet in origin.flush(now):
                     target.input(packet, now)
             while (feedback := sender.receive()) is not None:
-                received_count += session.feed(feedback)
-            if received_count == 3 and not receiver._sent:
+                received_count += session.feed_reliable(feedback)
+            while (control := receiver.receive()) is not None:
+                for packet in peer.feed(control):
+                    assert not peer_receiver.accept(packet)
+                    if packet.command == 4:
+                        assert packet.body == bytes(range(16)) and packet.opaque_flags == 0x73
+                        keepalive_replies += 1
+            if (received_count == 3 and not receiver._sent
+                    and peer_receiver.last_acknowledgement == 3 and keepalive_replies == 1):
                 break
-        assert received_count == 3 and not session.pending
+        assert received_count == 3 and not session.media.pending
+        assert peer_receiver.last_acknowledgement == 3 and keepalive_replies == 1
         return {"success": True, "encoded_frames": 3, "decoded_frames": len(hashes),
                 "frame_feedback_received": received_count, "message_types": message_types,
-                "transport": "in-memory Oray/KCP with loss and reordering",
+                "transport": "in-memory Oray/KCP byte stream with loss and reordering",
+                "sdk_peer_and_session_framing": True,
+                "sdk_peer_acknowledgements": True, "sdk_peer_keepalive_replies": keepalive_replies,
                 "transport_datagrams": datagrams, "dropped_datagrams": dropped,
                 "decoder": "GStreamer libav", "portal_requests": 0, "desktop_input_events": 0,
                 "official_phone_test": False}

@@ -11,6 +11,7 @@ import struct
 from remote_protocol import COMPRESSED_IMAGE_TYPES, DesktopMessage, MAX_MESSAGE, ProtocolError
 
 H264_HEADER = struct.Struct("<IIIIHBB")
+VPX_H264_HEADER = struct.Struct("<IHHIBBBBI")
 IMAGE_RECTANGLE = struct.Struct("<4H")
 FRAME_FEEDBACK = struct.Struct("<6I")
 MAX_ACCESS_UNIT = 2 * 1024 * 1024
@@ -66,6 +67,46 @@ class H264AccessUnit:
 
 
 @dataclass(frozen=True)
+class VpxH264AccessUnit:
+    """The phone-selected 01/0a container, codec 3, header revision 1.1.
+
+    Geometry, frame ID and payload length are confirmed by the successful live
+    trace and codec consumers. Mode/color bytes retain their original values.
+    """
+    width: int
+    height: int
+    frame_id: int
+    keyframe: bool
+    data: bytes = field(repr=False)
+    encoding_mode: int = 3
+    color_flags: int = 1
+
+    def encode(self) -> bytes:
+        for value, bits, label in ((self.width, 16, "VPX width"), (self.height, 16, "VPX height"),
+                                   (self.frame_id, 32, "VPX frame ID"),
+                                   (self.encoding_mode, 8, "VPX encoding mode"),
+                                   (self.color_flags, 8, "VPX color flags")):
+            _uint(value, bits, label)
+        # Reuse the validated H.264 byte/geometry checks without truncating the
+        # container's independently defined 32-bit frame counter.
+        H264AccessUnit(self.width, self.height, self.frame_id & 0xFFFF,
+                        self.keyframe, self.data).encode()
+        return VPX_H264_HEADER.pack(0x01010000, self.width, self.height, self.frame_id,
+                                    3, self.keyframe, self.encoding_mode, self.color_flags, len(self.data)) + self.data
+
+    @classmethod
+    def decode(cls, data: bytes) -> VpxH264AccessUnit:
+        if not VPX_H264_HEADER.size + 4 <= len(data) <= VPX_H264_HEADER.size + MAX_ACCESS_UNIT:
+            raise ProtocolError("invalid VPX H.264 frame length")
+        revision, width, height, frame_id, codec, keyframe, mode, flags, length = VPX_H264_HEADER.unpack_from(data)
+        if revision != 0x01010000 or codec != 3 or keyframe not in (0, 1) or length != len(data) - 20:
+            raise ProtocolError("unsupported or inconsistent VPX H.264 header")
+        frame = cls(width, height, frame_id, bool(keyframe), data[20:], mode, flags)
+        frame.encode()
+        return frame
+
+
+@dataclass(frozen=True)
 class ImageFrame:
     kind: int
     rectangle: tuple[int, int, int, int]
@@ -100,6 +141,10 @@ class ImageFrame:
     @classmethod
     def h264(cls, frame: H264AccessUnit) -> ImageFrame:
         return cls(0x09, (0, 0, frame.width, frame.height), frame.encode())
+
+    @classmethod
+    def vpx_h264(cls, frame: VpxH264AccessUnit) -> ImageFrame:
+        return cls(0x0A, (0, 0, frame.width, frame.height), frame.encode())
 
 
 @dataclass(frozen=True)

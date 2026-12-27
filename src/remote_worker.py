@@ -201,7 +201,8 @@ def main():
         print(compact_json({"configuration": True, "receiver_ready": False,
                             "missing": list(SdkSessionBoundary.missing),
                             "available_protocols": ["oray-v3", "private-kcp-20", "sdk-business-20",
-                                                    "desktop-h264-legacy", "desktop-frame-feedback"],
+                                                    "desktop-h264-legacy", "desktop-vpx-h264",
+                                                    "desktop-frame-feedback"],
                             "network_requests": 0}))
         return
     Worker(paths).run()

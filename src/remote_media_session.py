@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-from remote_media_protocol import FrameFeedback, H264AccessUnit, ImageFrame, frame_end
+from remote_media_protocol import FrameFeedback, H264AccessUnit, ImageFrame, VpxH264AccessUnit, frame_end
 from remote_protocol import DesktopStream, ProtocolError, image_info
 
 
@@ -15,12 +15,20 @@ class DesktopMediaSession:
     loop. Capture also checks Portal keyboard/pointer permission and a first AU.
     """
 
-    def __init__(self, capture, send, *, clock=time.monotonic, feedback_timeout=5, window=4):
+    def __init__(self, capture, send, *, clock=time.monotonic, feedback_timeout=5, window=4,
+                 codec_family="vpx_h264", stream_marker=None):
         if (type(window) is not int or not 1 <= window <= 128
                 or type(feedback_timeout) not in (int, float) or not 0 < feedback_timeout <= 60):
             raise ProtocolError("invalid media feedback limits")
+        if codec_family not in ("vpx_h264", "h264_legacy"):
+            raise ProtocolError("unsupported desktop codec family")
+        if stream_marker is None:
+            stream_marker = 5 if codec_family == "vpx_h264" else 0
+        if type(stream_marker) is not int or not 0 <= stream_marker <= 255:
+            raise ProtocolError("invalid desktop stream marker")
         self.capture, self.send, self.clock = capture, send, clock
         self.feedback_timeout, self.window = feedback_timeout, window
+        self.codec_family, self.stream_marker = codec_family, stream_marker
         self.active = False
         self.geometry = {}
         self.pending = {}
@@ -57,12 +65,20 @@ class DesktopMediaSession:
                 raise ProtocolError("desktop geometry changed without renegotiation")
             if frame["codec"] != "h264" or not self.sent_frame and frame["keyframe"] is not True:
                 raise ProtocolError("desktop stream must begin with an H.264 keyframe")
-            unit = H264AccessUnit(frame["width"], frame["height"], self.frame_id,
-                                  frame["keyframe"], frame["data"])
+            if self.codec_family == "vpx_h264":
+                unit = VpxH264AccessUnit(frame["width"], frame["height"], self.frame_id,
+                                         frame["keyframe"], frame["data"])
+                message = ImageFrame.vpx_h264(unit).message()
+                mask = 0xFFFFFFFF
+            else:
+                unit = H264AccessUnit(frame["width"], frame["height"], self.frame_id,
+                                      frame["keyframe"], frame["data"])
+                message = ImageFrame.h264(unit).message()
+                mask = 0xFFFF
             self.pending[self.frame_id] = self.clock()
-            self.send(ImageFrame.h264(unit).message().encode())
-            self.send(frame_end().encode())
-            self.frame_id = (self.frame_id + 1) & 0xFFFF
+            self.send(message.encode())
+            self.send(frame_end(self.stream_marker).encode())
+            self.frame_id = (self.frame_id + 1) & mask
             self.sent_frame = True
             return True
         except Exception:
@@ -75,14 +91,27 @@ class DesktopMediaSession:
         try:
             handled = 0
             for message in self.stream.feed(data):
-                if message.group == 0x01 and message.kind == 0x19:
-                    feedback = FrameFeedback.decode(message)
-                    if feedback.frame_id in self.pending:
-                        del self.pending[feedback.frame_id]
-                        handled += 1
-                elif self.capture.dispatch(message):
-                    handled += 1
+                handled += self._message(message)
             return handled
+        except Exception:
+            self.close()
+            raise
+
+    def _message(self, message):
+        if message.group == 0x01 and message.kind == 0x19:
+            feedback = FrameFeedback.decode(message)
+            if feedback.frame_id in self.pending:
+                del self.pending[feedback.frame_id]
+                return 1
+            return 0
+        return int(bool(self.capture.dispatch(message)))
+
+    def feed_message(self, message):
+        """Handle an atomic unreliable message without touching stream fragments."""
+        if not self.active:
+            raise ProtocolError("desktop media session is not active")
+        try:
+            return self._message(message)
         except Exception:
             self.close()
             raise

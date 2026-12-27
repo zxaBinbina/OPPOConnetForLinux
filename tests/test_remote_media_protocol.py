@@ -4,7 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from remote_media_protocol import FrameFeedback, H264AccessUnit, ImageFrame, frame_end
+from remote_media_protocol import FrameFeedback, H264AccessUnit, ImageFrame, VpxH264AccessUnit, frame_end
 from remote_protocol import DesktopMessage, DesktopStream, ProtocolError, image_info
 
 
@@ -27,12 +27,12 @@ class MediaWireTests(unittest.TestCase):
     def test_fragmented_media_and_input_do_not_consume_the_trailer_as_a_header(self):
         unit = H264AccessUnit(640, 480, 0xFFFF, True, bytes.fromhex("00000001658884"), 0x1234, 9)
         media = ImageFrame.h264(unit).message().encode()
-        keyboard = bytes.fromhex("040000001f00000011000000")
+        keyboard = bytes.fromhex("040000000400000011000000")
         raw = media + frame_end(7).encode() + keyboard + image_info(640, 480).encode()
         stream, messages = DesktopStream(), []
         for position in range(0, len(raw), 7):
             messages.extend(stream.feed(raw[position:position + 7]))
-        self.assertEqual([message.type_label for message in messages], ["01 09", "01 0f", "1f", "01 0c"])
+        self.assertEqual([message.type_label for message in messages], ["01 09", "01 0f", "04", "01 0c"])
         decoded = H264AccessUnit.decode(ImageFrame.decode(messages[0]).payload)
         self.assertEqual(decoded, unit)
         self.assertEqual(messages[1].header_flags, bytes((0, 7, 0)))
@@ -63,7 +63,7 @@ class MediaWireTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             DesktopMessage(0xF2, 0x4C, bytes(4), trailer=bytes(4)).encode()
         with self.assertRaises(ProtocolError):
-            DesktopMessage(None, 0x1F, bytes(4), trailer=bytes(4)).encode()
+            DesktopMessage(None, 0x04, bytes(4), trailer=bytes(4)).encode()
 
     def test_frame_feedback_matches_the_control_desktop_constructor(self):
         raw = bytes.fromhex("20000000010400001800000019000000") + struct.pack("<6I", 2, 7, 11, 0x180003, 65535, 9)
@@ -75,6 +75,21 @@ class MediaWireTests(unittest.TestCase):
         for message in (DesktopMessage(1, 0x19, bytes(20)), DesktopMessage(1, 0x1A, bytes(24))):
             with self.assertRaises(ProtocolError):
                 FrameFeedback.decode(message)
+
+    def test_phone_selected_vpx_h264_header_preserves_geometry_and_32_bit_id(self):
+        # Header values independently confirmed by the successful Windows trace.
+        raw = bytes.fromhex("0000010180073804ffffffff0300030107000000") + bytes.fromhex("00000001658884")
+        frame = VpxH264AccessUnit.decode(raw)
+        self.assertEqual((frame.width, frame.height, frame.frame_id, frame.encoding_mode, frame.color_flags),
+                         (1920, 1080, 0xFFFFFFFF, 3, 1))
+        self.assertEqual(frame.encode(), raw)
+        message = ImageFrame.vpx_h264(frame).message()
+        self.assertEqual(message.type_label, "01 0a")
+        self.assertEqual(ImageFrame.decode(DesktopMessage.decode(message.encode())).payload, raw)
+        for invalid in (raw[:16] + bytes.fromhex("08000000") + raw[20:],
+                        raw[:12] + b"\x01" + raw[13:], b"\0" * 4 + raw[4:]):
+            with self.assertRaises(ProtocolError):
+                VpxH264AccessUnit.decode(invalid)
 
 
 if __name__ == "__main__":

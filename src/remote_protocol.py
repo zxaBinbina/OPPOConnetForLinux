@@ -227,16 +227,20 @@ class KcpSegment:
 
 
 class KcpStream:
-    """Bounded KCP message mode with the recovered 20-byte, conv-less header.
+    """Bounded KCP with the recovered 20-byte, conv-less header.
 
     Timers/window/MTU are explicit. This implements the ordinary KCP reliability
     rules; the SDK's complete flush tuning still needs a runtime comparison.
+    stream_mode sends zero-fragment segments as in the successful phone trace.
+    Its receive results are byte chunks, to feed a separate business parser.
     """
 
-    def __init__(self, *, mtu=1358, window=128, max_pending=MAX_MESSAGE):
-        if not 40 <= mtu <= 1374 or not 1 <= window <= 255:
+    def __init__(self, *, mtu=1358, window=128, max_pending=MAX_MESSAGE, stream_mode=False):
+        if (type(stream_mode) is not bool or not 40 <= mtu <= 1374
+                or not 1 <= window <= (65535 if stream_mode else 255)):
             raise ProtocolError("invalid KCP parameters")
         self.mtu, self.window, self.max_pending = mtu, window, max_pending
+        self.stream_mode = stream_mode
         self.remote_window = window
         self.send_next = self.receive_next = 0
         self._queued = deque()
@@ -253,12 +257,16 @@ class KcpStream:
         self._probe_at = 0
 
     def send(self, data: bytes):
+        if self.stream_mode and not data:
+            return
         size = self.mtu - 20
         count = max(1, (len(data) + size - 1) // size)
-        if count > self.window or self._pending_bytes + len(data) > self.max_pending or len(self._queued) >= 4096:
+        if ((not self.stream_mode and count > self.window) or self._pending_bytes + len(data) > self.max_pending
+                or len(self._queued) + len(self._sent) + count > 4096):
             raise ProtocolError("KCP send queue or fragment limit exceeded")
         for i in range(count):
-            self._queued.append(KcpSegment(0x51, count - i - 1, data=data[i * size:(i + 1) * size]))
+            fragment = 0 if self.stream_mode else count - i - 1
+            self._queued.append(KcpSegment(0x51, fragment, data=data[i * size:(i + 1) * size]))
         self._pending_bytes += len(data)
 
     def _acknowledge(self, sequence: int):
@@ -360,6 +368,11 @@ class KcpStream:
 
 NESTED_DESKTOP_GROUPS = frozenset((0x01, 0x0C, 0x19, 0x20, 0x30, 0xF2))
 COMPRESSED_IMAGE_TYPES = frozenset((0x02, 0x08, 0x09, 0x0A, 0x0B))
+POINTER_MESSAGE = 0x03
+KEYBOARD_MESSAGE = 0x04
+TEXT_MESSAGE = 0x1F
+LOCK_STATE_MESSAGE = 0x50
+POINTER_MODE_MESSAGE = 0x4A
 
 
 @dataclass(frozen=True)
@@ -440,14 +453,14 @@ class DesktopStream:
 def decode_input(message: DesktopMessage) -> dict | None:
     """Decode only established input semantics; unknown mode bits stay raw."""
     data = message.body
-    if message.group is None and message.kind == 0x1F:
+    if message.group is None and message.kind == KEYBOARD_MESSAGE:
         if len(data) < 4:
             raise ProtocolError("truncated keyboard input")
         vk, opaque, flags = struct.unpack_from("<BBH", data)
         return {"type": "key", "vk": vk, "opaque": opaque, "flags": flags,
                 "pressed": not bool(flags & 1), "toggle_sync": bool(flags & 0x400),
                 "toggle_on": bool(flags & 0x200)}
-    if message.group is None and message.kind == 0x09:
+    if message.group is None and message.kind == TEXT_MESSAGE:
         if len(data) < 4:
             raise ProtocolError("truncated text input")
         count = struct.unpack_from("<I", data)[0]
@@ -458,17 +471,21 @@ def decode_input(message: DesktopMessage) -> dict | None:
         except UnicodeDecodeError as error:
             raise ProtocolError("invalid UTF-16 input") from error
         return {"type": "text", "text": text}
-    if message.group is None and message.kind == 0x04:
+    if message.group is None and message.kind == POINTER_MESSAGE:
         if len(data) < 8:
             raise ProtocolError("truncated pointer input")
         opcode, extra1, extra2, flags, x, y = struct.unpack_from("<BBBBhh", data)
         return {"type": "pointer", "opcode": opcode, "extra": (extra1, extra2),
                 "flags": flags, "x": x, "y": y, "wheel": struct.unpack_from("<b", data, 2)[0]}
-    if message.group == 0xF2 and message.kind in (0x4A, 0x4C, 0x17):
+    if message.group == 0xF2 and message.kind in (LOCK_STATE_MESSAGE, POINTER_MODE_MESSAGE):
         if len(data) < 4:
             raise ProtocolError("truncated input/mode control")
-        names = {0x4A: "lock_state", 0x4C: "pointer_mode", 0x17: "desktop_mode"}
+        names = {LOCK_STATE_MESSAGE: "lock_state", POINTER_MODE_MESSAGE: "pointer_mode"}
         return {"type": names[message.kind], "value": struct.unpack_from("<I", data)[0]}
+    if message.group == 1 and message.kind == 0xB4:
+        if len(data) < 4:
+            raise ProtocolError("truncated desktop stream selection")
+        return {"type": "desktop_mode", "value": struct.unpack_from("<I", data)[0]}
     return None
 
 

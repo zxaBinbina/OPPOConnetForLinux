@@ -15,9 +15,10 @@ import sys
 root = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(root / "src"), str(root / "work/remote-emulation"),
                str(root / "work/private-reverse/python-tools")]
-from remote_media_protocol import H264AccessUnit, ImageFrame, frame_end
-from remote_sdk_protocol import SdkMessage
+from remote_media_protocol import H264AccessUnit, ImageFrame, VpxH264AccessUnit, frame_end
+from remote_sdk_protocol import SdkMessage, SdkSessionData, SdkPeerPacket
 import pefile
+import capstone
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_64, UC_HOOK_CODE
 from unicorn.x86_const import (
     UC_X86_REG_RAX, UC_X86_REG_RBP, UC_X86_REG_RBX, UC_X86_REG_RCX,
@@ -29,6 +30,7 @@ MODULES = {
     "sl-client-desktop.dll": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
     "sl-codec.dll": "94237590e1134d75943b454c3249667b60e42390b4ede1455dc950c5371801d5",
     "sl-net-p2p.dll": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2",
+    "sl-client-audio.dll": "4ad58af2ccf52112cd13cbe946f6f195401d417875d49429cdd222bc170537cd",
 }
 
 
@@ -62,7 +64,7 @@ class Fixture:
             self.write(target, b"\xc3")
             self.uint(table + offset, target)
 
-    def invoke(self, start, end, parameters, *, partial=False):
+    def invoke(self, start, end, parameters, *, partial=False, extra_ranges=()):
         mu = self.mu
         sentinel = self.heap + 0xA000
         rsp = self.stack + 0x80008
@@ -87,8 +89,8 @@ class Fixture:
                 mu.reg_write(UC_X86_REG_RSP, pointer + 8)
                 mu.reg_write(UC_X86_REG_RIP, target)
                 return
-            if not self.base + start <= address < self.base + end:
-                raise RuntimeError("Unexpected code outside the pinned constructor")
+            if not any(self.base + low <= address < self.base + high for low, high in ((start, end), *extra_ranges)):
+                raise RuntimeError("Unexpected code outside the pinned constructor: " + hex(address))
 
         mu.hook_add(UC_HOOK_CODE, hook)
         destination = self.base + end if partial else sentinel
@@ -169,6 +171,108 @@ def sdk_header_constructor(image, kind, flags, mode, attribute):
     return bytes(mu.mem_read(data, 36))
 
 
+def sdk_session_data_constructor(image, payload, prefix):
+    fixture = Fixture(image)
+    heap, mu = fixture.heap, fixture.mu
+    stream, manager, buffer = heap + 0x1000, heap + 0x2000, heap + 0x3000
+    data, source, copied = heap + 0x20000, heap + 0x40000, heap + 0x6000
+    size, output = [0], []
+
+    def allocate():
+        assert fixture.reg(UC_X86_REG_R8) == len(payload) + 28
+        destination = fixture.reg(UC_X86_REG_RDX)
+        fixture.uint(destination, buffer)
+        return destination
+
+    def copy():
+        dst, src, length = (fixture.reg(r) for r in (UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8))
+        assert (dst, src, length) == (data + 24, source, len(payload))
+        fixture.write(dst, payload)
+        return dst
+
+    def send():
+        assert fixture.reg(UC_X86_REG_RDX) == buffer
+        output.append(bytes(mu.mem_read(data, size[0])))
+        return 0
+
+    fixture.uint(fixture.base + 0x51A590, manager)
+    fixture.write(fixture.base + 0x501870, b"l")
+    fixture.uint(stream + 0x1E8, prefix, 4)
+    fixture.object(manager, {0x18: allocate})
+    fixture.object(buffer, {8: lambda: 0, 0x10: lambda: 0, 0x18: lambda: data,
+                            0x20: lambda: size[0], 0x30: lambda: 65536,
+                            0x28: lambda: size.__setitem__(0, fixture.reg(UC_X86_REG_RDX))})
+    fixture.write(source, payload)
+    fixture.callbacks[fixture.base + 0x353830] = copy
+    # Only the pure SDK header/append instructions execute. The network write
+    # is replaced with a bounded local buffer inspection.
+    fixture.callbacks[fixture.base + 0x096B60] = send
+    fixture.invoke(0x15FD90, 0x15FF82, (stream, source, len(payload), copied, 0),
+                   extra_ranges=((0x15D090, 0x15D1F7), (0x15FC70, 0x15FD90)))
+    assert len(output) == 1 and int.from_bytes(mu.mem_read(copied, 4), "little") == len(payload)
+    return output[0]
+
+
+def sdk_peer_constructor(image, packet):
+    fixture = Fixture(image)
+    heap = fixture.heap
+    manager, buffer = heap + 0x1000, heap + 0x2000
+    pointer, data, padding, payload = heap + 0x3000, heap + 0x4000, heap + 0x5000, heap + 0x6000
+    size = [0]
+
+    def allocate():
+        length = 12 + len(packet.padding) + len(packet.body)
+        assert fixture.reg(UC_X86_REG_R8) == length
+        fixture.uint(fixture.reg(UC_X86_REG_RDX), buffer)
+        return pointer
+
+    def copy():
+        dst, src, length = (fixture.reg(r) for r in (UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_R8))
+        fixture.write(dst, bytes(fixture.mu.mem_read(src, length)))
+        return dst
+
+    fixture.uint(fixture.base + 0x51A590, manager)
+    fixture.write(fixture.base + 0x500000, b"l")
+    fixture.object(manager, {0x18: allocate})
+    fixture.object(buffer, {0x18: lambda: data, 0x28: lambda: size.__setitem__(0, fixture.reg(UC_X86_REG_RDX))})
+    fixture.write(data + 4, bytes((packet.opaque_flags,)))
+    fixture.write(padding, packet.padding)
+    fixture.write(payload, packet.body)
+    fixture.callbacks[fixture.base + 0x353830] = copy
+    fixture.invoke(0x0889C0, 0x088AD6, (pointer, packet.sequence, packet.command,
+                                     padding, len(packet.padding), payload, len(packet.body)))
+    return bytes(fixture.mu.mem_read(data, size[0]))
+
+
+def dispatch_table_constructor(image, start, end, *, key_width):
+    fixture = Fixture(image)
+    base, data = image
+    engine = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    engine.detail = True
+    for instruction in engine.disasm(data[start:end], base + start):
+        if instruction.mnemonic == "call" and instruction.operands[0].type == capstone.CS_OP_IMM:
+            # The input initializer only registers its static cleanup callback.
+            fixture.callbacks[instruction.operands[0].imm] = lambda: 0
+    stride_pointer = fixture.heap + 0x7000
+    fixture.invoke(start, end, (0, stride_pointer))
+    assert int.from_bytes(fixture.mu.mem_read(stride_pointer, 8), "little") == 32
+    table = fixture.reg(UC_X86_REG_RAX)
+    entries = []
+    for position in range(64):
+        raw = bytes(fixture.mu.mem_read(table + position * 32, 32))
+        count = int.from_bytes(raw[8:16], "little")
+        handler = int.from_bytes(raw[16:24], "little")
+        if handler == 0:
+            break
+        assert 1 <= count <= 8 // key_width
+        keys = [int.from_bytes(raw[index * key_width:(index + 1) * key_width], "little") for index in range(count)]
+        label = " ".join(f"{key:0{key_width * 2}x}" for key in keys)
+        entries.append({"entry_address": f"{table + position * 32:#x}",
+                        "key": label, "handler_rva": f"{handler - base:#x}",
+                        "this_adjustment": int.from_bytes(raw[24:28], "little", signed=True)})
+    return entries
+
+
 def verify():
     images = {}
     for name, expected in MODULES.items():
@@ -187,11 +291,41 @@ def verify():
     for marker in (0, 7, 255):
         assert desktop_constructor(images["sl-client-desktop.dll"], b"x", (0, 0, 1, 1), marker=marker) == frame_end(marker).encode()
         cases += 1
+    unit = VpxH264AccessUnit(640, 480, 0xFFFFFFFF, True, b"\0\0\0\1\x65\x88\x84")
+    frame = ImageFrame.vpx_h264(unit)
+    assert desktop_constructor(images["sl-client-desktop.dll"], frame.payload, frame.rectangle, kind=10) == frame.message().encode()
+    cases += 1
     for kind, flags, mode, attribute in ((0x060001, 0, 0, 0), (0x030020, 9, 10, 0x1040)):
         assert sdk_header_constructor(images["sl-net-p2p.dll"], kind, flags, mode, attribute) == SdkMessage(kind, bytes(16), flags, mode, attribute).encode()
         cases += 1
+    for payload, prefix in ((b"desktop-business-fixture", 0), (bytes(range(64)), 7)):
+        message = SdkSessionData(payload).message()
+        expected = SdkMessage(message.kind, message.body, attribute=message.attribute, reserved_prefix=prefix).encode()
+        assert sdk_session_data_constructor(images["sl-net-p2p.dll"], payload, prefix) == expected
+        cases += 1
+    for packet in (SdkPeerPacket(0x73, 0, b"business-fixture", 18, b"pad"),
+                   SdkPeerPacket(0, 2, sequence=18), SdkPeerPacket(22, 3, bytes(range(16))),
+                   SdkPeerPacket(64, 4, bytes(range(8))), SdkPeerPacket(0, 1, struct.pack("<I", 17))):
+        assert sdk_peer_constructor(images["sl-net-p2p.dll"], packet) == packet.encode()
+        cases += 1
+    inputs = dispatch_table_constructor(images["sl-client-desktop.dll"], 0x1447C0, 0x144D1D, key_width=1)
+    input_map = {entry["key"]: entry["handler_rva"] for entry in inputs}
+    assert (input_map["03"], input_map["04"], input_map["1f"]) == ("0x1453c0", "0x145220", "0x145280")
+    assert (input_map["f2 50"], input_map["f2 4a"]) == ("0x1457b0", "0x145420")
+    desktop = dispatch_table_constructor(images["sl-client-desktop.dll"], 0x13A470, 0x13ABCC, key_width=1)
+    desktop_map = {entry["key"]: entry["handler_rva"] for entry in desktop}
+    assert (desktop_map["01 b4"], desktop_map["01 19"]) == ("0x13b4d0", "0x13b600")
+    audio = dispatch_table_constructor(images["sl-client-audio.dll"], 0x02C2C0, 0x02C4B3, key_width=1)
+    audio_map = {entry["key"]: entry["handler_rva"] for entry in audio}
+    assert (audio_map["30 15"], audio_map["30 16"]) == ("0x2c870", "0x2c810")
+    sdk = dispatch_table_constructor(images["sl-net-p2p.dll"], 0x155510, 0x15563B, key_width=4)
+    sdk_map = {entry["key"]: entry["handler_rva"] for entry in sdk}
+    assert (sdk_map["00060002"], sdk_map["00f01000"], sdk_map["00030011"]) == ("0x1591c0", "0x157f50", "0x1577a0")
+    cases += 4
     return {"profile": "OPPO 17.100.15 / SDK 3.0.0.33205", "module_sha256": MODULES,
-            "native_constructor_comparisons": cases, "success": True,
+            "native_constructor_comparisons": cases, "input_message_map": inputs,
+            "desktop_message_map": desktop, "audio_message_map": audio,
+            "sdk_message_map": sdk, "success": True,
             "network_requests": 0, "portal_requests": 0, "desktop_input_events": 0}
 
 

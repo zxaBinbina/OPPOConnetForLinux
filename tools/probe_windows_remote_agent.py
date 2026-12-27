@@ -54,7 +54,7 @@ int fixture_channel_receive(void *ctx, const char *label, const char *data, unsi
 typedef int (*channel_callback)(void *, const char *, const char *, unsigned long);
 __attribute__((noinline, visibility("default")))
 void fixture_set_callback(void *id, channel_callback callback) {
-    const char keyboard[] = {4,0,0,0,0x1f,0,0,0,0x11,0,0,0};
+    const char keyboard[] = {4,0,0,0,0x04,0,0,0,0x11,0,0,0};
     callback(id, "input", keyboard, sizeof(keyboard));
     callback(id, "input", keyboard, 0);
     callback(id, "input", keyboard, 2097153);
@@ -86,7 +86,7 @@ int main(void) {
     fixture_encrypt(output, data, -1, output);
     fixture_decrypt(output, data, 2097153, output);
     fixture_decrypt(0, data, 3, output);
-    const char keyboard[] = {4,0,0,0,0x1f,0,0,0,0x11,0,0,0};
+    const char keyboard[] = {4,0,0,0,0x04,0,0,0,0x11,0,0,0};
     fixture_bulk(output, "media", 5);
     fixture_bulk(output, "media", 5);
     fixture_bulk(output, "tail", 4);
@@ -191,7 +191,7 @@ def main():
         ("encrypt", 0), ("encrypt", 3), ("encrypt", 64)]
     assert all(data == b"a" * metadata["length"] for metadata, data in crypto_samples)
     raw_samples = [(value, data) for value, data in samples if value["operation"] == "dispatch"]
-    assert len(raw_samples) == 1 and raw_samples[0][1] == bytes.fromhex("040000001f00000011000000")
+    assert len(raw_samples) == 1 and raw_samples[0][1] == bytes.fromhex("040000000400000011000000")
     exit_samples = [(value, data) for value, data in samples if value["operation"] == "buffer_exit"]
     assert len(exit_samples) == 1 and exit_samples[0][1] == raw_samples[0][1]
     assert exit_samples[0][0]["hook_kind"] == "instruction"

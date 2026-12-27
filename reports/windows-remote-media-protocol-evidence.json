@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "date": "2026-12-27",
   "profile": {
     "oppo": "17.100.15",
@@ -72,8 +72,8 @@
       "reserved_offset": 20,
       "profile_constant": 1572867,
       "receiver_module": "sl-client-desktop.dll",
-      "receiver": "0x18013b8a0",
-      "receiver_behavior": "Forwards the body to the video stream at most once per second"
+      "receiver": "0x18013b600",
+      "receiver_behavior": "Checks active video stream, forwards body and its length through vtable +0x198; not the once-per-second 01 0a handler"
     },
     "sdk20": {
       "module": "sl-net-p2p.dll",
@@ -103,8 +103,66 @@
         "platform",
         "version"
       ],
-      "json_serialization": "Canonical compact JSON in the Linux implementation; native whitespace not compared",
-      "server_login_verified": false
+      "json_serialization": "Native tab-indented JSON, sorted keys, space-colon-space, trailing newline; live bytes matched",
+      "windows_reference_server_login_verified": true,
+      "linux_server_login_verified": false
+    },
+    "vpx_h264": {
+      "wire_type": "01 0a",
+      "codec": 3,
+      "header_format": "<IHHIBBBBI",
+      "header_bytes": 20,
+      "revision": 16842752,
+      "width_offset": 4,
+      "height_offset": 6,
+      "frame_id_offset": 8,
+      "frame_id_bits": 32,
+      "codec_offset": 12,
+      "keyframe_offset": 13,
+      "encoding_mode_offset": 14,
+      "opaque_color_flags_offset": 15,
+      "payload_length_offset": 16,
+      "payload_offset": 20,
+      "live_frame_end_marker": 5
+    },
+    "sdk_peer": {
+      "module": "sl-net-p2p.dll",
+      "constructor": "0x1800889c0",
+      "receive_handler": "0x180088120",
+      "header_format": "<IBBHI",
+      "header_bytes": 12,
+      "length_offset": 0,
+      "opaque_byte_offset": 4,
+      "command_offset": 5,
+      "padding_length_offset": 6,
+      "sequence_offset": 8,
+      "body_offset": "12 + padding_length",
+      "reliable_length_prefix_bytes": 4,
+      "unreliable_length_prefix_bytes": 0,
+      "commands": {
+        "0": "data, nonzero sequence acknowledged",
+        "1": "transmission counter announcement, not authorization",
+        "2": "peer sequence acknowledgement",
+        "3": "keepalive, reply changes only command to 4",
+        "4": "keepalive reply"
+      },
+      "sdk20_prefix_is_authenticated_binding": false,
+      "receive_counter_from_network_owner_required": true,
+      "retransmission_and_migration_implemented": false,
+      "peer_authorization": false
+    },
+    "client_register": {
+      "kind": "060001",
+      "attribute": 4160,
+      "body_header_format": "<4sHHI",
+      "license_encoding": "UTF-8",
+      "license_nul_terminated": true,
+      "extra_fields": "opaque",
+      "result_kind": "060002",
+      "native_login_json_serialization": "sort_keys=True, indent=tab, separators=(comma, space-colon-space), trailing newline",
+      "live_request_bytes": 300,
+      "live_success_code": 0,
+      "controller_authorization": false
     }
   },
   "native_comparison": {
@@ -112,9 +170,396 @@
     "module_sha256": {
       "sl-client-desktop.dll": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
       "sl-codec.dll": "94237590e1134d75943b454c3249667b60e42390b4ede1455dc950c5371801d5",
-      "sl-net-p2p.dll": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2"
+      "sl-net-p2p.dll": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2",
+      "sl-client-audio.dll": "4ad58af2ccf52112cd13cbe946f6f195401d417875d49429cdd222bc170537cd"
     },
-    "native_constructor_comparisons": 9,
+    "native_constructor_comparisons": 21,
+    "input_message_map": [
+      {
+        "entry_address": "0x1804706f0",
+        "key": "03",
+        "handler_rva": "0x1453c0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470710",
+        "key": "04",
+        "handler_rva": "0x145220",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470730",
+        "key": "1f",
+        "handler_rva": "0x145280",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470750",
+        "key": "09",
+        "handler_rva": "0x145080",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470770",
+        "key": "0a",
+        "handler_rva": "0x145010",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470790",
+        "key": "32",
+        "handler_rva": "0x16e750",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804707b0",
+        "key": "f2 23",
+        "handler_rva": "0x145320",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804707d0",
+        "key": "f2 24",
+        "handler_rva": "0x145830",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804707f0",
+        "key": "19 03",
+        "handler_rva": "0x144fb0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470810",
+        "key": "19 01",
+        "handler_rva": "0x145850",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470830",
+        "key": "f2 50",
+        "handler_rva": "0x1457b0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470850",
+        "key": "f2 4a",
+        "handler_rva": "0x145420",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470870",
+        "key": "f2 4c",
+        "handler_rva": "0x1454a0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470890",
+        "key": "f2 0b",
+        "handler_rva": "0x16e750",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804708b0",
+        "key": "f2 82",
+        "handler_rva": "0x145520",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804708d0",
+        "key": "f2 49",
+        "handler_rva": "0x145730",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804708f0",
+        "key": "f2 47",
+        "handler_rva": "0x145630",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470910",
+        "key": "f2 4d",
+        "handler_rva": "0x1450f0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470930",
+        "key": "f2 12",
+        "handler_rva": "0x1456c0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470950",
+        "key": "f2 90",
+        "handler_rva": "0x145340",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470970",
+        "key": "f2 b1",
+        "handler_rva": "0x144f30",
+        "this_adjustment": 0
+      }
+    ],
+    "desktop_message_map": [
+      {
+        "entry_address": "0x180470210",
+        "key": "01 36",
+        "handler_rva": "0x13c490",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470230",
+        "key": "01 17",
+        "handler_rva": "0x13be50",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470250",
+        "key": "01 0c",
+        "handler_rva": "0x13b780",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470270",
+        "key": "01 1a",
+        "handler_rva": "0x13bde0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470290",
+        "key": "01 34",
+        "handler_rva": "0x13c1a0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804702b0",
+        "key": "01 3b",
+        "handler_rva": "0x13c0a0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804702d0",
+        "key": "01 1d",
+        "handler_rva": "0x13bfe0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804702f0",
+        "key": "01 10",
+        "handler_rva": "0x13c330",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470310",
+        "key": "01 11",
+        "handler_rva": "0x13b6d0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470330",
+        "key": "01 0a",
+        "handler_rva": "0x13b8a0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470350",
+        "key": "01 19",
+        "handler_rva": "0x13b600",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470370",
+        "key": "01 39",
+        "handler_rva": "0x13b570",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470390",
+        "key": "01 1c",
+        "handler_rva": "0x13b300",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804703b0",
+        "key": "01 b4",
+        "handler_rva": "0x13b4d0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804703d0",
+        "key": "f2 17",
+        "handler_rva": "0x13c3e0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804703f0",
+        "key": "f2 16",
+        "handler_rva": "0x13c540",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470410",
+        "key": "f2 81",
+        "handler_rva": "0x13ba20",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470430",
+        "key": "f2 18",
+        "handler_rva": "0x13ba90",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470450",
+        "key": "f2 1c",
+        "handler_rva": "0x13b300",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470470",
+        "key": "f2 12",
+        "handler_rva": "0x13c5b0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470490",
+        "key": "f2 1b",
+        "handler_rva": "0x13b860",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804704b0",
+        "key": "20 15",
+        "handler_rva": "0x13b350",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804704d0",
+        "key": "20 19",
+        "handler_rva": "0x13b430",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804704f0",
+        "key": "20 1b",
+        "handler_rva": "0x13b430",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470510",
+        "key": "0c 00",
+        "handler_rva": "0x13bd00",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470530",
+        "key": "0c 02",
+        "handler_rva": "0x13bc90",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470550",
+        "key": "0c 03",
+        "handler_rva": "0x13bd20",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470570",
+        "key": "0c 08",
+        "handler_rva": "0x13bd60",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180470590",
+        "key": "0c 06",
+        "handler_rva": "0x13bb80",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1804705b0",
+        "key": "f0",
+        "handler_rva": "0x13b330",
+        "this_adjustment": 0
+      }
+    ],
+    "audio_message_map": [
+      {
+        "entry_address": "0x180262210",
+        "key": "30 01",
+        "handler_rva": "0x2c950",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180262230",
+        "key": "30 02",
+        "handler_rva": "0x2c9b0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180262250",
+        "key": "30 04",
+        "handler_rva": "0x2cb10",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180262270",
+        "key": "30 10",
+        "handler_rva": "0x2ca40",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180262290",
+        "key": "30 11",
+        "handler_rva": "0x2cab0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1802622b0",
+        "key": "30 15",
+        "handler_rva": "0x2c870",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1802622d0",
+        "key": "30 16",
+        "handler_rva": "0x2c810",
+        "this_adjustment": 0
+      }
+    ],
+    "sdk_message_map": [
+      {
+        "entry_address": "0x1805017b0",
+        "key": "00030011",
+        "handler_rva": "0x1577a0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1805017d0",
+        "key": "00030019",
+        "handler_rva": "0x159020",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x1805017f0",
+        "key": "00f01000",
+        "handler_rva": "0x157f50",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180501810",
+        "key": "00060002",
+        "handler_rva": "0x1591c0",
+        "this_adjustment": 0
+      },
+      {
+        "entry_address": "0x180501830",
+        "key": "00030020",
+        "handler_rva": "0x158550",
+        "this_adjustment": 0
+      }
+    ],
     "success": true,
     "network_requests": 0,
     "portal_requests": 0,
@@ -127,15 +572,18 @@
     "frame_feedback_received": 3,
     "message_types": [
       "01 0c",
-      "01 09",
+      "01 0a",
       "01 0f",
-      "01 09",
+      "01 0a",
       "01 0f",
-      "01 09",
+      "01 0a",
       "01 0f"
     ],
-    "transport": "in-memory Oray/KCP with loss and reordering",
-    "transport_datagrams": 23,
+    "transport": "in-memory Oray/KCP byte stream with loss and reordering",
+    "sdk_peer_and_session_framing": true,
+    "sdk_peer_acknowledgements": true,
+    "sdk_peer_keepalive_replies": 1,
+    "transport_datagrams": 25,
     "dropped_datagrams": 5,
     "decoder": "GStreamer libav",
     "portal_requests": 0,
@@ -144,7 +592,7 @@
   },
   "python_regression": {
     "command": "python3 -m unittest discover -s tests -p 'test_*.py' -v",
-    "passed": 115
+    "passed": 147
   },
   "readiness": {
     "production_receiver_ready": false,
@@ -155,7 +603,8 @@
       "ORTC business signaling"
     ],
     "portal_test_performed": false,
-    "official_phone_test_performed": false
+    "official_windows_reference_test_performed": true,
+    "official_phone_to_linux_test_performed": false
   },
   "raw_content_published": false,
   "windows_recorder_probe": {
@@ -175,6 +624,42 @@
       "sl-net-p2p.dll:0x156090 client descriptor shape",
       "sl-net-p2p.dll:0x15a3c0 SDK20 receive dispatcher"
     ],
-    "live_test": "pending user assistance"
+    "live_test": "completed, user confirmed successful official Windows remote control"
+  },
+  "windows_successful_session_replay": {
+    "source_sha256": "3ead7511cadedc105588072d77617a46a5b64333343b4e7b03987b380b11f94a",
+    "success": true,
+    "client_register_roundtrips": 1,
+    "native_login_descriptor_match": true,
+    "successful_register_results": 1,
+    "kcp_streams": 6,
+    "validated_video_frames": 323,
+    "initial_frame_ids": [
+      0,
+      1,
+      2
+    ],
+    "decoded_frames": 3,
+    "image_geometry": "1920x1080",
+    "input_envelopes_match_desktop_hooks": 58,
+    "decoder": "GStreamer libav",
+    "unreliable_pointer_envelopes_match_desktop_hooks": 1330,
+    "all_kcp_peer_streams_roundtrip": true,
+    "ordered_peer_data_packets": 1112,
+    "peer_data_acknowledgements": 1112,
+    "peer_keepalive_replies": 666,
+    "offline_receive_counter_seeded": true,
+    "network_requests": 0,
+    "portal_requests": 0,
+    "desktop_input_events": 0,
+    "production_receiver_ready": false,
+    "raw_content_published": false
+  },
+  "windows_reference_test": {
+    "user_confirmed_picture_and_input": true,
+    "official_phone_to_linux_test": false,
+    "samples": 14036,
+    "source_sha256": "3ead7511cadedc105588072d77617a46a5b64333343b4e7b03987b380b11f94a",
+    "source_private": true
   }
 }

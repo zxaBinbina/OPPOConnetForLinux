@@ -137,6 +137,52 @@ class ReliableStreamTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             KcpStream(max_pending=10).send(b"x" * 11)
 
+    def test_stream_mode_delivers_a_video_larger_than_the_window_across_zero_fragments(self):
+        sender = KcpStream(mtu=100, window=2, stream_mode=True)
+        receiver = KcpStream(mtu=100, window=2, stream_mode=True)
+        # Stream mode must not treat the complete video as a fragment chain
+        # requiring the whole receive window. Headers can also split at any byte.
+        video = DesktopMessage(1, 0x0A, b"\0" * 800).encode()
+        keyboard = bytes.fromhex("040000000400000011000000")
+        sender.send(video + keyboard[:3])
+        sender.send(keyboard[3:])
+        parser, messages, chunks = DesktopStream(), [], []
+        for now in range(0, 10000, 20):
+            packets = sender.flush(now)
+            for packet in reversed(packets):
+                self.assertTrue(all(segment.fragment == 0 for segment in KcpSegment.decode_many(packet)))
+                if now == 0:
+                    continue  # Lost initial window, requiring retransmission.
+                receiver.input(packet, now)
+                receiver.input(packet, now)  # Duplicate must not enter the stream twice.
+            while (chunk := receiver.receive()) is not None:
+                chunks.append(chunk)
+                messages.extend(parser.feed(chunk))
+            for packet in receiver.flush(now):
+                sender.input(packet, now)
+            if len(messages) == 2 and not sender._sent and not sender._queued:
+                break
+        self.assertEqual(b"".join(chunks), video + keyboard)
+        self.assertEqual([message.type_label for message in messages], ["01 0a", "04"])
+        self.assertGreater(len(chunks), receiver.window)
+        self.assertEqual(sender._pending_bytes, 0)
+
+    def test_stream_mode_handles_an_official_zero_fragment_chunk_and_bounded_queues(self):
+        receiver = KcpStream(stream_mode=True)
+        # Literal private KCP PUSH, no conversation ID and fragment=0.
+        raw = bytes.fromhex("5100800005000000000000000000000003000000") + b"abc"
+        receiver.input(raw, 5)
+        self.assertEqual(receiver.receive(), b"abc")
+        self.assertIsNone(receiver.receive())
+        stream = KcpStream(mtu=40, window=2, stream_mode=True)
+        stream.send(b"")
+        self.assertEqual(stream.flush(0), [])
+        with self.assertRaises(ProtocolError):
+            stream.send(b"x" * (20 * 4096 + 1))
+        self.assertFalse(stream._queued)
+        with self.assertRaises(ProtocolError):
+            KcpStream(max_pending=10, stream_mode=True).send(b"x" * 11)
+
 
 class DesktopInputTests(unittest.TestCase):
     def test_image_info_field_offsets_and_partial_coalesced_stream(self):
@@ -155,12 +201,12 @@ class DesktopInputTests(unittest.TestCase):
     def test_ctrl_c_uses_evdev_state_and_releases_on_permission_revocation(self):
         operations = []
         dispatcher = InputDispatcher(operations.append)
-        press_ctrl = DesktopMessage(None, 0x1F, bytes.fromhex("11000000"))
+        press_ctrl = DesktopMessage(None, 0x04, bytes.fromhex("11000000"))
         self.assertFalse(dispatcher.dispatch(press_ctrl))
         self.assertFalse(operations)
         dispatcher.authorize(1920, 1200)
         for raw in ("11000000", "43000000", "43000100"):
-            self.assertTrue(dispatcher.dispatch(DesktopMessage(None, 0x1F, bytes.fromhex(raw))))
+            self.assertTrue(dispatcher.dispatch(DesktopMessage(None, 0x04, bytes.fromhex(raw))))
         dispatcher.release()
         self.assertEqual(operations, [
             {"type": "keycode", "keycode": 29, "pressed": True},
@@ -173,7 +219,7 @@ class DesktopInputTests(unittest.TestCase):
     def test_unicode_surrogate_pair_and_malformed_text(self):
         text = "中😀"
         body = text.encode("utf-16-le")
-        message = DesktopMessage(None, 9, struct.pack("<I", len(body) // 2) + body)
+        message = DesktopMessage(None, 0x1F, struct.pack("<I", len(body) // 2) + body)
         self.assertEqual(decode_input(message)["text"], text)
         operations = []
         dispatcher = InputDispatcher(operations.append)
@@ -181,31 +227,31 @@ class DesktopInputTests(unittest.TestCase):
         dispatcher.dispatch(message)
         self.assertEqual([op["keysym"] for op in operations[::2]], [0x01004E2D, 0x0101F600])
         with self.assertRaises(ProtocolError):
-            decode_input(DesktopMessage(None, 9, bytes.fromhex("0100000000d8")))
+            decode_input(DesktopMessage(None, 0x1F, bytes.fromhex("0100000000d8")))
 
     def test_double_click_coordinates_and_unknown_pointer_mode(self):
         operations = []
         dispatcher = InputDispatcher(operations.append)
         dispatcher.authorize(1920, 1200)
-        dispatcher.dispatch(DesktopMessage(None, 4, struct.pack("<BBBBhh", 4, 0, 0, 0, 16384, 16384)))
+        dispatcher.dispatch(DesktopMessage(None, 3, struct.pack("<BBBBhh", 4, 0, 0, 0, 16384, 16384)))
         self.assertEqual([op["pressed"] for op in operations if op["type"] == "button"],
                          [True, False, True, False])
         self.assertAlmostEqual(operations[0]["x"], 960, delta=1)
         self.assertEqual(normalized_pointer(32767, 32767, 1920, 1200), (1919, 1199))
         operations.clear()
-        self.assertFalse(dispatcher.dispatch(DesktopMessage(None, 4,
+        self.assertFalse(dispatcher.dispatch(DesktopMessage(None, 3,
                           struct.pack("<BBBBhh", 1, 0, 0, 1, 10, 20))))
         self.assertFalse(operations)
 
     def test_official_single_header_input_and_nested_controls_can_share_a_stream(self):
         # Literal bytes follow the recovered one-byte input registration table.
-        keyboard = bytes.fromhex("040000001f12345611000000")
-        mouse = bytes.fromhex("08000000040000000100000000400040")
-        mode = bytes.fromhex("0c000000f2aabbcc040000004c11223300000000")
+        keyboard = bytes.fromhex("040000000412345611000000")
+        mouse = bytes.fromhex("08000000030000000100000000400040")
+        mode = bytes.fromhex("0c000000f2aabbcc040000004a11223300000000")
         stream = DesktopStream()
         self.assertEqual(stream.feed(keyboard[:7]), [])
         messages = stream.feed(keyboard[7:] + mouse + mode)
-        self.assertEqual([value.type_label for value in messages], ["1f", "04", "f2 4c"])
+        self.assertEqual([value.type_label for value in messages], ["04", "03", "f2 4a"])
         self.assertEqual([value.encode() for value in messages], [keyboard, mouse, mode])
         self.assertEqual(decode_input(messages[0])["vk"], 0x11)
         self.assertEqual(decode_input(messages[1])["type"], "pointer")
@@ -214,11 +260,28 @@ class DesktopInputTests(unittest.TestCase):
         self.assertIsNone(decode_input(DesktopMessage(0xF2, 0x1F, bytes.fromhex("11000000"))))
         self.assertIsNone(decode_input(DesktopMessage(0xF2, 6, bytes(8))))
 
+    def test_native_corrected_mode_ids_keep_pointer_and_lock_state_separate(self):
+        operations = []
+        dispatcher = InputDispatcher(operations.append, toggle_state=lambda code: False)
+        dispatcher.authorize(1920, 1080)
+        self.assertTrue(dispatcher.dispatch(DesktopMessage(0xF2, 0x50, struct.pack("<I", 2))))
+        self.assertEqual(operations, [{"type":"keycode", "keycode":58, "pressed":True},
+                                      {"type":"keycode", "keycode":58, "pressed":False}])
+        operations.clear()
+        self.assertTrue(dispatcher.dispatch(DesktopMessage(0xF2, 0x4A, struct.pack("<I", 1))))
+        self.assertEqual(dispatcher.pointer_mode, 1)
+        self.assertFalse(operations)
+        self.assertIsNone(decode_input(DesktopMessage(0xF2, 0x4C, bytes(12))))
+        self.assertIsNone(decode_input(DesktopMessage(0xF2, 0x17, bytes(4))))
+        self.assertEqual(decode_input(DesktopMessage(1, 0xB4, struct.pack("<I", 1))),
+                         {"type":"desktop_mode", "value":1})
+        dispatcher.release()
+
     def test_single_and_nested_header_length_checks(self):
         self.assertEqual(DesktopStream().feed(bytes.fromhex("00000000f0000000"))[0].type_label, "f0")
         for raw in (bytes.fromhex("00000000f2000000"),
                     bytes.fromhex("04000000f200000000000000"),
-                    bytes.fromhex("040000001f000000110000")):
+                    bytes.fromhex("0400000004000000110000")):
             with self.assertRaises(ProtocolError):
                 DesktopMessage.decode(raw)
 
