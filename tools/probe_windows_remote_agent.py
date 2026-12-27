@@ -36,6 +36,14 @@ int fixture_bulk(void *ctx, const char *data, unsigned long length) {
     return ctx && data && length <= 64 ? (int)length : -1;
 }
 __attribute__((noinline, visibility("default")))
+int fixture_sdk_dispatch(void *ctx, const char *data, unsigned long length) {
+    return ctx && data && length <= 64 ? (int)length : -1;
+}
+__attribute__((noinline, visibility("default")))
+int fixture_client_login(void *ctx, const char *address, const char *user, const char *license) {
+    return ctx && address && user && license;
+}
+__attribute__((noinline, visibility("default")))
 int fixture_channel_send(void *ctx, const char *label, const char *data, unsigned long length) {
     return ctx && label && data && length <= 64 ? (int)length : -1;
 }
@@ -92,6 +100,11 @@ int main(void) {
     fixture_channel_send(output, "input", "abc", 0);
     fixture_channel_send(output, "input", "abc", 2097153);
     fixture_set_callback(output, fixture_channel_receive);
+    const char sdk[36] = {0,0,0,0,0,0,0,0,36,0,0,0,0x20,0,3,0};
+    fixture_sdk_dispatch(output, sdk, sizeof(sdk));
+    fixture_sdk_dispatch(output, 0, sizeof(sdk));
+    fixture_sdk_dispatch(output, sdk, 2097153);
+    fixture_client_login(output, "fixture.invalid", "", "private-fixture-session:{\"protocol\":\"1.0\",\"service_id\":\"1000\",\"clients\":-1,\"channels\":-1,\"platform\":\"windows\",\"version\":\"2.0.0\",\"private-key\":\"private-value\"}");
     // Let asynchronous Frida messages reach the recorder before process exit.
     usleep(100000);
     return 0;
@@ -104,7 +117,7 @@ def record(binary, source):
     pid = device.spawn([str(binary)])
     session = device.attach(pid)
     finished = threading.Event()
-    samples, errors = [], []
+    samples, errors, events = [], [], []
     session.on("detached", lambda *args: finished.set())
     try:
         script = session.create_script(source + """
@@ -127,6 +140,11 @@ rpc.exports.installFixture = function () {
     channelCallbackHook(module, setter.sub(module.base).toUInt32());
     const bulk = module.getExportByName("fixture_bulk");
     rawBufferHook(module, bulk.sub(module.base).toUInt32(), "desktop_send_buffer", {minimum:1});
+    const sdk = module.getExportByName("fixture_sdk_dispatch");
+    rawBufferHook(module, sdk.sub(module.base).toUInt32(), "sdk_dispatch_buffer",
+                  {minimum:20, framing:"sdk20", direction:"sdk_input"});
+    const login = module.getExportByName("fixture_client_login");
+    clientBootstrapHook(module, login.sub(module.base).toUInt32());
 };
 """)
 
@@ -135,6 +153,8 @@ rpc.exports.installFixture = function () {
                 errors.append(message.get("description", "agent_error"))
             elif message.get("type") == "send" and message.get("payload", {}).get("event") == "sample":
                 samples.append((message["payload"], data or b""))
+            elif message.get("type") == "send":
+                events.append(message.get("payload", {}))
 
         script.on("message", receive)
         script.load()
@@ -142,7 +162,7 @@ rpc.exports.installFixture = function () {
         device.resume(pid)
         if not finished.wait(10):
             raise RuntimeError("local Frida fixture timed out")
-        return samples, errors
+        return samples, errors, events
     finally:
         try:
             session.detach()
@@ -161,8 +181,8 @@ def main():
         subprocess.run(["cc", "-O0", "-rdynamic", str(path / "fixture.c"), "-o", str(binary)],
                        check=True, capture_output=True, timeout=30)
         # Prove that the regression is observable with the actual Frida runtime.
-        _, old_errors = record(binary, source.replace("this.cryptoContext", "this.context"))
-        samples, errors = record(binary, source)
+        _, old_errors, _ = record(binary, source.replace("this.cryptoContext", "this.context"))
+        samples, errors, events = record(binary, source)
     assert old_errors, "the reserved-property regression was not reproduced"
     assert not errors, "the shipped agent raised an error on the fixture"
     crypto_samples = [(value, data) for value, data in samples if value["operation"] in ("encrypt", "decrypt")]
@@ -184,10 +204,18 @@ def main():
     bulk_samples = [(value, data) for value, data in samples if value["operation"] == "desktop_send_buffer"]
     assert len(bulk_samples) == 1 and bulk_samples[0][1] == b"media"
     assert raw_samples[0][0]["sequence"] > bulk_samples[0][0]["sequence"]
+    sdk_samples = [(value, data) for value, data in samples if value["operation"] == "sdk_dispatch_buffer"]
+    assert len(sdk_samples) == 1 and sdk_samples[0][0]["framing"] == "sdk20"
+    assert len(sdk_samples[0][1]) == 36
+    logins = [value for value in events if value.get("event") == "sdk_client_login"]
+    assert len(logins) == 1 and logins[0]["descriptor_recovered"]
+    assert logins[0]["descriptor_fields"] == ["protocol", "service_id", "clients", "channels", "platform", "version"]
+    assert not any(value in json.dumps(logins) for value in ["private-fixture-session", "private-key", "private-value"])
     assert all(metadata["context"].startswith("0x") for metadata, _ in samples)
     print(json.dumps({"success": True, "frida_version": frida.__version__,
                       "reserved_property_regression_reproduced": True,
-                      "valid_samples": len(samples), "invalid_calls_ignored": 13,
+                      "valid_samples": len(samples), "invalid_calls_ignored": 15,
+                      "sdk_descriptors_without_values": len(logins),
                       "official_processes_attached": 0}))
 
 

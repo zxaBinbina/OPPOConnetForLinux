@@ -11,6 +11,8 @@ import sys
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "src"))
 from remote_protocol import DesktopMessage, DesktopStream, KcpSegment, ProtocolError
+from remote_media_protocol import H264AccessUnit, ImageFrame
+from remote_sdk_protocol import SdkStream
 
 HEADER = struct.Struct("<II")
 DATA_TRANSFER_TYPES = {"querylockstatus", "querylockstatusresult", "quicklogin", "quickloginresult",
@@ -36,7 +38,21 @@ def analyze(path):
     operations, streams, kinds = Counter(), {}, Counter()
     framing, kcp_commands, sizes = Counter(), Counter(), Counter()
     data_transfer_types = Counter()
+    sdk_streams, sdk_prefixes, sdk_kinds, media_formats = {}, {}, Counter(), Counter()
     total = 0
+
+    def count_desktop(messages):
+        for message in messages:
+            kinds[message.type_label] += 1
+            if message.group == 1 and message.kind in (2, 8, 9, 10, 11):
+                try:
+                    frame = ImageFrame.decode(message)
+                    if message.kind == 9:
+                        H264AccessUnit.decode(frame.payload)
+                    media_formats[{2: "jpeg", 8: "zip", 9: "h264_legacy", 10: "vpx", 11: "rapid"}[message.kind]] += 1
+                except ProtocolError:
+                    media_formats["unresolved_image_payload"] += 1
+
     for metadata, data in records(path):
         operations[metadata.get("operation", metadata.get("event", "unknown"))] += 1
         if not data:
@@ -67,13 +83,35 @@ def analyze(path):
                 continue
             except ProtocolError:
                 pass
+        # SDK framing has no magic. Auto-detection uses only the pinned zero
+        # prefix and bounded total length; explicit sdk20 metadata also permits
+        # nonzero opaque fields. Once selected, every session keeps its own parser.
+        candidate = sdk_prefixes.pop(stream_key, b"") + data
+        sdk_candidate = metadata.get("framing") == "sdk20" or stream_key in sdk_streams
+        if not sdk_candidate and candidate[:min(8, len(candidate))] == bytes(min(8, len(candidate))):
+            if len(candidate) < 12:
+                sdk_prefixes[stream_key] = candidate
+                continue
+            sdk_candidate = 20 <= struct.unpack_from("<I", candidate, 8)[0] <= 8 * 1024 * 1024
+        if sdk_candidate:
+            sdk = sdk_streams.setdefault(stream_key, SdkStream())
+            try:
+                messages = sdk.feed(candidate)
+                if messages:
+                    framing["sdk20_stream"] += 1
+                    for message in messages:
+                        sdk_kinds[f"{message.kind:06x}"] += 1
+            except ProtocolError:
+                sdk_streams.pop(stream_key, None)
+                framing["unresolved_sdk_framing"] += 1
+            continue
+        data = candidate
         stream = streams.setdefault(stream_key, DesktopStream())
         try:
             messages = stream.feed(data)
             if messages:
                 framing["direct_desktop_stream"] += 1
-                for message in messages:
-                    kinds[message.type_label] += 1
+                count_desktop(messages)
         except ProtocolError:
             streams[stream_key] = DesktopStream()
             framing["unresolved_outer_framing"] += 1
@@ -84,7 +122,7 @@ def analyze(path):
                     continue
                 try:
                     message = DesktopMessage.decode(data[offset:offset + outer + 8])
-                    kinds[message.type_label] += 1
+                    count_desktop([message])
                     framing[f"nested_desktop_offset_{offset}"] += 1
                     break
                 except ProtocolError:
@@ -92,6 +130,7 @@ def analyze(path):
     return {"source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "data_bytes": total,
             "operations": dict(operations), "framing": dict(framing), "message_types": dict(kinds),
             "data_transfer_types": dict(data_transfer_types),
+            "sdk_message_types": dict(sdk_kinds), "media_formats": dict(media_formats),
             "kcp_commands": dict(kcp_commands), "common_sizes": sizes.most_common(12),
             "raw_content_published": False}
 

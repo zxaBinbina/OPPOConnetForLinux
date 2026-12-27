@@ -8,6 +8,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from analyze_windows_remote_trace import analyze
 from trace_windows_remote import TraceBudget
+from remote_sdk_protocol import SdkMessage
+from remote_media_protocol import H264AccessUnit, ImageFrame
 
 
 class TraceAnalysisTests(unittest.TestCase):
@@ -73,6 +75,26 @@ class TraceAnalysisTests(unittest.TestCase):
         ])
         self.assertEqual(result["message_types"], {"1f":2})
         self.assertEqual(result["framing"], {"direct_desktop_stream":2})
+
+    def test_sdk20_buffers_are_parsed_per_channel_without_publishing_credentials(self):
+        request = SdkMessage(0x060001, b"private-sdk-license").encode()
+        reply = SdkMessage(0x030020, bytes(16)).encode()
+        result = self.analyze_records([
+            ({"operation":"decrypt", "context":"first"}, request[:7]),
+            ({"operation":"decrypt", "context":"second"}, reply),
+            ({"operation":"decrypt", "context":"first"}, request[7:] + reply),
+        ])
+        self.assertEqual(result["framing"], {"sdk20_stream":2})
+        self.assertEqual(result["sdk_message_types"], {"060001":1, "030020":2})
+        self.assertNotIn("private-sdk-license", json.dumps(result))
+        self.assertEqual(result["message_types"], {})
+
+    def test_padded_h264_frame_is_counted_without_publishing_screen_bytes(self):
+        frame = ImageFrame.h264(H264AccessUnit(640, 480, 7, True, b"\0\0\0\1\x65private-screen-data"))
+        result = self.analyze_records([({"operation":"desktop_send"}, frame.message().encode())])
+        self.assertEqual(result["message_types"], {"01 09":1})
+        self.assertEqual(result["media_formats"], {"h264_legacy":1})
+        self.assertNotIn("private-screen-data", json.dumps(result))
 
 
 if __name__ == "__main__":

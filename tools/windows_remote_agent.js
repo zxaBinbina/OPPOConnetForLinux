@@ -83,11 +83,39 @@ function rawBufferHook(module, rva, operation, options = {}) {
             try {
                 const extra = { direction: options.direction || "business_input", length,
                                 context: args[0].toString() };
+                if (options.framing !== undefined) extra.framing = options.framing;
                 if (options.channelIndex !== undefined) {
                     extra.channel = readBoundedUtf8(args[options.channelIndex], 256);
                 }
                 sample(module.name, operation, data.readByteArray(length), extra);
             } catch (_) {}
+        }
+    });
+}
+
+function clientBootstrapHook(module, rva) {
+    Interceptor.attach(module.base.add(rva), {
+        onEnter(args) {
+            let fields = [], recovered = false, length = 0, prefixLength = 0;
+            try {
+                // IAcceptorRaw::Login receives the already-appended descriptor.
+                // Keep only known field names and lengths, never session values.
+                const license = readBoundedUtf8(args[3], 65536);
+                length = license.length;
+                const separator = license.lastIndexOf(":{");
+                if (separator >= 0) {
+                    const value = JSON.parse(license.slice(separator + 1));
+                    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+                        const names = ["protocol", "service_id", "clients", "channels", "platform", "version"];
+                        fields = names.filter(name => Object.prototype.hasOwnProperty.call(value, name));
+                        recovered = fields.length === names.length;
+                        prefixLength = separator;
+                    }
+                }
+            } catch (_) {}
+            send({ event: "sdk_client_login", module: module.name,
+                   descriptor_fields: fields, descriptor_recovered: recovered,
+                   license_chars: length, session_prefix_chars: prefixLength, time: Date.now() });
         }
     });
 }
@@ -141,6 +169,10 @@ function install(name) {
         cryptoHook(module, 0x13dea0, "aes_decrypt", true);
         cryptoHook(module, 0x13e2c0, "chacha_encrypt", false);
         cryptoHook(module, 0x13dfe0, "chacha_decrypt", true);
+        clientBootstrapHook(module, 0x156090);
+        // CMainSvrClient's 20-byte SDK dispatcher: this, raw bytes, u32 size.
+        rawBufferHook(module, 0x15a3c0, "sdk_dispatch_buffer",
+                      { minimum: 20, framing: "sdk20", direction: "sdk_input" });
     } else if (name.toLowerCase() === "slsdk.dll") {
         Interceptor.attach(module.base.add(0x4abc50), {
             onEnter(args) {

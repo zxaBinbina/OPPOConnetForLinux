@@ -359,6 +359,7 @@ class KcpStream:
 
 
 NESTED_DESKTOP_GROUPS = frozenset((0x01, 0x0C, 0x19, 0x20, 0x30, 0xF2))
+COMPRESSED_IMAGE_TYPES = frozenset((0x02, 0x08, 0x09, 0x0A, 0x0B))
 
 
 @dataclass(frozen=True)
@@ -369,12 +370,19 @@ class DesktopMessage:
     body: bytes = field(default=b"", repr=False)
     header_flags: bytes = field(default=bytes(3), repr=False)
     group_flags: bytes = field(default=bytes(3), repr=False)
+    # DesktopMonitorServer's compressed-image constructor allocates four bytes
+    # beyond the inner length. They are outside the codec payload, not another
+    # message. Preserve them when replaying official buffers.
+    trailer: bytes = field(default=b"", repr=False)
 
     def encode(self) -> bytes:
         header_size = 8 if self.group is None else 16
-        if (len(self.body) > MAX_MESSAGE - header_size or not 0 <= self.kind <= 255
+        if (len(self.body) + len(self.trailer) > MAX_MESSAGE - header_size or not 0 <= self.kind <= 255
                 or len(self.header_flags) != 3 or len(self.group_flags) != 3):
             raise ProtocolError("desktop message limit exceeded")
+        if self.trailer and not (self.group == 0x01 and self.kind in COMPRESSED_IMAGE_TYPES
+                                 and len(self.body) >= 8 and len(self.trailer) == 4):
+            raise ProtocolError("unsupported desktop message trailer")
         inner = struct.pack("<IB3s", len(self.body), self.kind, self.header_flags) + self.body
         if self.group is None:
             if self.kind in NESTED_DESKTOP_GROUPS:
@@ -382,7 +390,7 @@ class DesktopMessage:
             return inner
         if self.group not in NESTED_DESKTOP_GROUPS:
             raise ProtocolError("unsupported nested desktop group")
-        return struct.pack("<IB3s", len(inner), self.group, self.group_flags) + inner
+        return struct.pack("<IB3s", len(inner) + len(self.trailer), self.group, self.group_flags) + inner + self.trailer
 
     @classmethod
     def decode(cls, data: bytes) -> "DesktopMessage":
@@ -396,9 +404,11 @@ class DesktopMessage:
         if len(data) < 16:
             raise ProtocolError("truncated nested desktop header")
         inner, kind = struct.unpack_from("<IB", data, 8)
-        if inner != len(data) - 16:
+        trailer_length = len(data) - 16 - inner
+        if trailer_length != 0 and not (group == 0x01 and kind in COMPRESSED_IMAGE_TYPES
+                                        and inner >= 8 and trailer_length == 4):
             raise ProtocolError("inconsistent nested desktop lengths")
-        return cls(group, kind, data[16:], data[13:16], data[5:8])
+        return cls(group, kind, data[16:16 + inner], data[13:16], data[5:8], data[16 + inner:])
 
     @property
     def type_label(self) -> str:

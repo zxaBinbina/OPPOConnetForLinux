@@ -1,0 +1,180 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-27",
+  "profile": {
+    "oppo": "17.100.15",
+    "sdk": "3.0.0.33205",
+    "architecture": "x86_64",
+    "image_base": "0x180000000"
+  },
+  "methods": [
+    "Craft Anything string references and RTTI",
+    "Ghidra 12.2 decompilation",
+    "Capstone assembly comparison",
+    "Unicorn 2.1.4 isolated constructor execution"
+  ],
+  "protocols": {
+    "compressed_image": {
+      "module": "sl-client-desktop.dll",
+      "constructor": "0x18013c7b0",
+      "allocation": "codec_bytes + 28",
+      "outer_length": "codec_bytes + 20",
+      "inner_length": "codec_bytes + 8",
+      "rectangle_offset": 16,
+      "codec_offset": 24,
+      "opaque_trailer_bytes": 4,
+      "validated_types": [
+        "01 02",
+        "01 08",
+        "01 09",
+        "01 0a",
+        "01 0b"
+      ]
+    },
+    "h264_legacy": {
+      "module": "sl-codec.dll",
+      "constructor": "0x1803dd1d0",
+      "validated_instruction_range": [
+        "0x1803dd5ad",
+        "0x1803dd608"
+      ],
+      "header_format": "<IIIIHBB",
+      "header_bytes": 20,
+      "marker": 32767,
+      "width_offset": 4,
+      "height_offset": 8,
+      "opaque_display_offset": 12,
+      "frame_id_offset": 16,
+      "frame_id_bits": 16,
+      "keyframe_offset": 18,
+      "opaque_encoder_offset": 19,
+      "annex_b_offset": 20
+    },
+    "frame_end": {
+      "module": "sl-client-desktop.dll",
+      "constructor": "0x18013ce80",
+      "template": "0x180369d00",
+      "type": "01 0f",
+      "bytes": 16,
+      "marker_offset": 14
+    },
+    "feedback": {
+      "module": "sl-control-desktop.dll",
+      "constructor": "0x180186000",
+      "type": "01 19",
+      "body_bytes": 24,
+      "body_format": "<6I",
+      "counter_offset": 0,
+      "opaque_parameter_offset": 4,
+      "decode_time_offset": 8,
+      "profile_offset": 12,
+      "frame_id_offset": 16,
+      "reserved_offset": 20,
+      "profile_constant": 1572867,
+      "receiver_module": "sl-client-desktop.dll",
+      "receiver": "0x18013b8a0",
+      "receiver_behavior": "Forwards the body to the video stream at most once per second"
+    },
+    "sdk20": {
+      "module": "sl-net-p2p.dll",
+      "constructor": "0x180151230",
+      "append": "0x18015b6c0",
+      "header_bytes": 20,
+      "header_format": "<IHHIII",
+      "magic": null,
+      "total_length_offset": 8,
+      "message_id_offset": 12,
+      "message_id_bits": 24,
+      "flags_bits": 4,
+      "mode_bits": 4,
+      "body_offset": 20,
+      "peer_authorization": false
+    },
+    "client_bootstrap": {
+      "module": "slsdk.dll",
+      "login": "0x18032b010",
+      "descriptor": "0x18045d190",
+      "license_format": "opaque cloud session + colon + JSON descriptor",
+      "descriptor_fields": [
+        "protocol",
+        "service_id",
+        "clients",
+        "channels",
+        "platform",
+        "version"
+      ],
+      "json_serialization": "Canonical compact JSON in the Linux implementation; native whitespace not compared",
+      "server_login_verified": false
+    }
+  },
+  "native_comparison": {
+    "profile": "OPPO 17.100.15 / SDK 3.0.0.33205",
+    "module_sha256": {
+      "sl-client-desktop.dll": "9721425624bf8e1fb6c5a13a7ae331f0de6719adc1a24c1ef23999fcb4bcbd88",
+      "sl-codec.dll": "94237590e1134d75943b454c3249667b60e42390b4ede1455dc950c5371801d5",
+      "sl-net-p2p.dll": "127719afccfa30dd55075dd5af0ead38f3a5b101f998cc5fc9cbe80608ce42e2"
+    },
+    "native_constructor_comparisons": 9,
+    "success": true,
+    "network_requests": 0,
+    "portal_requests": 0,
+    "desktop_input_events": 0
+  },
+  "synthetic_media_probe": {
+    "success": true,
+    "encoded_frames": 3,
+    "decoded_frames": 3,
+    "frame_feedback_received": 3,
+    "message_types": [
+      "01 0c",
+      "01 09",
+      "01 0f",
+      "01 09",
+      "01 0f",
+      "01 09",
+      "01 0f"
+    ],
+    "transport": "in-memory Oray/KCP with loss and reordering",
+    "transport_datagrams": 23,
+    "dropped_datagrams": 5,
+    "decoder": "GStreamer libav",
+    "portal_requests": 0,
+    "desktop_input_events": 0,
+    "official_phone_test": false
+  },
+  "python_regression": {
+    "command": "python3 -m unittest discover -s tests -p 'test_*.py' -v",
+    "passed": 115
+  },
+  "readiness": {
+    "production_receiver_ready": false,
+    "remaining": [
+      "SDK server login and peer/session authorization",
+      "SDK desktop business channel binding",
+      "codec/display/marker negotiation",
+      "ORTC business signaling"
+    ],
+    "portal_test_performed": false,
+    "official_phone_test_performed": false
+  },
+  "raw_content_published": false,
+  "windows_recorder_probe": {
+    "frida_version": "17.32.3",
+    "valid_samples": 12,
+    "invalid_calls_ignored": 15,
+    "sdk_descriptor_events": 1,
+    "official_processes_attached": 0,
+    "success": true
+  },
+  "windows_trace_kit": {
+    "path": "dist/windows-remote-trace.zip",
+    "chinese_encoding": "GBK / Windows ANSI CP936",
+    "python_encoding_declaration_verified": true,
+    "duration_seconds": 180,
+    "new_hooks": [
+      "sl-net-p2p.dll:0x156090 client descriptor shape",
+      "sl-net-p2p.dll:0x15a3c0 SDK20 receive dispatcher"
+    ],
+    "live_test": "pending user assistance"
+  }
+}

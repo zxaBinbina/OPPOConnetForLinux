@@ -199,7 +199,10 @@ def main():
         config = CloudConfig.from_official_package(Path(__file__).resolve().parents[1])
         from remote_session import SdkSessionBoundary
         print(compact_json({"configuration": True, "receiver_ready": False,
-                            "missing": list(SdkSessionBoundary.missing), "network_requests": 0}))
+                            "missing": list(SdkSessionBoundary.missing),
+                            "available_protocols": ["oray-v3", "private-kcp-20", "sdk-business-20",
+                                                    "desktop-h264-legacy", "desktop-frame-feedback"],
+                            "network_requests": 0}))
         return
     Worker(paths).run()
 

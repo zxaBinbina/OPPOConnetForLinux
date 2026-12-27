@@ -25,8 +25,8 @@ class SdkSessionBoundary:
     SDK adapter exists, this boundary opens no network port and grants no input.
     """
     ready = False
-    missing = ("SDK client login/session authorization", "SDK business multiplexing",
-               "desktop frame metadata/feedback", "ORTC business signaling")
+    missing = ("SDK client login and peer/session authorization", "SDK desktop business channel binding",
+               "desktop codec negotiation", "ORTC business signaling")
 
     def start(self, registration: dict, command: dict, event: int):
         raise ProtocolGap("SDKSessionProfileNotRecovered")
