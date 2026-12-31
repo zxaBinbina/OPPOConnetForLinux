@@ -163,6 +163,8 @@ class Worker:
                 if self.receiver.active and not self.sdk.request_pending:
                     self.receiver.stop(record=was_active, terminal=was_active)
                     action = "ended"
+                if not self.sdk.ready and not self.sdk.active:
+                    return
                 if action or was_active != self.sdk.active or events_before != self.sdk.events.total():
                     self.publish("active" if self.sdk.active else "connecting" if self.sdk.request_pending else "ready")
                 was_active = self.sdk.active

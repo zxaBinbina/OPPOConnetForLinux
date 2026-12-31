@@ -216,8 +216,12 @@ class SdkReceiverBackend:
         if self.control.closed:
             if control_was_open:
                 self.events["sdk_control_" + (self.control.failure or "closed")] += 1
-            if self.control.failure != "peer_closed" or not self.active:
+            if self.control.failure != "peer_closed":
                 raise ProtocolError("SDK UDP control disconnected")
+            if not self.active:
+                self.events["sdk_control_reregister"] += 1
+                self.stop()
+                return
         else:
             self.control.tick(now)
         self.direct.tick(now)

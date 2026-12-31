@@ -29,6 +29,24 @@ from test_remote_capture import FixturePaths
 
 
 class BackendTests(unittest.TestCase):
+    def test_closed_listener_leaves_active_peer_until_it_finishes(self):
+        backend = SdkReceiverBackend(Mock())
+        backend.sock = Mock()
+        backend.sock.recvfrom.side_effect = BlockingIOError()
+        backend.control = Mock(closed=True, failure="peer_closed")
+        backend.direct = Mock(active=True, authorized=True)
+        backend.request_pending = True
+        backend.pump()
+        self.assertTrue(backend.request_pending)
+        backend.control.client.stop_businesses.assert_not_called()
+        backend.direct.tick.assert_called_once()
+
+        backend.direct.active = False
+        backend.pump()
+        self.assertFalse(backend.request_pending)
+        backend.control.client.stop_businesses.assert_called_once()
+        self.assertEqual(backend.events["sdk_control_reregister"], 1)
+
     def test_nonblocking_udp_backpressure_retries_the_original_datagrams(self):
         sock = Mock()
         sock.getsockname.return_value = ("127.0.0.1", 15152)
