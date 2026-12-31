@@ -8,13 +8,44 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::io::BufRead;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
-use crate::expand_cast::{acquire_portal, PortalSession};
+use crate::expand_cast::{acquire_remote_portal, PortalSession};
+
+fn valid_restore_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn load_restore_token(path: &Path) -> Option<String> {
+    let mut value = String::new();
+    OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW)
+        .open(path).ok()?.take(129).read_to_string(&mut value).ok()?;
+    valid_restore_token(&value).then_some(value)
+}
+
+fn save_restore_token(path: &Path, value: Option<&str>) -> std::io::Result<()> {
+    let Some(value) = value.filter(|value| valid_restore_token(value)) else {
+        return match fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    };
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
+    let result = file.write_all(value.as_bytes()).and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
 
 fn encoder_size(width: u32, height: u32) -> (u32, u32) {
     let scale = (1600.0 / f64::from(width.max(height).max(2))).min(1.0);
@@ -147,11 +178,15 @@ impl Capture {
         if !(1..=60).contains(&fps) || !(256..=20000).contains(&bitrate) {
             return Err(anyhow!("invalid remote encoder settings"));
         }
-        let portal = acquire_portal(2).await?;
+        let token_path = crate::paths::config_dir().join("remote-portal-token");
+        let mut portal = acquire_remote_portal(load_restore_token(&token_path).as_deref()).await?;
         let (node, width, height, devices) = portal.remote_geometry();
         if devices & 3 != 3 {
             portal.close_remote().await;
             return Err(anyhow!("RemoteDesktopPermissionIncomplete"));
+        }
+        if save_restore_token(&token_path, portal.take_restore_token().as_deref()).is_err() {
+            tracing::warn!("Could not update the remote desktop Portal restore token");
         }
         let stop = Arc::new(AtomicBool::new(false));
         let ready = Arc::new(AtomicBool::new(false));

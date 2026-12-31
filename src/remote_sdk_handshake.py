@@ -1,8 +1,8 @@
 """Native desktop plugin connection envelopes, separate from peer authorization.
 
-The host sends f2/02 after a locally issued business has been selected. The
-client's SDK 111112/11111 confirmation starts the established stream. Neither
-this status nor an unbound f2/01 request can issue a desktop grant.
+The host sends f2/02 after a locally issued business has been selected and
+answers the client's SDK 111112/11111 keepalive. Desktop setup can arrive
+before the keepalive on an established business.
 """
 from dataclasses import dataclass, field
 import struct

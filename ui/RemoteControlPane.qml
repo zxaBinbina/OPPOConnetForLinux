@@ -5,7 +5,9 @@ import QtQuick.Layouts
 Item {
     id: pane
     property bool passwordVisible: false
+    readonly property bool remoteConnecting: backend.remoteReady && backend.remoteStatus === "connecting"
     readonly property string statusLabel: backend.remoteActive ? "正在控制本设备" :
+        remoteConnecting ? "正在建立远控连接…" :
         backend.remoteBusy ? "正在连接服务器…" :
         backend.remoteReady ? "可连接" :
         backend.remoteEnabled ? "接收服务未就绪" : "不可连接"
@@ -133,7 +135,7 @@ Item {
                     }
                     Item { Layout.preferredHeight: 10 }
                     RowLayout {
-                        visible: !backend.remoteActive
+                        visible: !backend.remoteActive && !pane.remoteConnecting
                         spacing: 5
                         Toggle {
                             checked: backend.remoteEnabled
@@ -144,9 +146,12 @@ Item {
                         LabelText { text: "允许远程控制"; font.weight: Font.DemiBold }
                     }
                     RowLayout {
-                        visible: backend.remoteActive
+                        visible: backend.remoteActive || pane.remoteConnecting
                         LabelText { text: backend.remotePeer; Layout.fillWidth: true }
-                        Action { text: "断开连接"; onClicked: backend.stopRemote() }
+                        Action {
+                            text: pane.remoteConnecting ? "取消连接" : "断开连接"
+                            onClicked: backend.stopRemote()
+                        }
                     }
                 }
                 Image {

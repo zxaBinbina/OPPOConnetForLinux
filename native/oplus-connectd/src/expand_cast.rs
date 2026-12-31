@@ -883,6 +883,7 @@ pub(crate) struct PortalSession {
     logical_w: u32,
     logical_h: u32,
     devices: u32,
+    restore_token: Option<String>,
 }
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
@@ -1012,6 +1013,16 @@ where
 }
 
 pub(crate) async fn acquire_portal(mode: u8) -> Result<PortalSession> {
+    acquire_portal_with_persistence(mode, false, None).await
+}
+
+pub(crate) async fn acquire_remote_portal(restore_token: Option<&str>) -> Result<PortalSession> {
+    acquire_portal_with_persistence(2, true, restore_token).await
+}
+
+async fn acquire_portal_with_persistence(
+    mode: u8, persist: bool, restore_token: Option<&str>,
+) -> Result<PortalSession> {
     let before_outputs = if mode == 1 {
         query_kscreen_outputs().await
     } else {
@@ -1044,6 +1055,12 @@ pub(crate) async fn acquire_portal(mode: u8) -> Result<PortalSession> {
     let mut opts: HashMap<&str, ZValue> = HashMap::new();
     opts.insert("handle_token", ZValue::from(token.as_str()));
     opts.insert("types", ZValue::from(3u32));
+    if persist {
+        opts.insert("persist_mode", ZValue::from(2u32));
+        if let Some(restore_token) = restore_token {
+            opts.insert("restore_token", ZValue::from(restore_token));
+        }
+    }
     portal_call(
         &conn,
         "org.freedesktop.portal.RemoteDesktop",
@@ -1088,6 +1105,9 @@ pub(crate) async fn acquire_portal(mode: u8) -> Result<PortalSession> {
         .get("devices")
         .and_then(|v| value_u32(&ZValue::from(v.try_clone().ok()?)))
         .unwrap_or(0);
+    let restore_token = results
+        .get("restore_token")
+        .and_then(|v| value_string(&ZValue::from(v.try_clone().ok()?)));
     if devices & 2 == 0 {
         return Err(anyhow!("portal did not grant pointer control (devices={devices})"));
     }
@@ -1131,10 +1151,15 @@ pub(crate) async fn acquire_portal(mode: u8) -> Result<PortalSession> {
         logical_w: lw,
         logical_h: lh,
         devices,
+        restore_token,
     })
 }
 
 impl PortalSession {
+    pub(crate) fn take_restore_token(&mut self) -> Option<String> {
+        self.restore_token.take()
+    }
+
     pub(crate) fn remote_geometry(&self) -> (u32, u32, u32, u32) {
         (self.node, self.logical_w, self.logical_h, self.devices)
     }

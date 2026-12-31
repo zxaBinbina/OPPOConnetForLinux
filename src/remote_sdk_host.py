@@ -1,4 +1,4 @@
-"""One bound desktop business, from the f4 opening through plugin confirmation.
+"""One bound desktop business, from the f4 opening through local capture consent.
 
 The network owner supplies an established reliable/unreliable transport and
 connection counters. This adapter owns framing, bounded peer acknowledgements,
@@ -9,12 +9,12 @@ from collections import Counter
 import struct
 import time
 
-from remote_media_session import DesktopMediaSession
-from remote_protocol import MAX_MESSAGE, DesktopMessage, ProtocolError
+from remote_media_session import DesktopMediaSession, FrameFeedbackTimeout
+from remote_protocol import MAX_MESSAGE, POINTER_MESSAGE, DesktopMessage, DesktopStream, ProtocolError, decode_input
 from remote_sdk_binding import SdkOpeningError
 from remote_sdk_handshake import HostPluginHandshake, PLUGIN_READY, PLUGIN_READY_LEGACY, PluginConnectRequest
 from remote_sdk_protocol import (SESSION_DATA, SdkMessage, SdkPeerHello, SdkPeerPacket,
-                                 SdkPeerStream, SdkSessionData, SdkStream)
+                                 SdkPeerStream, SdkSessionData, SdkStream, peer_opening)
 from remote_sdk_transport import SdkPeerReceiver
 
 
@@ -22,7 +22,8 @@ class SdkDesktopHost:
     def __init__(self, registry, connection, capture, send_reliable, *, close_transport=lambda: None,
                  established=False, receive_sequence=0, send_sequence=1, clock=time.monotonic,
                  handshake_timeout=30, ack_timeout=30, max_pending=128,
-                 permission_data=None, capture_settings=None, allow_route_opening=False, **media_settings):
+                 permission_data=None, capture_settings=None, allow_route_opening=False,
+                 data_reply=None, **media_settings):
         if established is not True:
             raise ProtocolError("established SDK peer transport required")
         if (not isinstance(connection, str) or not connection or len(connection) > 256 or "\0" in connection
@@ -33,9 +34,12 @@ class SdkDesktopHost:
             raise ProtocolError("invalid SDK desktop connection parameters")
         self.registry, self.connection = registry, connection
         self.send_reliable, self.close_transport, self.clock = send_reliable, close_transport, clock
+        self.relay_send = self.direct_send = None
+        self.control_send = None
         self.handshake_timeout, self.ack_timeout, self.max_pending = handshake_timeout, ack_timeout, max_pending
         self.sequence, self.pending, self.pending_bytes = send_sequence, {}, 0
         self.binding = None
+        self.data_reply = data_reply
         self.allow_route_opening = allow_route_opening
         self.route_opened = False
         self.route_announced = False
@@ -45,6 +49,7 @@ class SdkDesktopHost:
         self.starting_capture = False
         self.deadline = self.clock() + handshake_timeout
         self.peer, self.sdk = SdkPeerStream(), SdkStream()
+        self.setup = DesktopStream()
         self.receiver = SdkPeerReceiver(self._control, receive_sequence=receive_sequence)
         self.handshake = HostPluginHandshake(self._send_sdk, permission_data=permission_data)
         self.media = DesktopMediaSession(capture, self._send_desktop, clock=clock, **media_settings)
@@ -54,60 +59,141 @@ class SdkDesktopHost:
     def active(self):
         return not self.closed and self.media.active
 
+    @property
+    def data_bound(self):
+        return self.binding is not None and self.binding.session_type == 4
+
     def _check(self):
         if self.closed:
             raise ProtocolError("SDK desktop connection is closed")
         if self.binding is not None and (self.binding.revoked or self.binding.connection != self.connection):
             raise ProtocolError("SDK desktop business was revoked")
-        if not self.active and self.clock() >= self.deadline:
-            raise ProtocolError("SDK desktop plugin handshake timed out")
+        if not self.active and not self.data_bound and self.clock() >= self.deadline:
+            self.opening_failure = "capture_timeout" if self.starting_capture else "desktop_setup_timeout"
+            raise ProtocolError("SDK desktop startup timed out")
         if any(self.clock() - started >= self.ack_timeout for _, started in self.pending.values()):
+            self.opening_failure = "peer_ack_timeout"
             raise ProtocolError("SDK peer acknowledgement timed out")
 
     def _control(self, packet):
-        self.send_reliable(packet.stream_frame())
+        (self.control_send or self.send_reliable)(packet.stream_frame())
+
+    def _counter(self):
+        return SdkPeerPacket(0, 1, struct.pack("<I", self.sequence - 1)).stream_frame()
 
     def announce_route(self):
         if not self.route_announced:
-            self._control(SdkPeerPacket(0, 1, struct.pack("<I", self.sequence - 1)))
+            (self.control_send or self.send_reliable)(self._counter())
             self.route_announced = True
+
+    def attach_direct(self, send):
+        if self.closed or self.binding is None or self.binding.revoked or self.direct_send is not None:
+            return False
+        send(self._counter())
+        self.relay_send = self.send_reliable
+        self.direct_send = send
+        return True
+
+    def _switch_route(self, send):
+        if send is self.send_reliable:
+            return
+        self.send_reliable = send
+        try:
+            for wire, _ in self.pending.values():
+                send(wire)
+        except (OSError, ProtocolError):
+            self.close()
+            raise
+
+    def detach_relay(self):
+        if self.closed or self.direct_send is None or self.binding.revoked:
+            self.close()
+            return
+        self.relay_send = None
+        try:
+            self._switch_route(self.direct_send)
+        except (OSError, ProtocolError):
+            pass
+
+    def detach_direct(self):
+        self.direct_send = None
+        if self.closed or self.relay_send is None or self.binding.revoked:
+            self.close()
+            return
+        try:
+            self._switch_route(self.relay_send)
+        except (OSError, ProtocolError):
+            pass
+        self.relay_send = None
 
     def _send_sdk(self, message):
         data = message.encode()
         if (self.sequence > 0xFFFFFFFF or len(self.pending) >= self.max_pending
-                or self.pending_bytes + len(data) > MAX_MESSAGE):
+                or self.pending_bytes + len(data) + 16 > MAX_MESSAGE):
             raise ProtocolError("SDK peer send window exhausted")
         sequence, self.sequence = self.sequence, self.sequence + 1
         wire = SdkPeerPacket(0, 0, data, sequence).stream_frame()
-        self.pending[sequence] = len(data), self.clock()
-        self.pending_bytes += len(data)
+        self.pending[sequence] = wire, self.clock()
+        self.pending_bytes += len(wire)
         self.send_reliable(wire)
 
     def _send_desktop(self, data):
         self._send_sdk(SdkSessionData(data).message())
 
+    def _start_capture(self):
+        if self.active or self.starting_capture:
+            return
+        self.opening_failure = "capture_start"
+        self.setup = DesktopStream()
+        if hasattr(self.media.capture, "begin"):
+            self.media.capture.begin(authorized=True, **self.capture_settings)
+            self.starting_capture = True
+            self.deadline = self.clock() + self.handshake_timeout
+        else:
+            self.media.start(authorized=True, **self.capture_settings)
+        self.opening_controls["capture_requested"] += 1
+
     def _message(self, message):
         if message.kind in (PLUGIN_READY, PLUGIN_READY_LEGACY):
+            self.opening_failure = "plugin_confirmation"
             if self.handshake.accept(message):
-                if hasattr(self.media.capture, "begin"):
-                    self.media.capture.begin(authorized=True, **self.capture_settings)
-                    self.starting_capture = True
-                    self.deadline = self.clock() + self.handshake_timeout
-                else:
-                    self.media.start(authorized=True, **self.capture_settings)
+                self.opening_controls["plugin_confirmed"] += 1
+                if not self.data_bound:
+                    self._start_capture()
+            return 0
+        if self.data_bound:
+            if message.kind == SESSION_DATA:
+                response = self.data_reply(SdkSessionData.decode(message).data)
+                if response is not None:
+                    self._send_sdk(SdkSessionData(response).message())
             return 0
         if self.starting_capture:
             return 0
         if not self.active:
+            if message.kind == SESSION_DATA and self.handshake.state == "waiting":
+                # Android sends desktop setup before the periodic SDK
+                # keepalive. Input is never forwarded while Portal is pending.
+                data = SdkSessionData.decode(message).data
+                messages = self.setup.feed(data)
+                self.opening_controls["desktop_before_confirmation"] += 1
+                if any(item.group in (0x01, 0xF2) for item in messages):
+                    self._start_capture()
+                return 0
+            self.opening_failure = "plugin_message_before_confirmation"
             raise ProtocolError("SDK plugin confirmation required before desktop data")
         if message.kind == SESSION_DATA:
-            return self.media.feed(SdkSessionData.decode(message).data)
+            had_feedback = self.media.received_feedback
+            handled = self.media.feed(SdkSessionData.decode(message).data)
+            if not had_feedback and self.media.received_feedback:
+                self.opening_controls["first_frame_feedback"] += 1
+            return handled
         return 0
 
     def _bind_opening(self, hello):
         self.opening_failure = "peer_business_unbound"
         try:
-            self.binding = self.registry.bind(hello, self.connection, session_type=0)
+            self.binding = self.registry.bind(hello, self.connection,
+                                              session_type=(0, 4) if self.data_reply is not None else 0)
         except SdkOpeningError as error:
             self.opening_failure = error.reason
             raise
@@ -142,6 +228,17 @@ class SdkDesktopHost:
             raise ProtocolError("SDK desktop request requires one issued session name")
         self._bind_opening(SdkPeerHello(names[0]))
 
+    def _deliver_peer_data(self, bodies):
+        handled = 0
+        for body in bodies:
+            if self.binding is None:
+                self._before_binding(body)
+            else:
+                self.opening_failure = "business_stream_format"
+                for message in self.sdk.feed(body):
+                    handled += self._message(message)
+        return handled
+
     def _before_opening(self, packet):
         # A route can exchange counters and keepalives before the desktop
         # name arrives. These packets cannot advance the SDK data sequence.
@@ -149,17 +246,12 @@ class SdkDesktopHost:
             self.opening_controls["data"] += 1
             self.opening_failure = "peer_data_before_open"
             body = packet.body
-            if len(body) == 52 and body[:4] == struct.pack("<I", 48):
-                body = body[4:]
-            if len(body) == 48 and body[4] == 0xF4 and packet.sequence in (0, 1):
-                self._open_route(SdkPeerHello.decode(body))
-                self.receiver.accept(packet)
-                return
+            if (opening := peer_opening(packet)) is not None:
+                self._open_route(opening)
+                return self._deliver_peer_data(self.receiver.accept(packet)[1:])
             if not self.allow_route_opening or len(body) > 8192:
                 raise ProtocolError("SDK peer data arrived before the opening")
-            for ordered in self.receiver.accept(packet):
-                self._before_binding(ordered)
-            return
+            return self._deliver_peer_data(self.receiver.accept(packet))
         if self.opening_controls.total() >= 128:
             self.opening_failure = "peer_opening_control_limit"
             raise ProtocolError("SDK peer control limit exceeded")
@@ -177,47 +269,71 @@ class SdkDesktopHost:
             raise ProtocolError("invalid SDK peer message before opening")
         self.receiver.accept(packet)
         self.opening_failure = ""
+        return 0
 
     def feed_reliable(self, data):
         try:
             self._check()
-            handled = 0
-            for packet in self.peer.feed(data):
-                if isinstance(packet, SdkPeerHello):
-                    if self.binding is not None:
-                        raise ProtocolError("duplicate SDK desktop opening")
-                    self._open_route(packet)
-                    continue
-                if self.binding is None:
-                    self._before_opening(packet)
-                    continue
-                bodies = self.receiver.accept(packet)
-                if packet.command == 2 and packet.sequence in self.pending:
-                    length, _ = self.pending.pop(packet.sequence)
-                    self.pending_bytes -= length
-                for body in bodies:
-                    for message in self.sdk.feed(body):
-                        handled += self._message(message)
-            return handled
+            self.opening_failure = "peer_stream_format"
+            packets = self.peer.feed(data)
+            return sum(self.feed_packet(packet, reply=self.relay_send) for packet in packets)
         except Exception:
             self.close()
             raise
 
+    def feed_packet(self, packet, *, reply=None):
+        self.control_send = reply
+        try:
+            self._check()
+            if isinstance(packet, SdkPeerHello):
+                if self.binding is not None:
+                    self.opening_failure = "peer_duplicate_opening"
+                    raise ProtocolError("duplicate SDK desktop opening")
+                self._open_route(packet)
+                return 0
+            if self.binding is None:
+                return self._before_opening(packet)
+            self.opening_failure = "peer_bound_packet"
+            bodies = self.receiver.accept(packet)
+            if packet.command == 1 and reply is not None and reply in (self.direct_send, self.relay_send):
+                self._switch_route(reply)
+            if packet.command == 2 and packet.sequence in self.pending:
+                wire, _ = self.pending.pop(packet.sequence)
+                self.pending_bytes -= len(wire)
+            handled = self._deliver_peer_data(bodies)
+            self.opening_failure = ""
+            return handled
+        except Exception:
+            self.close()
+            raise
+        finally:
+            self.control_send = None
+
     def feed_unreliable(self, data):
         try:
             self._check()
-            if self.starting_capture:
-                return 0
             if not self.active or self.binding is None:
-                raise ProtocolError("confirmed SDK desktop business required for unreliable data")
-            packet = SdkPeerPacket.decode(data)
-            if packet.command != 0 or packet.sequence:
-                raise ProtocolError("atomic SDK peer data required on unreliable transport")
-            message = SdkMessage.decode(packet.body)
-            if message.kind != SESSION_DATA:
                 return 0
-            desktop = DesktopMessage.decode(SdkSessionData.decode(message).data)
-            return self.media.feed_message(desktop)
+            try:
+                packet = SdkPeerPacket.decode(data)
+                if packet.command != 0 or packet.sequence:
+                    return 0
+                message = SdkMessage.decode(packet.body)
+                if message.kind != SESSION_DATA:
+                    return 0
+                desktop = DesktopMessage.decode(SdkSessionData.decode(message).data)
+                if (desktop.group, desktop.kind) != (None, POINTER_MESSAGE):
+                    return 0
+                decode_input(desktop)
+            except ProtocolError:
+                self.opening_controls["unreliable_rejected"] += 1
+                return 0
+            self.opening_failure = "unreliable_input_dispatch"
+            handled = self.media.feed_message(desktop)
+            self.opening_failure = ""
+            if handled and not self.opening_controls["first_unreliable_pointer"]:
+                self.opening_controls["first_unreliable_pointer"] += 1
+            return handled
         except Exception:
             self.close()
             raise
@@ -226,14 +342,26 @@ class SdkDesktopHost:
         try:
             self._check()
             if self.starting_capture:
+                self.opening_failure = "capture_start"
                 geometry = self.media.capture.poll_start()
+                self.opening_failure = ""
                 if geometry is None:
                     return False
                 self.media.activate(geometry)
                 self.starting_capture = False
             if not self.active or len(self.pending) > self.max_pending - 2:
                 return False
-            return self.media.pump(timeout)
+            self.opening_failure = "media_pump"
+            had_frame = self.media.sent_frame
+            sent = self.media.pump(timeout)
+            self.opening_failure = ""
+            if sent and not had_frame:
+                self.opening_controls["first_frame_sent"] += 1
+            return sent
+        except FrameFeedbackTimeout:
+            self.opening_failure = "frame_feedback_timeout"
+            self.close()
+            raise
         except Exception:
             self.close()
             raise
@@ -251,7 +379,9 @@ class SdkDesktopHost:
         finally:
             self.starting_capture = False
             self.handshake.close()
+            self.relay_send = self.direct_send = None
             self.pending.clear()
             self.pending_bytes = 0
             self.peer, self.sdk = SdkPeerStream(), SdkStream()
+            self.setup = DesktopStream()
             self.close_transport()

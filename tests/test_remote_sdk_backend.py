@@ -1,4 +1,5 @@
 """Exercise cloud commands, SDK registration and desktop I/O over localhost."""
+import errno
 import ipaddress
 import json
 from pathlib import Path
@@ -14,8 +15,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from remote_capture import NativeDesktopCapture
 from remote_media_protocol import FrameFeedback
 from remote_oray_handshake import OrayHandshake
-from remote_protocol import DesktopMessage
+from remote_protocol import DesktopMessage, OrayPacket
 from remote_sdk_backend import SdkReceiverBackend
+from remote_sdk_binding import SdkBusinessRegistry
+from remote_sdk_direct import DirectPeer, UDP_SEND_BURST
 from remote_sdk_endpoints import advertise_sdk_endpoints, parse_sdk_endpoints
 from remote_sdk_handshake import PLUGIN_READY, plugin_confirmation
 from remote_sdk_protocol import (SdkMessage, SdkPeerHello, SdkPeerPacket, SdkPeerStream,
@@ -26,6 +29,50 @@ from test_remote_capture import FixturePaths
 
 
 class BackendTests(unittest.TestCase):
+    def test_nonblocking_udp_backpressure_retries_the_original_datagrams(self):
+        sock = Mock()
+        sock.getsockname.return_value = ("127.0.0.1", 15152)
+        endpoint = ("127.0.0.1", 4118)
+        peer = DirectPeer(sock, endpoint, SdkBusinessRegistry(), Mock(), 0, time.monotonic, Mock())
+        self.addCleanup(peer.close)
+        peer.channel, peer.desktop = Mock(), Mock(closed=False)
+        packets = [f"packet {index}".encode() for index in range(UDP_SEND_BURST + 2)]
+        peer.channel.flush.side_effect = [packets, []]
+        delivered = []
+
+        def send(wire, destination):
+            self.assertEqual(destination, endpoint)
+            if wire == packets[2] and len(delivered) == 2 and sock.sendto.call_count == 3:
+                raise BlockingIOError(errno.EAGAIN, "retry")
+            delivered.append(wire)
+
+        sock.sendto.side_effect = send
+        peer.tick(10)
+        self.assertEqual(delivered, packets[:2])
+        self.assertFalse(peer.closed)
+        peer.tick(20)
+        self.assertEqual(delivered, packets)
+        peer.channel.flush.assert_called_once_with(10)
+        self.assertFalse(peer.outgoing)
+
+    def test_direct_peer_sends_disconnect_ack_before_clearing_its_send_queue(self):
+        sock = Mock()
+        sock.getsockname.return_value = ("127.0.0.1", 15152)
+        endpoint = ("127.0.0.1", 4118)
+        peer = DirectPeer(sock, endpoint, SdkBusinessRegistry(), Mock(), 0, time.monotonic, Mock())
+        goodbye = OrayPacket(5, 4118, 15152)
+        ack = OrayPacket(0xFA, 15152, 4118).encode()
+        channel = Mock()
+        channel.inspect.return_value = goodbye
+        channel.packet.return_value = ack
+        peer.channel, peer.desktop = channel, Mock()
+        peer.write(b"queued data")
+        peer.feed(goodbye.encode(), 100)
+        self.assertTrue(peer.closed)
+        self.assertFalse(peer.outgoing)
+        channel.packet.assert_called_once_with(0xFA)
+        sock.sendto.assert_called_once_with(ack, endpoint)
+
     def test_tunnel_control_route_still_advertises_the_lan_address(self):
         backend = SdkReceiverBackend(Mock())
         registration = {"sdk": {"login_addr": "PHSRC://fixture.example:4118", "oppo_session": "fixture"}}
@@ -43,7 +90,7 @@ class BackendTests(unittest.TestCase):
         backend.direct = Mock(authorized=True)
         backend.control = Mock()
         hint = ForwardServerHint(b"fixture.example:443", b"12345", operator=b"forward2")
-        relay = Mock(connected=False, closed=False, desktop=None, channel=None, peer_request_received=False)
+        relay = Mock(connected=False, closed=False, channel_opened=False)
         with patch("remote_sdk_backend.SdkRelayPeer", return_value=relay):
             backend._offer_relay(hint)
         backend.control.client.send.assert_called_once_with(hint.reply(connected=True).encode())
@@ -95,7 +142,7 @@ class BackendTests(unittest.TestCase):
             self.assertTrue(backend.ready)
 
             who = {"currentDevice": {"deviceId": "fixture-phone"}}
-            start = receiver.command({"command": "1001", "remoteDeviceId": "fixture-pc", "body": who}, "start")
+            start = receiver.command({"command": "9001", "remoteDeviceId": "fixture-pc", "body": who}, "start")
             grant = json.loads(start["body"])
             self.assertEqual(start["clientCode"], "200")
             self.assertIn("/42/;UsingMultiChannel://MP;", grant["address"])

@@ -285,8 +285,8 @@ def decode_forward(raw: str | bytes, key: str) -> tuple[str, str, dict]:
             raise ValueError("object")
         command = CloudCrypto.decrypt(envelope, key)
         if isinstance(command.get("body"), str):
-            command["body"] = json.loads(command["body"])
-        if "body" in command and not isinstance(command["body"], dict):
+            command["body"] = json.loads(command["body"]) if command["body"].strip() else {}
+        if command.get("body") is not None and not isinstance(command["body"], dict):
             raise ValueError("body")
         return str(envelope.get("type") or ""), str(envelope.get("messageId") or ""), command
     except (ValueError, TypeError, UnicodeError) as error:

@@ -137,6 +137,21 @@ class ReliableStreamTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             KcpStream(max_pending=10).send(b"x" * 11)
 
+    def test_batched_acknowledgements_count_as_one_fast_retransmit_observation(self):
+        sender = KcpStream(mtu=100, stream_mode=True)
+        sender.send(b"x" * 300)
+        sender.flush(10)
+        batch = b"".join(KcpSegment(0x52, sequence=sn, timestamp=10).encode() for sn in (1, 2, 3))
+        sender.input(batch, 20)
+        sender.input(batch, 25)
+        self.assertEqual(sender._sent[0].fast_ack, 1)
+        self.assertEqual(sender.flush(25), [])
+        sender.send(b"y")
+        sender.flush(30)
+        sender.input(KcpSegment(0x52, sequence=4, timestamp=30).encode(), 40)
+        self.assertEqual([segment.sequence for packet in sender.flush(40)
+                          for segment in KcpSegment.decode_many(packet)], [0])
+
     def test_stream_mode_delivers_a_video_larger_than_the_window_across_zero_fragments(self):
         sender = KcpStream(mtu=100, window=2, stream_mode=True)
         receiver = KcpStream(mtu=100, window=2, stream_mode=True)

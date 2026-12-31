@@ -1,6 +1,7 @@
 from dataclasses import replace
 from pathlib import Path
 import socket
+import struct
 import sys
 import unittest
 
@@ -234,6 +235,53 @@ class LifecycleTests(unittest.TestCase):
             host.feed_reliable(SdkPeerPacket(0, 0, plugin_confirmation().encode(), 1).stream_frame())
         self.assertIsNone(host.binding)
         self.assertEqual(self.capture.started, 0)
+
+    def test_buffered_confirmation_is_delivered_after_the_desktop_login(self):
+        host, hello = self.open_host(allow_route_opening=True)
+        confirmation = SdkPeerPacket(0, 0, plugin_confirmation().encode(), 2)
+        host.feed_reliable(confirmation.stream_frame())
+        self.assertEqual(self.capture.started, 0)
+        request = PluginConnectRequest.for_business(self.address, hello.body).message()
+        wire = SdkSessionData(request.encode()).message().encode()
+        host.feed_reliable(SdkPeerPacket(0, 0, wire, 1).stream_frame())
+        self.assertTrue(host.active)
+
+    def test_desktop_data_prior_to_confirmation_does_not_start_or_send_input(self):
+        host, hello = self.open_host()
+        host.feed_reliable(hello.stream_frame())
+        key = SdkSessionData(bytes.fromhex("040000000400000011000000")).message()
+        host.feed_reliable(SdkPeerPacket(0, 0, key.encode(), 1).stream_frame())
+        self.assertFalse(host.active)
+        self.assertEqual(self.capture.started, 0)
+        host.feed_reliable(SdkPeerPacket(0, 0, plugin_confirmation().encode(), 2).stream_frame())
+        self.assertTrue(host.active)
+        self.assertFalse(self.capture.input.held_keys)
+
+    def test_bound_desktop_setup_starts_capture_before_periodic_confirmation(self):
+        host, hello = self.open_host()
+        host.feed_reliable(hello.stream_frame())
+        setup = DesktopMessage(0xF2, 0x0C, bytes(4)).encode()
+        host.feed_reliable(SdkPeerPacket(0, 0, SdkSessionData(setup).message().encode(), 1).stream_frame())
+        self.assertTrue(host.active)
+        self.assertEqual(self.capture.started, 1)
+        host.feed_reliable(SdkPeerPacket(0, 0, plugin_confirmation().encode(), 2).stream_frame())
+        self.assertEqual(self.capture.started, 1)
+
+    def test_bad_unreliable_pointer_leaves_the_bound_desktop_running(self):
+        host, hello = self.open_host()
+        host.feed_reliable(hello.stream_frame())
+        host.feed_reliable(SdkPeerPacket(0, 0, plugin_confirmation().encode(), 1).stream_frame())
+
+        def pointer(x, y):
+            message = DesktopMessage(None, 3, struct.pack("<BBBBhh", 1, 0, 0, 0, x, y))
+            return SdkPeerPacket(0, 0, SdkSessionData(message.encode()).message().encode()).encode()
+
+        self.assertEqual(host.feed_unreliable(b"incomplete"), 0)
+        self.assertEqual(host.feed_unreliable(pointer(-1, 100)), 0)
+        self.assertTrue(host.active)
+        self.assertEqual(host.feed_unreliable(pointer(16384, 16384)), 1)
+        self.assertEqual(len(self.capture.operations), 1)
+        self.assertEqual(self.capture.operations[0]["type"], "motion")
 
     def test_unacknowledged_peer_reply_closes_active_host_and_releases_input(self):
         host, hello = self.open_host()

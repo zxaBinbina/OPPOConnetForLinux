@@ -115,6 +115,8 @@ class InputDispatcher:
             return True
         if self.pointer_mode or event["flags"] & 1:
             return False  # alternate mode semantics were not recovered
+        if not 0 <= event["x"] <= 32767 or not 0 <= event["y"] <= 32767:
+            return False  # A coordinate outside the desktop is not an input event.
         x, y = normalized_pointer(event["x"], event["y"], self.width, self.height)
         self.emit({"type": "motion", "x": x, "y": y})
         if opcode == 1:

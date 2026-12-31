@@ -7,6 +7,10 @@ from remote_media_protocol import FrameFeedback, H264AccessUnit, ImageFrame, Vpx
 from remote_protocol import DesktopStream, ProtocolError, image_info
 
 
+class FrameFeedbackTimeout(ProtocolError):
+    pass
+
+
 class DesktopMediaSession:
     """One event-loop owner supplies an authenticated desktop business stream.
 
@@ -34,6 +38,7 @@ class DesktopMediaSession:
         self.pending = {}
         self.frame_id = 0
         self.sent_frame = False
+        self.received_feedback = False
         self.stream = DesktopStream()
 
     def start(self, *, authorized=False, **settings):
@@ -58,7 +63,7 @@ class DesktopMediaSession:
             raise ProtocolError("desktop media session is not active")
         try:
             if any(self.clock() - started >= self.feedback_timeout for started in self.pending.values()):
-                raise ProtocolError("desktop frame feedback timed out")
+                raise FrameFeedbackTimeout("desktop frame feedback timed out")
             if len(self.pending) >= self.window:
                 return False
             frame = self.capture.next_frame(timeout=timeout)
@@ -105,6 +110,7 @@ class DesktopMediaSession:
             feedback = FrameFeedback.decode(message)
             if feedback.frame_id in self.pending:
                 del self.pending[feedback.frame_id]
+                self.received_feedback = True
                 return 1
             return 0
         return int(bool(self.capture.dispatch(message)))
@@ -128,4 +134,5 @@ class DesktopMediaSession:
             self.pending.clear()
             self.frame_id = 0
             self.sent_frame = False
+            self.received_feedback = False
             self.stream = DesktopStream()

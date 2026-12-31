@@ -108,6 +108,11 @@ process.stdout.write(Buffer.concat([decipher.update(Buffer.from(process.argv[3],
         malformed, _ = self.crypto.envelope({"body": "[]" }, key=key)
         with self.assertRaises(ProtocolError):
             decode_forward(compact_json(malformed), key)
+        for body in ("", "null", None):
+            stop, _ = self.crypto.envelope({"command": "1006", "body": body}, key=key)
+            stop.update(type="NOTIFY_DATA", messageId="stop-1")
+            kind, identifier, command = decode_forward(compact_json(stop), key)
+            self.assertEqual((kind, identifier, command["command"]), ("NOTIFY_DATA", "stop-1", "1006"))
         response = response_message("1", "pc", body={"ok": True})
         encrypted, _ = self.crypto.envelope(response, key=key, include_realkey=True)
         self.assertEqual(encrypted["realkey"], key)
@@ -187,6 +192,21 @@ class SessionTests(unittest.TestCase):
         request = self.request()
         request["remoteDeviceId"] = "different-pc"
         self.assertEqual(session.command(request, "other")["clientCode"], "401")
+
+    def test_disconnect_query_reports_terminal_stop_until_the_next_session(self):
+        session = ReceiverSession(self.Backend(), enabled=True, remote_id="pc")
+
+        def was_stopped(owner):
+            return json.loads(session.command(self.request("2050", owner), "")["body"])["isActiveDisconnect"]
+
+        self.assertFalse(was_stopped("phone-a"))
+        session.command(self.request(), "1")
+        session.command(self.request("1002"), "2")
+        self.assertTrue(was_stopped("phone-a"))
+        self.assertTrue(was_stopped(""))
+        self.assertFalse(was_stopped("phone-b"))
+        session.command(self.request(), "3")
+        self.assertFalse(was_stopped("phone-a"))
 
 
 if __name__ == "__main__":

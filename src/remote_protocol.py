@@ -26,6 +26,10 @@ class ProtocolError(ValueError):
     pass
 
 
+class KcpTimeout(ProtocolError):
+    pass
+
+
 ORAY_HEADER = struct.Struct("<4sBBBBHHHBBIBBH")
 KCP_HEADER = struct.Struct("<BBHIIII")
 MAX_DATAGRAM = 65507
@@ -276,6 +280,7 @@ class KcpStream:
 
     def input(self, data: bytes, now: int):
         segments = KcpSegment.decode_many(data)
+        latest_ack = None
         for segment in segments:
             self.remote_window = segment.window
             for sn in tuple(self._sent):
@@ -292,9 +297,8 @@ class KcpStream:
                             self._srtt = (7 * self._srtt + rtt) // 8
                         self._rto = max(50, min(2000, self._srtt + max(10, 4 * self._rttvar)))
                     self._acknowledge(segment.sequence)
-                    for sn, pending in self._sent.items():
-                        if seqdiff(segment.sequence, sn) > 0:
-                            pending.fast_ack += 1
+                    if latest_ack is None or seqdiff(segment.sequence, latest_ack.sequence) > 0:
+                        latest_ack = segment
             elif segment.command == 0x53:
                 self._control.append(KcpSegment(0x54))
             elif segment.command == 0x51:
@@ -308,6 +312,12 @@ class KcpStream:
                             raise ProtocolError("KCP receive queue full")
                         self._received[segment.sequence] = segment
                         self._receive_bytes += len(segment.data)
+        if latest_ack is not None:
+            # One datagram is one observation of a gap. The ACK must also
+            # refer to a send time at least as recent as the last retransmit.
+            for sn, pending in self._sent.items():
+                if seqdiff(latest_ack.sequence, sn) > 0 and seqdiff(latest_ack.timestamp, pending.timestamp) >= 0:
+                    pending.fast_ack += 1
         while self.receive_next in self._received and len(self._ready) < self.window:
             self._ready.append(self._received.pop(self.receive_next))
             self.receive_next = (self.receive_next + 1) & 0xFFFFFFFF
@@ -347,7 +357,7 @@ class KcpStream:
         for segment in self._sent.values():
             if segment.transmissions == 0 or seqdiff(now, segment.resend_at) >= 0 or segment.fast_ack >= 2:
                 if segment.transmissions >= 20:
-                    raise ProtocolError("KCP peer timed out")
+                    raise KcpTimeout("KCP peer timed out")
                 segment.timestamp = now
                 segment.window, segment.unacknowledged = available, self.receive_next
                 segment.resend_at = (now + min(4000, self._rto * (1 + segment.transmissions))) & 0xFFFFFFFF

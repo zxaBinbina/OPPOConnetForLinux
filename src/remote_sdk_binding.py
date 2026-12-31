@@ -98,7 +98,8 @@ class SdkBusinessRegistry:
                         if not binding.revoked and secrets.compare_digest(binding.name, name)), None)
         if binding is None:
             raise SdkOpeningError("peer_business_name_mismatch", "unissued or revoked SDK business name")
-        if session_type is not None and binding.session_type != session_type:
+        permitted = session_type if isinstance(session_type, tuple) else (session_type,)
+        if session_type is not None and binding.session_type not in permitted:
             raise ProtocolError("SDK opening belongs to another plugin")
         if binding.connection is None and self.clock() >= binding.deadline:
             binding.revoke()

@@ -189,6 +189,20 @@ class SdkPeerStream:
         return messages
 
 
+def peer_opening(packet):
+    """Recognize the f4 opening before or inside the initial peer envelope."""
+    if isinstance(packet, SdkPeerHello):
+        return packet
+    if packet.command != 0 or packet.sequence not in (0, 1):
+        return None
+    body = packet.body
+    if len(body) == 52 and body[:4] == struct.pack("<I", 48):
+        body = body[4:]
+    if len(body) == 48 and body[4] == 0xF4:
+        return SdkPeerHello.decode(body)
+    return None
+
+
 @dataclass(frozen=True)
 class SdkSessionData:
     data: bytes = field(repr=False)

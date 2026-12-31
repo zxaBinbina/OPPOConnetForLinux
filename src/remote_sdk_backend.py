@@ -4,8 +4,10 @@ import ipaddress
 import socket
 import time
 from collections import Counter
+from secrets import compare_digest
 
 from remote_protocol import MAX_DATAGRAM, ProtocolError
+from remote_sdk_data import desktop_status_reply
 from remote_sdk_direct import SdkDirectPeers
 from remote_sdk_endpoints import parse_sdk_endpoints
 from remote_sdk_protocol import ClientBootstrap, FORWARD_SERVER_HINT, PEER_CONNECT_REQUEST
@@ -74,7 +76,8 @@ class SdkReceiverBackend:
             self.control = SdkUdpControl(self.sock, peer, listen_address=local_address)
             self.control.start(registration, int(self.clock() * 1000))
             self.direct = SdkDirectPeers(self.sock, self.control.client.registry, self.capture_factory,
-                                         clock=self.clock, events=self.events)
+                                         clock=self.clock, events=self.events, join_relay=self._join_relay,
+                                         data_reply=desktop_status_reply)
         except Exception:
             self.close()
             raise
@@ -83,7 +86,8 @@ class SdkReceiverBackend:
         if not self.ready or event not in (1, 5):
             raise ProtocolGap("desktop SDK session unavailable")
         owner = str(command["body"]["currentDevice"]["deviceId"])
-        body = self.control.client.issue(owner, (0,), authorized=True, license="noLicense")
+        body = self.control.client.issue(owner, (0, 4) if event == 5 else (0,),
+                                         authorized=True, license="noLicense")
         self.request_pending = True
         self.events["session_granted"] += 1
         return body
@@ -112,45 +116,44 @@ class SdkReceiverBackend:
             self.control.client.send(hint.reply(connected=False).encode())
             self.events["forward_route_refused"] += 1
             return
-        relay = SdkRelayPeer(hint, endpoint, self.control.client.registry, self.capture_factory, clock=self.clock)
+        relay = SdkRelayPeer(hint, endpoint, self.control.client.registry, self.capture_factory,
+                             clock=self.clock, events=self.events, data_reply=desktop_status_reply)
         self.relays[hint.route_name] = relay
         # The control reply acknowledges scheduling the relay connector. The
         # connector receives the PHSRC response asynchronously.
         self.control.client.send(hint.reply(connected=True).encode())
         self.events["forward_route_accepted"] += 1
 
+    def _join_relay(self, route_name, send):
+        # The TLS path must already have validated the cloud-issued desktop
+        # name. A direct offer and a matching MP route only attach a path.
+        channels = [channel for relay in self.relays.values() for channel in relay.channels.values()
+                    if channel.route_name is not None and not channel.desktop.closed
+                    and channel.desktop.binding is not None and not channel.desktop.binding.revoked
+                    and compare_digest(channel.route_name, route_name)]
+        if len(channels) == 1 and channels[0].desktop.attach_direct(send):
+            return channels[0].desktop
+        self.events["direct_route_join_unmatched"] += 1
+        return None
+
     def _pump_relays(self):
         for name, relay in tuple(self.relays.items()):
             was_connected = relay.connected
-            opening_controls = relay.desktop.opening_controls.copy() if relay.desktop else Counter()
             try:
-                had_channel = relay.channel is not None
-                had_binding = relay.desktop is not None and relay.desktop.binding is not None
-                had_peer_request = relay.peer_request_received
                 relay.tick()
-                if not had_channel and relay.channel is not None:
-                    self.events["forward_route_established"] += 1
-                if not had_peer_request and relay.peer_request_received:
-                    self.events["forward_peer_request"] += 1
-                if not had_binding and relay.desktop is not None and relay.desktop.binding is not None:
-                    self.events["forward_desktop_bound"] += 1
             except ConnectionResetError:
-                relay.failure = "peer_reset" if relay.channel else "preconnection_reset"
+                relay.failure = "peer_reset" if relay.channel_opened else "preconnection_reset"
                 relay.close()
             except (OSError, ProtocolError) as error:
                 if not relay.failure:
-                    failure = relay.desktop.opening_failure if relay.desktop else ""
-                    relay.failure = failure or ("peer_protocol" if isinstance(error, ProtocolError) else "peer_io")
+                    relay.failure = "relay_protocol" if isinstance(error, ProtocolError) else "relay_io"
                 relay.close()
-            if relay.desktop:
-                for control, count in (relay.desktop.opening_controls - opening_controls).items():
-                    self.events["forward_opening_" + control] += count
             if not was_connected and relay.connected:
                 self.events["forward_transport_connected"] += 1
             if relay.closed:
                 if relay.failure:
                     self.events["forward_failure_" + relay.failure] += 1
-                self.events["forward_peer_ended" if relay.channel else "forward_route_failed"] += 1
+                self.events["forward_peer_ended" if relay.channel_opened else "forward_route_failed"] += 1
                 del self.relays[name]
 
     def pump(self):
@@ -196,7 +199,7 @@ class SdkReceiverBackend:
             if self.direct is not None:
                 self.direct.close()
             for relay in self.relays.values():
-                relay.close()
+                relay.close(notify=True)
             self.relays.clear()
 
     def close(self):

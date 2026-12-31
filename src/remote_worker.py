@@ -73,7 +73,7 @@ class Worker:
         if action == "shutdown":
             self.shutdown = True
         if action in ("shutdown", "reload", "disconnect"):
-            self.receiver.stop()
+            self.receiver.stop(terminal=action == "disconnect")
         if action == "clear_history":
             self.receiver.clear_history()
         return action
@@ -143,6 +143,7 @@ class Worker:
             self.stage = "cloud-availability"
             client.set_receiver_ready(True)
             self.stage = "online"
+            self.last_failure = ""
             self.publish("ready")
             last_heartbeat = time.monotonic()
             was_active = False
@@ -157,7 +158,7 @@ class Worker:
                 self.sdk.pump()
                 self.stage = "online"
                 if self.receiver.active and not self.sdk.request_pending:
-                    self.receiver.stop(record=was_active)
+                    self.receiver.stop(record=was_active, terminal=was_active)
                     action = "ended"
                 if action or was_active != self.sdk.active or events_before != self.sdk.events.total():
                     self.publish("active" if self.sdk.active else "connecting" if self.sdk.request_pending else "ready")
@@ -188,7 +189,7 @@ class Worker:
                         continue
                     if str(command.get("command")) in START_COMMANDS:
                         self.cloud_events["desktop_command"] += 1
-                    elif str(command.get("command")) in STOP_COMMANDS and self.sdk.request_pending:
+                    elif str(command.get("command")) in STOP_COMMANDS:
                         self.cloud_events["desktop_stop_command"] += 1
                     reply = self.receiver.command(command, message_id)
                     if str(command.get("command")) in START_COMMANDS:
@@ -258,10 +259,9 @@ def main():
     if args.check:
         CloudConfig.from_official_package(Path(__file__).resolve().parents[1])
         print(compact_json({"configuration": True, "receiver_ready": False,
-                            "pending_live_validation": ["official phone relay and desktop binding",
-                                                        "Portal consent, desktop video and input"],
-                            "missing": ["live transport migration", "full desktop codec negotiation",
-                                        "ORTC business signaling"],
+                            "pending_live_validation": ["sustained desktop video and input",
+                                                        "phone-initiated disconnect", "transport fallback"],
+                            "missing": ["full desktop codec negotiation", "ORTC business signaling"],
                             "available_protocols": ["oray-v3", "oray-v3-handshake", "oray-legacy-reliable",
                                                     "private-kcp-20", "sdk-business-20", "sdk-udp-registration",
                                                     "sdk-register-and-route", "sdk-desktop-plugin-handshake",

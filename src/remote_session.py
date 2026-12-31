@@ -49,6 +49,8 @@ class ReceiverSession:
     request_id: str = ""
     started_at: float = 0.0
     _recent: dict = field(default_factory=dict, repr=False)
+    _stopped_owner: str = field(default="", repr=False)
+    _stopped_at: float = field(default=0.0, repr=False)
 
     @property
     def ready(self):
@@ -68,10 +70,13 @@ class ReceiverSession:
         if self.history_path:
             private_json(self.history_path, [])
 
-    def stop(self, *, record=True):
+    def stop(self, *, record=True, terminal=False):
         try:
             self.backend.stop()
         finally:
+            if self.active and terminal:
+                self._stopped_owner = self.owner
+                self._stopped_at = time.monotonic()
             peer_name, started_at = self.peer_name, self.started_at
             record_disconnect = self.active and record and self.history_path is not None
             if self.request_id in self._recent:
@@ -140,17 +145,21 @@ class ReceiverSession:
                 self.stop(record=False)
                 return response("500", "Remote control session failed")
             self.owner, self.peer_name = owner, str(peer.get("deviceName") or "手机")[:128]
+            self._stopped_owner = ""
             self.request_id, self.started_at, self.active = message_id, time.time(), True
             return success
         if action in STOP_COMMANDS:
-            self.stop()
+            self.stop(terminal=True)
             return response()
         if action == "1003":
             if self.active and isinstance(body.get("deviceName"), str):
                 self.peer_name = body["deviceName"][:128]
             return response()
         if action == "2050":
-            return response(body={"isActiveDisconnect": False})
+            stopped = bool(not self.active and self._stopped_owner
+                           and (not owner or owner == self._stopped_owner)
+                           and time.monotonic() - self._stopped_at < 60)
+            return response(body={"isActiveDisconnect": stopped})
         if action == "PROB":
             return response(body={"isActive": self.active})
         return response("404", "command not found")
