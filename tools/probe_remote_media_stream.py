@@ -14,9 +14,13 @@ import sys
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "src"))
 from remote_media_protocol import FrameFeedback, ImageFrame, VpxH264AccessUnit
-from remote_protocol import DesktopStream, KcpStream, OrayPacket, TransportCrypto
-from remote_sdk_protocol import SdkPeerPacket, SdkPeerStream, SdkSessionData, SdkStream
-from remote_sdk_session import DesktopSdkSession
+from remote_oray_handshake import OrayHandshake
+from remote_protocol import DesktopMessage, DesktopStream, OrayPacket
+from remote_sdk_client import SdkClientRegistration
+from remote_sdk_handshake import PLUGIN_READY, PluginConnectResult, plugin_confirmation, validate_plugin_confirmation
+from remote_sdk_host import SdkDesktopHost
+from remote_sdk_protocol import (SESSION_DATA, ClientListenState, ClientRegisterRequest, SdkMessage,
+                                 SdkPeerHello, SdkPeerPacket, SdkPeerStream, SdkSessionData, SdkStream)
 from remote_sdk_transport import SdkPeerReceiver
 
 import gi
@@ -107,23 +111,42 @@ def decode_frames(frames, original, *, geometry=(160, 120), require_distinct=Tru
 def probe():
     Gst.init(None)
     frames = synthetic_frames()
-    sender, receiver = KcpStream(mtu=300, stream_mode=True), KcpStream(mtu=300, stream_mode=True)
-    key = bytes(range(32))
-    crypto = TransportCrypto.oppo_17_100_15(key, 2)
+    host = OrayHandshake(15152, 15671, initiator=False, enable_chacha=True)
+    phone = OrayHandshake(15671, 15152, initiator=True, enable_chacha=True)
+    request_wire = phone.start()
+    reply_wire = host.feed(request_wire)
+    ack_wire = phone.feed(reply_wire)
+    assert host.feed(ack_wire) is None
+    packets = [OrayPacket.decode(wire) for wire in (request_wire, reply_wire, ack_wire)]
+    assert [(packet.kind, len(packet.body), packet.extension) for packet in packets] == [
+        (4, 284, bytes.fromhex("026b8000")), (0xFB, 411, bytes.fromhex("026b8000")),
+        (6, 137, bytes.fromhex("006b8000")),
+    ]
+    sender, receiver = host.channel(mtu=300), phone.channel(mtu=300)
     capture = SyntheticCapture(frames)
-    session = DesktopSdkSession(capture, sender.send)
+    control_frames = []
+    registration = SdkClientRegistration(control_frames.append)
+    address = "PHSRC://fixture.invalid:4118"
+    registration.start({"sdk": {"login_addr": address, "oppo_session": "fixture-session"}},
+                       established=True, listen_address="192.0.2.7", listen_port=15152)
+    request = ClientRegisterRequest.decode(SdkMessage.decode(control_frames[0]))
+    assert request.listen_port == 15152
+    registration.feed(SdkMessage(0x060002, bytes(24), attribute=0x1040).encode())
+    grant = registration.issue("fixture-phone", (0,), authorized=True, address=address,
+                               license="fixture-business-license")
+    assert ClientListenState.decode(SdkMessage.decode(control_frames[1])).listening
+    session = SdkDesktopHost(registration.registry, "fixture-connection", capture, sender.send,
+                             established=True)
     stream, delivered, message_types = DesktopStream(), [], []
     peer, sdk = SdkPeerStream(), SdkStream()
     peer_receiver = SdkPeerReceiver(lambda packet: receiver.send(packet.stream_frame()))
     randomizer = random.Random(27)
-    dropped, datagrams, received_count = 0, 0, 0
-    session.start(authorized=True, stream_id=7)
+    dropped = datagrams = received_count = keepalive_replies = 0
+    confirmed = connect_reply = media_sent = feedback_sent = False
+    receiver.send(SdkPeerHello(grant["session"].encode("ascii")).stream_frame())
     try:
-        for _ in frames:
-            assert session.pump()
-        for now in range(0, 10000, 20):
-            for origin, target, source, destination in ((sender, receiver, 15152, 15671),
-                                                       (receiver, sender, 15671, 15152)):
+        for now in range(0, 20000, 20):
+            for origin, target in ((sender, receiver), (receiver, sender)):
                 packets = origin.flush(now)
                 randomizer.shuffle(packets)
                 for packet in packets:
@@ -131,57 +154,67 @@ def probe():
                     if randomizer.random() < .2:
                         dropped += 1
                         continue
-                    wire = OrayPacket(0x0D, source, destination, crypto.encrypt(packet)).encode()
-                    target.input(crypto.decrypt(OrayPacket.decode(wire).content), now)
+                    target.feed(packet, now)
             while (data := receiver.receive()) is not None:
                 for packet in peer.feed(data):
+                    if packet.command == 4:
+                        assert packet.body == bytes(range(16)) and packet.opaque_flags == 0x73
+                        keepalive_replies += 1
                     for body in peer_receiver.accept(packet):
                         for business in sdk.feed(body):
                             assert business.reserved_prefix == 0
-                            for message in stream.feed(SdkSessionData.decode(business).data):
+                            if business.kind == PLUGIN_READY:
+                                validate_plugin_confirmation(business)
+                                assert connect_reply and not confirmed
+                                confirmed = True
+                                continue
+                            assert business.kind == SESSION_DATA
+                            payload = SdkSessionData.decode(business).data
+                            if not connect_reply:
+                                result = PluginConnectResult.decode(DesktopMessage.decode(payload))
+                                assert result.status == 1 and not session.active
+                                receiver.send(SdkPeerPacket(0, 0, plugin_confirmation().encode(), 1).stream_frame())
+                                connect_reply = True
+                                continue
+                            assert confirmed
+                            for message in stream.feed(payload):
                                 message_types.append(message.type_label)
                                 if message.group == 1 and message.kind == 10:
                                     delivered.append(VpxH264AccessUnit.decode(ImageFrame.decode(message).payload))
             while (feedback := sender.receive()) is not None:
                 received_count += session.feed_reliable(feedback)
-            if len(delivered) == 3 and not sender._sent:
+            if session.active and not media_sent:
+                for _ in frames:
+                    assert session.pump()
+                media_sent = True
+            if len(delivered) == 3 and not feedback_sent:
+                for frame in delivered:
+                    feedback = SdkSessionData(FrameFeedback(frame.frame_id).message().encode()).message()
+                    receiver.send(SdkPeerPacket(0, 0, feedback.encode(), frame.frame_id + 2).stream_frame())
+                receiver.send(SdkPeerPacket(0x73, 3, bytes(range(16))).stream_frame())
+                feedback_sent = True
+            if received_count == 3 and not session.pending and keepalive_replies == 1 and peer_receiver.last_acknowledgement == 4:
                 break
         assert [frame.frame_id for frame in delivered] == [0, 1, 2]
         assert message_types == ["01 0c", "01 0a", "01 0f", "01 0a", "01 0f", "01 0a", "01 0f"]
         hashes = decode_frames(delivered, frames)
-        for frame in delivered:
-            feedback = SdkSessionData(FrameFeedback(frame.frame_id).message().encode()).message()
-            receiver.send(SdkPeerPacket(0, 0, feedback.encode(), frame.frame_id + 1).stream_frame())
-        receiver.send(SdkPeerPacket(0x73, 3, bytes(range(16))).stream_frame())
-        keepalive_replies = 0
-        for now in range(10000, 20000, 20):
-            for origin, target in ((sender, receiver), (receiver, sender)):
-                for packet in origin.flush(now):
-                    target.input(packet, now)
-            while (feedback := sender.receive()) is not None:
-                received_count += session.feed_reliable(feedback)
-            while (control := receiver.receive()) is not None:
-                for packet in peer.feed(control):
-                    assert not peer_receiver.accept(packet)
-                    if packet.command == 4:
-                        assert packet.body == bytes(range(16)) and packet.opaque_flags == 0x73
-                        keepalive_replies += 1
-            if (received_count == 3 and not receiver._sent
-                    and peer_receiver.last_acknowledgement == 3 and keepalive_replies == 1):
-                break
-        assert received_count == 3 and not session.media.pending
-        assert peer_receiver.last_acknowledgement == 3 and keepalive_replies == 1
+        assert received_count == 3 and not session.media.pending and not session.pending
+        assert peer_receiver.last_acknowledgement == 4 and keepalive_replies == 1
         return {"success": True, "encoded_frames": 3, "decoded_frames": len(hashes),
                 "frame_feedback_received": received_count, "message_types": message_types,
                 "transport": "in-memory Oray/KCP byte stream with loss and reordering",
                 "sdk_peer_and_session_framing": True,
+                "sdk_registration_and_business_grant": True, "sdk_plugin_confirmation": confirmed,
+                "oray_v3_handshake": True,
                 "sdk_peer_acknowledgements": True, "sdk_peer_keepalive_replies": keepalive_replies,
                 "transport_datagrams": datagrams, "dropped_datagrams": dropped,
                 "decoder": "GStreamer libav", "portal_requests": 0, "desktop_input_events": 0,
                 "official_phone_test": False}
     finally:
         session.close()
+        registration.close()
         assert capture.closed
+        assert not ClientListenState.decode(SdkMessage.decode(control_frames[-1])).listening
 
 
 def main():

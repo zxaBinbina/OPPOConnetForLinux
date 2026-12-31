@@ -16,6 +16,7 @@ SDK_HEADER = struct.Struct("<IHHIII")
 MAIN_SERVER_REGISTER = 0x060001
 MAIN_SERVER_REGISTER_RESULT = 0x060002
 CLIENT_REGISTER_RESULT = 0x060002
+CLIENT_LISTEN_STATE = 0x060012
 FORWARD_SERVER_HINT = 0xF01000
 PEER_CONNECT_REQUEST = 0x030011
 P2P_COMMAND = 0x030020
@@ -242,17 +243,17 @@ class ClientBootstrap:
 
 @dataclass(frozen=True)
 class ClientRegisterRequest:
-    server_ip: ipaddress.IPv4Address = field(repr=False)
-    server_port: int
-    local_udp_port: int
+    listen_address: ipaddress.IPv4Address = field(repr=False)
+    listen_port: int
+    sdk_build: int
     license: str = field(repr=False)
     extra_fields: bytes = field(default=b"", repr=False)
 
     def message(self) -> SdkMessage:
-        if (not isinstance(self.server_ip, ipaddress.IPv4Address) or not isinstance(self.license, str)
+        if (not isinstance(self.listen_address, ipaddress.IPv4Address) or not isinstance(self.license, str)
                 or not self.license or "\0" in self.license or not isinstance(self.extra_fields, bytes)
-                or any(type(port) is not int or not 1 <= port <= 65535 for port in
-                       (self.server_port, self.local_udp_port))):
+                or type(self.listen_port) is not int or not 1 <= self.listen_port <= 65535
+                or type(self.sdk_build) is not int or not 0 <= self.sdk_build <= 65535):
             raise ProtocolError("invalid SDK client register parameters")
         try:
             license = self.license.encode("utf-8")
@@ -260,7 +261,7 @@ class ClientRegisterRequest:
             raise ProtocolError("invalid SDK client register encoding") from None
         if len(license) > 66048:
             raise ProtocolError("SDK client license limit exceeded")
-        body = struct.pack("<4sHHI", self.server_ip.packed, self.server_port, self.local_udp_port, len(license))
+        body = struct.pack("<4sHHI", self.listen_address.packed, self.listen_port, self.sdk_build, len(license))
         message = SdkMessage(MAIN_SERVER_REGISTER, body + license + b"\0" + self.extra_fields, attribute=0x1040)
         message.encode()
         return message
@@ -269,7 +270,7 @@ class ClientRegisterRequest:
     def decode(cls, message: SdkMessage) -> ClientRegisterRequest:
         if message.kind != MAIN_SERVER_REGISTER or len(message.body) < 13:
             raise ProtocolError("invalid SDK client register message")
-        address, port, local_port, length = struct.unpack_from("<4sHHI", message.body)
+        address, port, build, length = struct.unpack_from("<4sHHI", message.body)
         end = 12 + length
         if end >= len(message.body) or message.body[end] != 0:
             raise ProtocolError("invalid SDK client register license length")
@@ -277,7 +278,7 @@ class ClientRegisterRequest:
             license = message.body[12:end].decode("utf-8")
         except UnicodeDecodeError:
             raise ProtocolError("invalid SDK client register encoding") from None
-        request = cls(ipaddress.IPv4Address(address), port, local_port, license, message.body[end + 1:])
+        request = cls(ipaddress.IPv4Address(address), port, build, license, message.body[end + 1:])
         request.message()
         return request
 
@@ -299,6 +300,23 @@ class ClientRegisterResult:
     def public_port(self) -> int:
         return struct.unpack_from("<H", self.body, 8)[0]
 
+    @property
+    def server_address(self) -> str:
+        if len(self.body) <= 24:
+            return ""
+        length = struct.unpack_from("<H", self.body, 16)[0]
+        try:
+            return self.body[20:20 + length].decode("utf-8")
+        except UnicodeDecodeError:
+            raise ProtocolError("invalid SDK client address encoding") from None
+
+    @property
+    def extra_fields(self) -> bytes:
+        if len(self.body) <= 24:
+            return b""
+        length = struct.unpack_from("<H", self.body, 16)[0]
+        return self.body[24 + length:]
+
     @classmethod
     def decode(cls, message: SdkMessage) -> ClientRegisterResult:
         if message.kind != CLIENT_REGISTER_RESULT or len(message.body) < 16:
@@ -307,4 +325,27 @@ class ClientRegisterResult:
             length = struct.unpack_from("<H", message.body, 16)[0]
             if length > len(message.body) - 24:
                 raise ProtocolError("invalid SDK client address length")
-        return cls(message.body)
+        result = cls(message.body)
+        if "\0" in result.server_address:
+            raise ProtocolError("invalid SDK client address")
+        return result
+
+
+@dataclass(frozen=True)
+class ClientListenState:
+    """060012 notification at native listener creation/removal, not a heartbeat."""
+    listening: bool
+
+    def message(self) -> SdkMessage:
+        if type(self.listening) is not bool:
+            raise ProtocolError("invalid SDK client listen state")
+        return SdkMessage(CLIENT_LISTEN_STATE, struct.pack("<II", self.listening, 0), attribute=0x1040)
+
+    @classmethod
+    def decode(cls, message: SdkMessage) -> ClientListenState:
+        if message.kind != CLIENT_LISTEN_STATE or len(message.body) != 8:
+            raise ProtocolError("invalid SDK client listen state")
+        listening, reserved = struct.unpack("<II", message.body)
+        if listening not in (0, 1) or reserved != 0:
+            raise ProtocolError("unsupported SDK client listen state")
+        return cls(bool(listening))

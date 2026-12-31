@@ -76,8 +76,8 @@ class SdkWireTests(unittest.TestCase):
         body = bytes.fromhex("c6336407303b409c03000000e4b8ad00") + b"host=fixture.invalid;"
         raw = struct.pack("<IHHIII", 0, 0x1040, 0, 20 + len(body), 0x060001, 0) + body
         request = ClientRegisterRequest.decode(SdkMessage.decode(raw))
-        self.assertEqual(request.server_ip, ipaddress.IPv4Address("198.51.100.7"))
-        self.assertEqual((request.server_port, request.local_udp_port), (15152, 40000))
+        self.assertEqual(request.listen_address, ipaddress.IPv4Address("198.51.100.7"))
+        self.assertEqual((request.listen_port, request.sdk_build), (15152, 40000))
         self.assertEqual(request.license, "中")
         self.assertEqual(request.extra_fields, b"host=fixture.invalid;")
         self.assertEqual(request.message().encode(), raw)
@@ -92,7 +92,7 @@ class SdkWireTests(unittest.TestCase):
             ClientRegisterRequest.decode(SdkMessage(0x060001, bytes(bad_length)))
         for port in (0, 65536):
             with self.assertRaises(ProtocolError):
-                ClientRegisterRequest(request.server_ip, port, 40000, "license").message()
+                ClientRegisterRequest(request.listen_address, port, 40000, "license").message()
 
     def test_registration_result_preserves_status_without_authorizing_a_peer(self):
         body = bytes.fromhex("00000000c6336407303b0000010000000000000000000000")

@@ -501,13 +501,19 @@ def image_info(width: int, height: int, *, display_params=(0, 0, 0), bpp=32) -> 
     return DesktopMessage(0x01, 0x0C, struct.pack("<HHIIIB3x", width, height, *display_params, bpp))
 
 
-def rtun_probe(address: str, port: int) -> bytes:
+def rtun_probe(address: str, port: int, *, public_address: str | None = None, public_port: int = 0) -> bytes:
     """The captured 116-byte RTUN IPv4 branch (network IP / LE port)."""
     import ipaddress
-    if not 1 <= port <= 65535:
+    if (type(port) is not int or not 1 <= port <= 65535
+            or type(public_port) is not int or not 0 <= public_port <= 65535
+            or (public_address is None) != (public_port == 0)):
         raise ProtocolError("invalid RTUN port")
     data = bytearray(116)
     data[:20] = b"rtunoray.remote.p2p\0"
-    data[20:24] = ipaddress.IPv4Address(address).packed
-    struct.pack_into("<H", data, 24, port)
+    try:
+        struct.pack_into("<4sH", data, 20, ipaddress.IPv4Address(address).packed, port)
+        if public_address is not None:
+            struct.pack_into("<4sH", data, 28, ipaddress.IPv4Address(public_address).packed, public_port)
+    except ValueError:
+        raise ProtocolError("invalid RTUN IPv4 address") from None
     return bytes(data)

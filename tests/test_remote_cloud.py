@@ -141,6 +141,7 @@ class SessionTests(unittest.TestCase):
 
         def start(self, registration, command, event):
             self.started.append(event)
+            return {"session": "synthetic-session", "license": "synthetic-license"}
 
         def stop(self):
             self.stopped += 1
@@ -161,13 +162,19 @@ class SessionTests(unittest.TestCase):
             path = Path(temporary) / "history.json"
             session = ReceiverSession(backend, path, enabled=True, remote_id="pc")
             request = self.request()
-            self.assertEqual(session.command(request, "1")["clientCode"], "200")
-            self.assertEqual(session.command(request, "1")["clientCode"], "200")
+            reply = session.command(request, "1")
+            self.assertEqual(reply["clientCode"], "200")
+            self.assertEqual(json.loads(reply["body"]),
+                             {"session": "synthetic-session", "license": "synthetic-license"})
+            self.assertEqual(session.command(request, "1"), reply)
             self.assertEqual(backend.started, [5])
             self.assertEqual(session.command(self.request(owner="phone-b"), "2")["clientCode"], "500")
             self.assertTrue(session.active)
             self.assertEqual(session.command(self.request("1002"), "3")["clientCode"], "200")
             self.assertFalse(session.active)
+            ended = session.command(request, "1")
+            self.assertEqual(ended["clientCode"], "409")
+            self.assertEqual(json.loads(ended["body"]), {})
             self.assertEqual(len(session.history()), 1)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             session.clear_history()

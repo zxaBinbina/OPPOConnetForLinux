@@ -19,14 +19,15 @@ class ProtocolGap(ProtocolError):
 
 
 class SdkSessionBoundary:
-    """Explicit boundary for the still-unrecovered SDK login/multiplexer.
+    """Production boundary until the Oray and relay connections are supported.
 
     Cloud SDK bootstrap is not an Oray UDP peer credential. Until a validated
     SDK adapter exists, this boundary opens no network port and grants no input.
     """
     ready = False
-    missing = ("SDK client login and peer/session authorization", "SDK desktop business channel binding",
-               "desktop codec negotiation", "ORTC business signaling")
+    missing = ("Oray control and peer connection lifecycle", "TLS relay and route migration",
+               "live SDK session authorization and binding", "desktop codec negotiation",
+               "ORTC business signaling")
 
     def start(self, registration: dict, command: dict, event: int):
         raise ProtocolGap("SDKSessionProfileNotRecovered")
@@ -71,15 +72,21 @@ class ReceiverSession:
         try:
             self.backend.stop()
         finally:
-            if self.active and record and self.history_path:
-                history = self.history()
-                history.append({"device_name": self.peer_name,
-                                "connected_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.started_at)),
-                                "disconnected_at": time.strftime("%Y-%m-%d %H:%M:%S")})
-                private_json(self.history_path, history[-100:])
+            peer_name, started_at = self.peer_name, self.started_at
+            record_disconnect = self.active and record and self.history_path is not None
+            if self.request_id in self._recent:
+                timestamp, command, _ = self._recent[self.request_id]
+                self._recent[self.request_id] = (timestamp, command, response_message(
+                    self.request_id, self.remote_id, code="409", message="Remote session ended"))
             self.active = False
             self.owner = self.peer_name = self.request_id = ""
             self.started_at = 0
+            if record_disconnect:
+                history = self.history()
+                history.append({"device_name": peer_name,
+                                "connected_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started_at)),
+                                "disconnected_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+                private_json(self.history_path, history[-100:])
 
     def command(self, command: dict, message_id: str) -> dict:
         if not isinstance(command, dict) or not isinstance(message_id, str) or len(message_id) > 256:
@@ -122,15 +129,19 @@ class ReceiverSession:
             if not owner:
                 return response("401", "missing controlling device ID")
             try:
-                self.backend.start(self.registration, command, START_COMMANDS[action])
+                result = self.backend.start(self.registration, command, START_COMMANDS[action])
+                if result is not None and not isinstance(result, dict):
+                    raise ProtocolError("invalid SDK session response")
+                success = response(body=result)
             except ProtocolGap:
+                self.stop(record=False)
                 return response("80009", "Remote control service unavailable")
             except Exception:
                 self.stop(record=False)
                 return response("500", "Remote control session failed")
             self.owner, self.peer_name = owner, str(peer.get("deviceName") or "手机")[:128]
             self.request_id, self.started_at, self.active = message_id, time.time(), True
-            return response()
+            return success
         if action in STOP_COMMANDS:
             self.stop()
             return response()

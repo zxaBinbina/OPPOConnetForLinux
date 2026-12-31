@@ -200,7 +200,9 @@ def main():
         from remote_session import SdkSessionBoundary
         print(compact_json({"configuration": True, "receiver_ready": False,
                             "missing": list(SdkSessionBoundary.missing),
-                            "available_protocols": ["oray-v3", "private-kcp-20", "sdk-business-20",
+                            "available_protocols": ["oray-v3", "oray-v3-handshake", "oray-legacy-reliable",
+                                                    "private-kcp-20", "sdk-business-20", "sdk-udp-registration",
+                                                    "sdk-register-and-route", "sdk-desktop-plugin-handshake",
                                                     "desktop-h264-legacy", "desktop-vpx-h264",
                                                     "desktop-frame-feedback"],
                             "network_requests": 0}))
