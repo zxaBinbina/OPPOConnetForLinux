@@ -33,6 +33,7 @@ class SdkUdpControl:
         self.attempts, self.deadline = 0, 0
         self.last_received = self.next_probe = None
         self.closed = False
+        self.failure = ""
 
     def start(self, registration, now):
         if self.closed or self.registration is not None or self.channel is not None:
@@ -57,6 +58,7 @@ class SdkUdpControl:
         try:
             self.sock.sendto(wire, self.peer)
         except OSError:
+            self.failure = "socket_write"
             self.close()
             raise
 
@@ -70,6 +72,7 @@ class SdkUdpControl:
             if self.channel is not None:
                 self.client.check()
                 if now - self.last_received >= 30000:
+                    self.failure = "peer_timeout"
                     raise ProtocolError("SDK UDP control peer timed out")
                 if now >= self.next_probe:
                     self._write(self.channel.control(7))
@@ -78,9 +81,12 @@ class SdkUdpControl:
                     self._write(wire)
             elif now >= self.deadline:
                 if self.attempts >= 6:
+                    self.failure = "handshake_timeout"
                     raise ProtocolError("SDK UDP control handshake timed out")
                 self._send_handshake(self.handshake.retry(), now)
         except Exception:
+            if not self.failure:
+                self.failure = "registration" if not self.client.registered else "reliable_delivery"
             self.close()
             raise
 
@@ -111,6 +117,7 @@ class SdkUdpControl:
         if (packet.source == self.peer[1] and packet.destination == self.local_port and packet.mode == 2
                 and packet.kind in (5, 7, 0xF8, 0xFA) and not packet.body):
             if packet.kind in (5, 0xFA):
+                self.failure = "peer_closed"
                 if packet.kind == 5:
                     self._write(self.channel.control(0xFA))
                 self.close()

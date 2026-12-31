@@ -95,5 +95,14 @@ def advertise_sdk_endpoints(addresses, route_number, *, unreliable=False):
     endpoints = parse_sdk_endpoints(addresses)
     if type(route_number) is not int or not 1 <= route_number <= 0xFFFFFFFF:
         raise ProtocolError("SDK registration did not supply a route number")
-    routes = "".join(f"{endpoint.address()}/{route_number}/;" for endpoint in endpoints)
-    return routes + "UsingMultiChannel://MP;" + ("UR://;" if unreliable else "")
+    routes = []
+    for endpoint in endpoints:
+        try:
+            ipaddress.ip_address(endpoint.host)
+        except ValueError:
+            # 0x18015c1f0 prefixes the DNS hostname with the assigned route
+            # number. Literal addresses carry it after the authority.
+            routes.append(f"{endpoint.scheme}://{route_number}.{endpoint.host}:{endpoint.port}/;")
+        else:
+            routes.append(f"{endpoint.address()}/{route_number}/;")
+    return "".join(routes) + "UsingMultiChannel://MP;" + ("UR://;" if unreliable else "")

@@ -1,11 +1,14 @@
 """Desktop connections admitted by a direct-route offer on the SDK control socket."""
 from dataclasses import dataclass
+from collections import Counter
 from secrets import token_hex
 import time
 
 from remote_oray_handshake import OrayHandshake
 from remote_protocol import OrayPacket, ProtocolError
 from remote_sdk_host import SdkDesktopHost
+
+RTUN_PREFIX = b"rtunoray.remote.p2p\0"
 
 
 @dataclass
@@ -40,7 +43,7 @@ class DirectPeer:
             elif self.handshake.desktop_transport:
                 self.channel = self.handshake.channel()
                 self.desktop = SdkDesktopHost(self.registry, token_hex(16), self.capture_factory(), self.channel.send,
-                                              established=True, clock=self.clock)
+                                              established=True, clock=self.clock, allow_route_opening=True)
             else:
                 self.close()
             self.last_received = now
@@ -102,9 +105,10 @@ class DirectPeer:
 class SdkDirectPeers:
     """Bounded candidate set for one cloud request."""
 
-    def __init__(self, sock, registry, capture_factory, *, clock=time.monotonic):
+    def __init__(self, sock, registry, capture_factory, *, clock=time.monotonic, events=None):
         self.sock, self.registry, self.capture_factory, self.clock = sock, registry, capture_factory, clock
         self.offers, self.peers = {}, {}
+        self.events = events if events is not None else Counter()
 
     @property
     def authorized(self):
@@ -130,21 +134,42 @@ class SdkDirectPeers:
             return
         peer = self.peers.get(source)
         if peer is None:
-            if len(self.peers) >= 8 or not any(now < offer.expires and source in offer.destinations
-                                               for offer in self.offers.values()):
+            if len(self.peers) >= 8 or not self._offered_source(source, now):
+                self.events["direct_unmatched_source"] += 1
                 return
             packet = OrayPacket.decode(data)
             if packet.kind != 4:
                 return
             peer = DirectPeer(self.sock, source, self.registry, self.capture_factory, now, self.clock)
             self.peers[source] = peer
+            self.events["direct_peer_handshake"] += 1
         try:
+            had_desktop = peer.desktop is not None
+            had_binding = had_desktop and peer.desktop.binding is not None
+            opening_controls = peer.desktop.opening_controls.copy() if had_desktop else Counter()
             peer.feed(data, now)
+            if not had_desktop and peer.desktop is not None:
+                self.events["direct_peer_connected"] += 1
+            if not had_binding and peer.desktop is not None and peer.desktop.binding is not None:
+                self.events["direct_desktop_bound"] += 1
         except (OSError, ProtocolError):
             if peer.desktop is None or peer.desktop.closed:
+                if peer.desktop is not None and peer.desktop.opening_failure:
+                    self.events["direct_failure_" + peer.desktop.opening_failure] += 1
                 peer.close()
+                self.events["direct_peer_rejected"] += 1
+        if peer.desktop is not None:
+            for control, count in (peer.desktop.opening_controls - opening_controls).items():
+                self.events["direct_opening_" + control] += count
         if peer.closed:
             self.peers.pop(source, None)
+
+    def _offered_source(self, source, now):
+        return any(now < offer.expires and source in offer.destinations for offer in self.offers.values())
+
+    def observe_probe(self, data, source, now):
+        if len(data) == 116 and data.startswith(RTUN_PREFIX) and self._offered_source(source, now):
+            self.events["direct_probe_received"] += 1
 
     def tick(self, now):
         for key, offer in tuple(self.offers.items()):
@@ -159,6 +184,7 @@ class SdkDirectPeers:
                 peer.tick(now)
             except (OSError, ProtocolError):
                 peer.close(notify=True)
+                self.events["direct_peer_ended"] += 1
             if peer.closed:
                 del self.peers[source]
 

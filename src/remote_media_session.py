@@ -10,9 +10,9 @@ from remote_protocol import DesktopStream, ProtocolError, image_info
 class DesktopMediaSession:
     """One event-loop owner supplies an authenticated desktop business stream.
 
-    send receives complete wire buffers. Until the SDK adapter recovers peer and
-    session authorization, production ReceiverSession must not construct this
-    loop. Capture also checks Portal keyboard/pointer permission and a first AU.
+    send receives complete wire buffers. The SDK adapter supplies the bound
+    business after plugin confirmation. Capture requires Portal keyboard and
+    pointer permission and waits for the first H.264 access unit.
     """
 
     def __init__(self, capture, send, *, clock=time.monotonic, feedback_timeout=5, window=4,

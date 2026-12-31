@@ -3,11 +3,13 @@ import errno
 import ipaddress
 import socket
 import time
+from collections import Counter
 
 from remote_protocol import MAX_DATAGRAM, ProtocolError
 from remote_sdk_direct import SdkDirectPeers
 from remote_sdk_endpoints import parse_sdk_endpoints
 from remote_sdk_protocol import ClientBootstrap, FORWARD_SERVER_HINT, PEER_CONNECT_REQUEST
+from remote_sdk_relay import SdkRelayPeer, relay_request
 from remote_sdk_routes import ForwardServerHint, IPv4Route, PeerConnectOffer
 from remote_sdk_udp import SdkUdpControl
 from remote_session import ProtocolGap
@@ -18,6 +20,9 @@ class SdkReceiverBackend:
         self.capture_factory, self.clock = capture_factory, clock
         self.sock = self.control = self.direct = None
         self.request_pending = False
+        self.relays = {}
+        self.endpoints = ()
+        self.events = Counter()
 
     @property
     def ready(self):
@@ -27,9 +32,9 @@ class SdkReceiverBackend:
 
     @property
     def active(self):
-        return bool(self.direct and self.direct.active)
+        return bool((self.direct and self.direct.active) or any(relay.active for relay in self.relays.values()))
 
-    def open(self, registration):
+    def open(self, registration, *, lan_addresses=()):
         bootstrap = ClientBootstrap.from_registration(registration)
         endpoints = parse_sdk_endpoints(bootstrap.addresses)
         for endpoint in endpoints:
@@ -40,27 +45,36 @@ class SdkReceiverBackend:
                 peer = records[0][4]
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
                     route.connect(peer)
-                    local_address = route.getsockname()[0]
+                    control_address = route.getsockname()[0]
             except OSError:
                 continue
-            return self.open_socket(registration, peer, local_address)
+            local_address = control_address
+            if lan_addresses and control_address not in lan_addresses:
+                local_address = lan_addresses[0]
+            # A tunnel may carry server traffic while the phone sends its
+            # handshake to the physical LAN address on the same UDP port.
+            bind_address = "0.0.0.0" if local_address != control_address else local_address
+            return self.open_socket(registration, peer, local_address, bind_address=bind_address)
         raise ProtocolGap("no IPv4 SDK UDP control route available")
 
-    def open_socket(self, registration, peer, local_address):
+    def open_socket(self, registration, peer, local_address, *, bind_address=None):
         if self.sock is not None:
             raise ProtocolError("SDK receiver is already open")
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
+            bind_address = bind_address or local_address
+            self.endpoints = parse_sdk_endpoints(ClientBootstrap.from_registration(registration).addresses)
             try:
-                self.sock.bind((local_address, 15152))
+                self.sock.bind((bind_address, 15152))
             except OSError as error:
                 if error.errno != errno.EADDRINUSE:
                     raise
-                self.sock.bind((local_address, 0))
+                self.sock.bind((bind_address, 0))
             self.sock.setblocking(False)
             self.control = SdkUdpControl(self.sock, peer, listen_address=local_address)
             self.control.start(registration, int(self.clock() * 1000))
-            self.direct = SdkDirectPeers(self.sock, self.control.client.registry, self.capture_factory, clock=self.clock)
+            self.direct = SdkDirectPeers(self.sock, self.control.client.registry, self.capture_factory,
+                                         clock=self.clock, events=self.events)
         except Exception:
             self.close()
             raise
@@ -71,6 +85,7 @@ class SdkReceiverBackend:
         owner = str(command["body"]["currentDevice"]["deviceId"])
         body = self.control.client.issue(owner, (0,), authorized=True, license="noLicense")
         self.request_pending = True
+        self.events["session_granted"] += 1
         return body
 
     def _control_message(self, message, now):
@@ -81,9 +96,62 @@ class SdkReceiverBackend:
             reply = self.direct.offer(PeerConnectOffer.decode(message), public=public, local=local, now=now)
             if reply is not None:
                 self.control.client.send(reply.encode())
+                self.events["direct_route_offer"] += 1
         elif message.kind == FORWARD_SERVER_HINT and self.request_pending:
-            accepted = ForwardServerHint.decode(message)
-            self.control.client.send(accepted.reply(connected=False).encode())
+            self._offer_relay(ForwardServerHint.decode(message))
+
+    def _offer_relay(self, hint):
+        relay_request(hint)
+        if hint.route_name in self.relays:
+            return
+        self.events["forward_route_offer"] += 1
+        # Match the certificate name and port to a cloud-offered TLS server.
+        endpoint = next((item for item in self.endpoints if item.transport == "tls"
+                         and item.address().partition("://")[2].lower().encode("ascii") == hint.primary.lower()), None)
+        if endpoint is None or not hint.tls or len(self.relays) >= 4 or not self.direct.authorized:
+            self.control.client.send(hint.reply(connected=False).encode())
+            self.events["forward_route_refused"] += 1
+            return
+        relay = SdkRelayPeer(hint, endpoint, self.control.client.registry, self.capture_factory, clock=self.clock)
+        self.relays[hint.route_name] = relay
+        # The control reply acknowledges scheduling the relay connector. The
+        # connector receives the PHSRC response asynchronously.
+        self.control.client.send(hint.reply(connected=True).encode())
+        self.events["forward_route_accepted"] += 1
+
+    def _pump_relays(self):
+        for name, relay in tuple(self.relays.items()):
+            was_connected = relay.connected
+            opening_controls = relay.desktop.opening_controls.copy() if relay.desktop else Counter()
+            try:
+                had_channel = relay.channel is not None
+                had_binding = relay.desktop is not None and relay.desktop.binding is not None
+                had_peer_request = relay.peer_request_received
+                relay.tick()
+                if not had_channel and relay.channel is not None:
+                    self.events["forward_route_established"] += 1
+                if not had_peer_request and relay.peer_request_received:
+                    self.events["forward_peer_request"] += 1
+                if not had_binding and relay.desktop is not None and relay.desktop.binding is not None:
+                    self.events["forward_desktop_bound"] += 1
+            except ConnectionResetError:
+                relay.failure = "peer_reset" if relay.channel else "preconnection_reset"
+                relay.close()
+            except (OSError, ProtocolError) as error:
+                if not relay.failure:
+                    failure = relay.desktop.opening_failure if relay.desktop else ""
+                    relay.failure = failure or ("peer_protocol" if isinstance(error, ProtocolError) else "peer_io")
+                relay.close()
+            if relay.desktop:
+                for control, count in (relay.desktop.opening_controls - opening_controls).items():
+                    self.events["forward_opening_" + control] += count
+            if not was_connected and relay.connected:
+                self.events["forward_transport_connected"] += 1
+            if relay.closed:
+                if relay.failure:
+                    self.events["forward_failure_" + relay.failure] += 1
+                self.events["forward_peer_ended" if relay.channel else "forward_route_failed"] += 1
+                del self.relays[name]
 
     def pump(self):
         if self.sock is None:
@@ -101,16 +169,22 @@ class SdkReceiverBackend:
                 except ProtocolError:
                     if self.control.closed:
                         raise
-            elif self.request_pending and data.startswith(b"oray"):
-                try:
-                    self.direct.feed(data, source, now)
-                except ProtocolError:
-                    pass
+            elif self.request_pending:
+                if data.startswith(b"oray"):
+                    try:
+                        self.direct.feed(data, source, now)
+                    except ProtocolError:
+                        pass
+                elif data.startswith(b"rtun"):
+                    self.direct.observe_probe(data, source, now)
         if self.control.closed:
             raise ProtocolError("SDK UDP control disconnected")
         self.control.tick(now)
         self.direct.tick(now)
+        self._pump_relays()
         if self.request_pending and not self.direct.authorized:
+            if not self.active and not any(binding.revoked for binding in self.control.client.registry.bindings):
+                self.events["session_open_timeout"] += 1
             self.stop()
 
     def stop(self):
@@ -121,6 +195,9 @@ class SdkReceiverBackend:
         finally:
             if self.direct is not None:
                 self.direct.close()
+            for relay in self.relays.values():
+                relay.close()
+            self.relays.clear()
 
     def close(self):
         try:

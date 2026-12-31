@@ -35,6 +35,7 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(set(body), {"address", "license", "session", "soundSession", "filetransSession", "datatransSession"})
         self.assertEqual(len(set(binding.name for binding in bindings)), 4)
         for binding in bindings:
+            self.assertTrue(binding.name.isalnum())
             self.assertEqual(len(base64.b64decode(binding.name)), 24)
             self.assertNotIn(binding.name.decode(), repr(binding))
             self.assertNotIn("phone-a", repr(binding))

@@ -15,6 +15,13 @@ from remote_sdk_protocol import SdkPeerHello
 
 BUSINESS_TYPES = {0: ("desktop", "session"), 13: ("sound_v2", "soundSession"),
                   7: ("filetrans", "filetransSession"), 4: ("datatrans", "datatransSession")}
+EMPTY_ROUTE_NAME = b"mynameisemptysession".ljust(32, b"\0")
+
+
+class SdkOpeningError(ProtocolError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
 
 
 def validate_session_name(name):
@@ -67,7 +74,9 @@ class SdkBusinessRegistry:
         names, bindings = set(), []
         deadline = self.clock() + self.timeout
         for index, kind in enumerate(session_types):
-            name = validate_session_name(base64.b64encode(self.random_bytes(24)))
+            # Names are also sent in native route and query strings. Use a
+            # subset of Base64 that survives those parsers byte for byte.
+            name = validate_session_name(base64.b32encode(self.random_bytes(20)))
             if name in names:
                 raise ProtocolError("duplicate generated SDK business name")
             names.add(name)
@@ -79,18 +88,23 @@ class SdkBusinessRegistry:
         if (not isinstance(hello, SdkPeerHello) or not isinstance(connection, str)
                 or not connection or len(connection) > 256 or "\0" in connection):
             raise ProtocolError("SDK business opening required")
-        name = validate_session_name(hello.body)
+        if hello.body == EMPTY_ROUTE_NAME:
+            raise SdkOpeningError("peer_route_opening", "SDK route opening has no desktop business name")
+        try:
+            name = validate_session_name(hello.body)
+        except ProtocolError as error:
+            raise SdkOpeningError("peer_business_name_format", str(error)) from None
         binding = next((binding for binding in self.bindings
                         if not binding.revoked and secrets.compare_digest(binding.name, name)), None)
         if binding is None:
-            raise ProtocolError("unissued or revoked SDK business name")
+            raise SdkOpeningError("peer_business_name_mismatch", "unissued or revoked SDK business name")
         if session_type is not None and binding.session_type != session_type:
             raise ProtocolError("SDK opening belongs to another plugin")
         if binding.connection is None and self.clock() >= binding.deadline:
             binding.revoke()
             raise ProtocolError("SDK business opening timed out")
         if binding.connection is not None and binding.connection != connection:
-            raise ProtocolError("SDK business already bound to another connection")
+            raise SdkOpeningError("peer_business_already_bound", "SDK business already bound to another connection")
         if any(other.connection == connection and other is not binding and not other.revoked
                for other in self.bindings):
             raise ProtocolError("SDK connection already bound to another business")

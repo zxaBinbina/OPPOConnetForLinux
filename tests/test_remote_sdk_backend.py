@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from remote_capture import NativeDesktopCapture
@@ -15,14 +16,49 @@ from remote_media_protocol import FrameFeedback
 from remote_oray_handshake import OrayHandshake
 from remote_protocol import DesktopMessage
 from remote_sdk_backend import SdkReceiverBackend
+from remote_sdk_endpoints import advertise_sdk_endpoints, parse_sdk_endpoints
 from remote_sdk_handshake import PLUGIN_READY, plugin_confirmation
 from remote_sdk_protocol import (SdkMessage, SdkPeerHello, SdkPeerPacket, SdkPeerStream,
                                  SdkSessionData, ClientRegisterRequest)
+from remote_sdk_routes import ForwardServerHint
 from remote_session import ReceiverSession
 from test_remote_capture import FixturePaths
 
 
 class BackendTests(unittest.TestCase):
+    def test_tunnel_control_route_still_advertises_the_lan_address(self):
+        backend = SdkReceiverBackend(Mock())
+        registration = {"sdk": {"login_addr": "PHSRC://fixture.example:4118", "oppo_session": "fixture"}}
+        peer = ("203.0.113.1", 4118)
+        with (patch("remote_sdk_backend.socket.getaddrinfo", return_value=[(None, None, None, None, peer)]),
+              patch("remote_sdk_backend.socket.socket") as route,
+              patch.object(backend, "open_socket") as open_socket):
+            route.return_value.__enter__.return_value.getsockname.return_value = ("198.18.0.1", 50000)
+            backend.open(registration, lan_addresses=("192.168.2.2",))
+        open_socket.assert_called_once_with(registration, peer, "192.168.2.2", bind_address="0.0.0.0")
+
+    def test_forward_offer_is_acknowledged_before_tls_response(self):
+        backend = SdkReceiverBackend(Mock())
+        backend.endpoints = parse_sdk_endpoints("PHSRC_HTTPS://fixture.example:443")
+        backend.direct = Mock(authorized=True)
+        backend.control = Mock()
+        hint = ForwardServerHint(b"fixture.example:443", b"12345", operator=b"forward2")
+        relay = Mock(connected=False, closed=False, desktop=None, channel=None, peer_request_received=False)
+        with patch("remote_sdk_backend.SdkRelayPeer", return_value=relay):
+            backend._offer_relay(hint)
+        backend.control.client.send.assert_called_once_with(hint.reply(connected=True).encode())
+        backend._pump_relays()
+        self.assertEqual(backend.events["forward_route_established"], 0)
+        relay.closed, relay.failure = True, "response_eof"
+        backend._pump_relays()
+        self.assertEqual(backend.events["forward_failure_response_eof"], 1)
+        self.assertFalse(backend.relays)
+        backend.control.client.send.assert_called_once()
+
+    def test_advertised_hostname_contains_assigned_route(self):
+        self.assertEqual(advertise_sdk_endpoints("PHSRC://pc.example:4118;PHSRC_HTTPS://pc.example:443", 42),
+                         "PHSRC://42.pc.example:4118/;PHSRC_HTTPS://42.pc.example:443/;UsingMultiChannel://MP;")
+
     def test_cloud_start_to_video_input_and_stop(self):
         with (tempfile.TemporaryDirectory() as directory,
               socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server,
@@ -88,6 +124,7 @@ class BackendTests(unittest.TestCase):
                 pass
             phone.sendto(dialing.feed(reply), host_address)
             peer = dialing.channel()
+            peer.send(SdkPeerPacket(0, 1, struct.pack("<I", 0)).stream_frame())
             peer.send(SdkPeerHello(grant["session"].encode("ascii")).stream_frame())
             packets = SdkPeerStream()
             captured, sequence, confirmed = [], 0, False
@@ -134,6 +171,7 @@ class BackendTests(unittest.TestCase):
                 time.sleep(.005)
             self.assertTrue(confirmed)
             self.assertTrue(backend.active)
+            self.assertEqual(backend.events["direct_opening_counter"], 1)
             self.assertEqual(captured[:4], ["f2 02", "01 0c", "01 0a", "01 0f"])
 
             response = receiver.command({"command": "1002", "remoteDeviceId": "fixture-pc", "body": who}, "stop")

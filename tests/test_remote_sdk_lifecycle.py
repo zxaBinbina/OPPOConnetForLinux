@@ -38,13 +38,13 @@ class LifecycleTests(unittest.TestCase):
         return self.client.issue("phone-a", (0, 13), authorized=authorized,
                                  address=self.address, license="business-license")
 
-    def open_host(self):
+    def open_host(self, **settings):
         self.register(established=True)
         self.client.feed(self.register_result)
         grant = self.issue()
         return (SdkDesktopHost(self.client.registry, "connection-a", self.capture,
                                self.reliable.append, established=True, clock=self.clock,
-                               close_transport=lambda: self.closed.append("host")),
+                               close_transport=lambda: self.closed.append("host"), **settings),
                 SdkPeerHello(grant["session"].encode("ascii")))
 
     def test_registration_accepts_fragmented_result_and_revokes_on_failed_stop(self):
@@ -209,6 +209,31 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(host.active)
         with self.assertRaises(ProtocolError):
             self.client.registry.bind(hello, "connection-b")
+
+    def test_route_opening_requires_the_issued_desktop_name_before_confirmation(self):
+        host, hello = self.open_host(allow_route_opening=True)
+        other = SdkBusinessRegistry().issue("route", (0,), authorized=True)[0]
+        host.feed_reliable(SdkPeerHello(other.name).stream_frame())
+        self.assertTrue(host.route_opened)
+        self.assertIsNone(host.binding)
+        self.assertEqual(SdkPeerStream().feed(b"".join(self.reliable)), [SdkPeerPacket(0, 1, bytes(4))])
+
+        request = PluginConnectRequest.for_business(self.address, hello.body).message()
+        wire = SdkSessionData(request.encode()).message().encode()
+        host.feed_reliable(SdkPeerPacket(0, 0, wire, 1).stream_frame())
+        self.assertIsNotNone(host.binding)
+        self.assertEqual(self.capture.started, 0)
+        host.feed_reliable(SdkPeerPacket(0, 0, plugin_confirmation().encode(), 2).stream_frame())
+        self.assertTrue(host.active)
+
+    def test_route_opening_does_not_allow_confirmation_without_a_business_name(self):
+        host, _ = self.open_host(allow_route_opening=True)
+        other = SdkBusinessRegistry().issue("route", (0,), authorized=True)[0]
+        host.feed_reliable(SdkPeerHello(other.name).stream_frame())
+        with self.assertRaises(ProtocolError):
+            host.feed_reliable(SdkPeerPacket(0, 0, plugin_confirmation().encode(), 1).stream_frame())
+        self.assertIsNone(host.binding)
+        self.assertEqual(self.capture.started, 0)
 
     def test_unacknowledged_peer_reply_closes_active_host_and_releases_input(self):
         host, hello = self.open_host()
