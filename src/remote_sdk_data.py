@@ -20,16 +20,25 @@ def _screen_locked():
     return {b"b true": True, b"b false": False}.get(output)
 
 
-def desktop_status_reply(data, *, screen_locked=_screen_locked, allow_files=False):
+def desktop_status_reply(data, *, screen_locked=_screen_locked, allow_files=False, set_sound_mute=None):
     if len(data) > 8192:
         return None
     try:
         request = json.loads(data)
     except (UnicodeError, ValueError):
         return None
-    if not isinstance(request, dict) or request.get("dateTransEvent") != "3001":
+    if not isinstance(request, dict):
         return None
+    event = request.get("dateTransEvent")
     kind = request.get("dateTransType")
+    if event == "7001" and kind == "clientMute" and set_sound_mute is not None:
+        body = request.get("dateTransMsgBody")
+        mute = body.get("shouldMute") if isinstance(body, dict) else None
+        if type(mute) is int and mute in (0, 1):
+            set_sound_mute(bool(mute))
+        return None
+    if event != "3001":
+        return None
     response_fields = {}
     if kind == "systemVersion":
         event, result_type = "3002", kind

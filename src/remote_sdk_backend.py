@@ -29,11 +29,14 @@ class SdkReceiverBackend:
         self.events = Counter()
         self.file_receiver_factory = None
         self.sound_sender_factory = None
+        self.sound_sender = None
         if downloads is not None:
             self.file_receiver_factory = lambda: RemoteFileReceiver(downloads, allowed=lambda: self.active)
         if sound_capture_factory is not None:
-            self.sound_sender_factory = lambda: RemoteSoundSender(
-                allowed=lambda: self.active, capture=sound_capture_factory())
+            def new_sound_sender():
+                self.sound_sender = RemoteSoundSender(allowed=lambda: self.active, capture=sound_capture_factory())
+                return self.sound_sender
+            self.sound_sender_factory = new_sound_sender
 
     @property
     def ready(self):
@@ -46,7 +49,13 @@ class SdkReceiverBackend:
         return bool((self.direct and self.direct.active) or any(relay.active for relay in self.relays.values()))
 
     def _data_reply(self, data):
-        return desktop_status_reply(data, allow_files=self.file_receiver_factory is not None and self.active)
+        return desktop_status_reply(data, allow_files=self.file_receiver_factory is not None and self.active,
+                                    set_sound_mute=self._set_sound_mute)
+
+    def _set_sound_mute(self, mute):
+        if self.active and self.sound_sender is not None:
+            self.sound_sender.set_muted(mute)
+            self.events["sound_mute_requested" if mute else "sound_unmute_requested"] += 1
 
     def open(self, registration, *, lan_addresses=()):
         bootstrap = ClientBootstrap.from_registration(registration)
@@ -221,6 +230,7 @@ class SdkReceiverBackend:
             for relay in self.relays.values():
                 relay.close(notify=True)
             self.relays.clear()
+            self.sound_sender = None
 
     def close(self):
         try:

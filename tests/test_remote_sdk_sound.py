@@ -7,6 +7,7 @@ from collections import deque
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from remote_protocol import DesktopMessage
 from remote_sdk_binding import SdkBusinessRegistry
+from remote_sdk_data import desktop_status_reply
 from remote_sdk_host import SdkDesktopHost
 from remote_sdk_protocol import SdkMessage, SdkPeerHello, SdkPeerPacket, SdkPeerStream, SdkSessionData
 from remote_sdk_sound import RemoteSoundSender
@@ -35,6 +36,23 @@ class Audio:
 
 
 class SoundTests(unittest.TestCase):
+    def test_windows_mute_signal_controls_audio_on_the_bound_sound_business(self):
+        allowed = False
+        audio = Audio()
+        sender = RemoteSoundSender(allowed=lambda: allowed, capture=audio)
+        self.addCleanup(sender.close)
+        list(sender.feed(DesktopMessage(0x30, 1).encode()))
+        control = (b'{"dateTransType":"clientMute","dateTransEvent":"7001",'
+                   b'"dateTransMsgBody":{"shouldMute":%d}}')
+        self.assertIsNone(desktop_status_reply(control % 0, set_sound_mute=sender.set_muted))
+        self.assertEqual(list(sender.pump(4)), [])
+        allowed = True
+        self.assertEqual(len(list(sender.pump(4))), 2)
+        self.assertEqual(audio.starts, 1)
+        self.assertIsNone(desktop_status_reply(control % 1, set_sound_mute=sender.set_muted))
+        self.assertEqual(list(sender.pump(4)), [])
+        self.assertFalse(audio.running)
+
     def test_sound_sdk_lifecycle_and_portal_gate(self):
         registry = SdkBusinessRegistry()
         desktop, sound = registry.issue('phone', (0, 13), authorized=True)

@@ -89,6 +89,10 @@ class RemoteSoundSender:
         self.stream = DesktopStream()
         self.prepared = self.running = False
         self.sequence = 0
+        self.capture_requested = False
+
+    def set_muted(self, muted):
+        self.capture_requested = not muted
 
     def feed(self, data):
         for message in self.stream.feed(data):
@@ -101,20 +105,25 @@ class RemoteSoundSender:
                 yield _wire(SOUND_RESPONSE, struct.pack('<I', 1))
                 yield _wire(WAVE_FORMAT, STEREO_FORMAT)
             elif message.kind == START_CAPTURE and not message.body:
-                if self.prepared and self.allowed() and not self.running:
-                    self.capture.start()
-                    self.running = True
+                if self.allowed():
+                    self.capture_requested = True
             elif message.kind == STOP_CAPTURE and not message.body:
+                self.capture_requested = False
                 self._stop()
             elif message.kind != SOUND_RTCP:
                 raise ProtocolError('unsupported inbound SDK sound message')
 
     def pump(self, budget):
+        if not self.capture_requested or not self.allowed():
+            if self.running:
+                self.capture_requested = False
+                self._stop()
+            return
+        if not self.prepared:
+            return
         if not self.running:
-            return
-        if not self.allowed():
-            self._stop()
-            return
+            self.capture.start()
+            self.running = True
         for index in range(4):
             packet = self.capture.poll()
             if packet is None:
@@ -130,5 +139,5 @@ class RemoteSoundSender:
 
     def close(self):
         self._stop()
-        self.prepared = False
+        self.prepared = self.capture_requested = False
         self.stream = DesktopStream()

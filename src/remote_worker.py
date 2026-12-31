@@ -224,6 +224,7 @@ class Worker:
                     self.last_failure = self.stage + "/" + type(error).__name__
                     if self.stage.startswith("sdk-") and self.sdk.control and self.sdk.control.failure:
                         self.last_failure += "/" + self.sdk.control.failure
+                    self.cloud_events["worker_failure_" + self.last_failure.replace("/", "_")] += 1
                     print(self.last_failure, file=sys.stderr, flush=True)
                     message = ("远控传输连接已断开，正在重试" if self.stage.startswith("sdk-")
                                else "远控云服务连接中断，正在重试")
