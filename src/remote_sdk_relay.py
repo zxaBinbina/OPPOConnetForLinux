@@ -282,6 +282,7 @@ class SdkRelayPeer:
             if channel is None:
                 continue
             if frame.command == CLOSE:
+                self.events["forward_peer_closed_channel"] += 1
                 self._close_channel(channel)
             elif frame.body:
                 desktop = channel.desktop

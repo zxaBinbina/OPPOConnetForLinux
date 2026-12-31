@@ -40,6 +40,7 @@ class DirectPeer:
         self.outgoing = deque()
         self.last_received, self.next_probe, self.retry_at = now, now + 5000, now + 500
         self.closed = False
+        self.end_reason = ""
 
     def write(self, wire):
         if len(self.outgoing) < UDP_SEND_BURST:
@@ -110,11 +111,13 @@ class DirectPeer:
             if packet.kind == 7:
                 self.write(self.channel.packet(0xF8))
             elif packet.kind in (5, 0xFA):
+                self.end_reason = "peer_disconnect"
                 self.close(reply=packet.kind == 5)
 
     def tick(self, now):
         if self.channel is None:
             if now - self.last_received >= 5000:
+                self.end_reason = "handshake_timeout"
                 self.close()
             elif now >= self.retry_at:
                 if (wire := self.handshake.retry()) is not None:
@@ -124,6 +127,7 @@ class DirectPeer:
             self._drain()
             return
         if now - self.last_received >= 20000:
+            self.end_reason = "idle_timeout"
             self.close()
             return
         if now >= self.next_probe:
@@ -229,6 +233,8 @@ class SdkDirectPeers:
                 for control, count in (peer.desktop.opening_controls - opening_controls).items():
                     self.events["direct_opening_" + control] += count
         if peer.closed:
+            if peer.end_reason:
+                self.events["direct_ended_" + peer.end_reason] += 1
             self.peers.pop(source, None)
 
     def _offered_source(self, source, now):
@@ -265,6 +271,8 @@ class SdkDirectPeers:
                 peer.close(notify=True)
                 self.events["direct_peer_ended"] += 1
             if peer.closed:
+                if peer.end_reason:
+                    self.events["direct_ended_" + peer.end_reason] += 1
                 del self.peers[source]
 
     def close(self):

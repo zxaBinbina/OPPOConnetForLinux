@@ -47,7 +47,6 @@ class SoundTests(unittest.TestCase):
         host.feed_reliable(SdkPeerHello(sound.name).stream_frame())
         self.assertTrue(host.sound_bound)
         self.assertIsNone(desktop.connection)
-        self.assertEqual(output, [])
 
         def send(kind, sequence):
             data = DesktopMessage(0x30, kind).encode()
@@ -66,8 +65,9 @@ class SoundTests(unittest.TestCase):
         self.assertFalse(audio.running)
         self.assertFalse(host.pump(0))
         self.assertEqual(audio.starts, 1)
-        replies = [SdkSessionData.decode(SdkMessage.decode(peer.body)).data
-                   for peer in SdkPeerStream().feed(b''.join(output)) if peer.command == 0]
+        login, *replies = [SdkSessionData.decode(SdkMessage.decode(peer.body)).data
+                           for peer in SdkPeerStream().feed(b''.join(output)) if peer.command == 0]
+        self.assertEqual(DesktopMessage.decode(login).type_label, 'f2 02')
         self.assertEqual(replies[0].hex(), '0c00000030000000040000000200000001000000')
         self.assertEqual(replies[1].hex(),
                          '1c0000003000000014000000040000000100020080bb000000ee0200040010008007ffff')

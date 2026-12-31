@@ -302,6 +302,7 @@ class SdkDesktopHost:
         if self.sound_bound:
             if message.kind == SESSION_DATA:
                 self.opening_failure = 'sound_message'
+                self.opening_controls['sound_data_received'] += 1
                 was_running = self.sound_sender.running
                 for response in self.sound_sender.feed(SdkSessionData.decode(message).data):
                     self._send_desktop(response)
@@ -311,6 +312,8 @@ class SdkDesktopHost:
             return 0
         if self.file_bound:
             if message.kind == SESSION_DATA:
+                self.opening_failure = 'file_message'
+                self.opening_controls['file_data_received'] += 1
                 from_before = self.file_receiver.completed
                 for response in self.file_receiver.feed(SdkSessionData.decode(message).data):
                     self._send_desktop(response)
@@ -366,7 +369,7 @@ class SdkDesktopHost:
             self.file_receiver = self.file_receiver_factory()
         if self.sound_bound:
             self.sound_sender = self.sound_sender_factory()
-        self.handshake.begin(bound=True, desktop_login=not (self.file_bound or self.sound_bound))
+        self.handshake.begin(bound=True)
         self.opening_failure = ""
 
     def _open_route(self, hello):

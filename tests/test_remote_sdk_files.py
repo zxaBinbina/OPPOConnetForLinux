@@ -45,15 +45,14 @@ class FileTests(unittest.TestCase):
         host.feed_reliable(SdkPeerHello(files.name).stream_frame())
         self.assertTrue(host.file_bound)
         self.assertIsNone(desktop.connection)
-        self.assertEqual(output, [])  # File login has no desktop f2/02.
         request = offer(7, '/storage/emulated/0/文档.txt', 6)
         for sequence, data in enumerate((request[:9], request[9:], chunk(1, 7, b'abc'), chunk(1, 7, b'def')), 1):
             wire = SdkSessionData(data).message().encode()
             host.feed_reliable(SdkPeerPacket(0, 0, wire, sequence).stream_frame())
         replies = [DesktopMessage.decode(SdkSessionData.decode(SdkMessage.decode(peer.body)).data)
                    for peer in SdkPeerStream().feed(b''.join(output)) if peer.command == 0]
-        self.assertEqual([reply.kind for reply in replies], [1, 3, 3])
-        self.assertEqual(struct.unpack('<IIIHHQ', replies[0].body), (24, 7, 1, 1, 1, 0))
+        self.assertEqual([reply.type_label for reply in replies], ['f2 02', '01 01', '01 03', '01 03'])
+        self.assertEqual(struct.unpack('<IIIHHQ', replies[1].body), (24, 7, 1, 1, 1, 0))
         self.assertEqual(struct.unpack_from('<Q', replies[-1].body, 16)[0], 6)
         self.assertEqual((self.downloads / '文档.txt').read_bytes(), b'abcdef')
         self.assertEqual(capture.started, 0)

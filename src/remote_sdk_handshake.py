@@ -1,8 +1,8 @@
 """Native desktop plugin connection envelopes, separate from peer authorization.
 
 The host sends f2/02 after a locally issued business has been selected and
-answers the client's SDK 111112/11111 keepalive. Desktop setup can arrive
-before the keepalive on an established business.
+answers the client's SDK 111112/11111 keepalive. The Android SDK uses f2/02
+to start each bound plugin, including file transfer and sound.
 """
 from dataclasses import dataclass, field
 import struct
@@ -114,12 +114,11 @@ class HostPluginHandshake:
         self.result.message()
         self.state = "new"
 
-    def begin(self, *, bound=False, desktop_login=True):
+    def begin(self, *, bound=False):
         if bound is not True or self.state != "new":
             raise ProtocolError("bound SDK business required for plugin handshake")
         try:
-            if desktop_login:
-                self.send_message(SdkSessionData(self.result.message().encode()).message())
+            self.send_message(SdkSessionData(self.result.message().encode()).message())
             self.state = "waiting"
         except Exception:
             self.state = "closed"
