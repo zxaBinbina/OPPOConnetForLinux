@@ -405,7 +405,7 @@ class SdkDesktopHost:
             if self.binding is None:
                 self._before_binding(body)
             else:
-                self.opening_failure = "business_stream_format"
+                self.opening_failure = "business_stream_format_" + self.binding.plugin
                 for message in self.sdk.feed(body):
                     handled += self._message(message)
         return handled
@@ -558,6 +558,9 @@ class SdkDesktopHost:
             self.close()
             raise
         except Exception:
+            reason = getattr(self.media.capture, 'failure_reason', '')
+            if reason and self.opening_failure in ('capture_start', 'media_pump'):
+                self.opening_failure = reason
             self.close()
             raise
 

@@ -98,16 +98,14 @@ class DesktopCaptureTests(unittest.TestCase):
             {'action': 'input', 'type': 'axis', 'axis': 0, 'steps': -1},
         ])
 
-    def test_overload_revokes_input_and_stops_worker_instead_of_dropping_frames(self):
+    def test_full_frame_queue_waits_for_consumer_without_stopping_worker(self):
         self.capture.start(authorized=True, timeout=2)
         self.capture.next_frame(timeout=1)
         self.capture._send({"action":"fixture_frames", "count":5})
-        self.assertTrue(self.capture.failed.wait(2))
-        self.assertFalse(self.capture.input.authorized)
-        with self.assertRaisesRegex(ProtocolError, "consumer is too slow"):
-            self.capture.next_frame()
-        self.capture.process.wait(timeout=2)
+        self.assertFalse(self.capture.failed.wait(.15))
+        self.assertTrue(self.capture.input.authorized)
         self.assertEqual(self.capture.frames.qsize(), 4)
+        self.assertEqual([self.capture.next_frame(timeout=1)["pts_ns"] for _ in range(5)], list(range(1, 6)))
 
     def test_metadata_without_a_first_frame_does_not_authorize_input(self):
         self.paths.mode = "no_frame"

@@ -16,8 +16,7 @@ class NativeDesktopCapture:
         self.paths = paths
         self.process = None
         self.thread = None
-        # H.264 access units depend on earlier frames. Never discard an encoded
-        # frame to make room for a newer one; end an overloaded session instead.
+        # Backpressure keeps H.264 reference frames in order.
         self.frames = queue.Queue(maxsize=4)
         self.started = threading.Event()
         self.failed = threading.Event()
@@ -25,6 +24,7 @@ class NativeDesktopCapture:
         self.send_lock = threading.Lock()
         self.info = {}
         self.error = ""
+        self.failure_reason = ""
         self.denied_actions = 0
         self.screen_change = None
         self.screen_result = None
@@ -94,6 +94,7 @@ class NativeDesktopCapture:
                 or not 1 <= fps <= 60 or not 256 <= bitrate <= 20000):
             raise ProtocolError("invalid desktop capture state or settings")
         self.closing, self.error, self.info = False, "", {}
+        self.failure_reason = ""
         self.denied_actions = 0
         self.screen_change = self.screen_result = None
         self.started.clear()
@@ -173,15 +174,30 @@ class NativeDesktopCapture:
                             or not 1 <= len(frame["data"]) <= 2 * 1024 * 1024
                             or not frame["data"].startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01"))):
                         raise ProtocolError("unsupported native media frame")
-                    with self.state_lock:
-                        if self.screen_change is not None and self.screen_result is None:
-                            continue  # The previous source is draining before the new stream starts.
-                        try:
-                            self.frames.put_nowait(frame)
-                        except queue.Full:
-                            raise ProtocolError("native media consumer is too slow") from None
-                        self.started.set()  # Input becomes available after the first frame.
+                    while not self.closing:
+                        with self.state_lock:
+                            if self.screen_change is not None and self.screen_result is None:
+                                break  # Drain frames from the previous screen.
+                            try:
+                                self.frames.put_nowait(frame)
+                            except queue.Full:
+                                pass
+                            else:
+                                self.started.set()  # Input starts after the first frame.
+                                break
+                        if self.failed.wait(.02):
+                            break
                 elif event.get("event") == "error":
+                    name = event.get("message")
+                    reason = {
+                        "DesktopEncoderStalled": "encoder_stalled",
+                        "DesktopEncoderEnded": "encoder_ended",
+                        "DesktopEncoderFrameTooLarge": "encoder_frame_size",
+                        "DesktopEncoderFailed": "encoder_failed",
+                        "InputNotAuthorizedOrInvalid": "native_input",
+                        "RemoteDesktopPermissionOrCaptureFailed": "portal_permission_or_capture",
+                    }.get(name, "native_media")
+                    self.failure_reason = reason
                     raise ProtocolError("native desktop capture/input failed")
                 elif event.get("event") == "action_denied":
                     self.denied_actions += 1

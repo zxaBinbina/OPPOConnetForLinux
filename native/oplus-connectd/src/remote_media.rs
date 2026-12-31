@@ -77,11 +77,18 @@ struct EncoderExit {
     message: &'static str,
 }
 
-fn enqueue_encoded(tx: &mpsc::Sender<Value>, event: Value) -> Result<()> {
-    tx.try_send(event).map_err(|error| match error {
-        mpsc::error::TrySendError::Full(_) => anyhow!("DesktopEncoderBackpressure"),
-        mpsc::error::TrySendError::Closed(_) => anyhow!("DesktopEncoderConsumerClosed"),
-    })
+fn enqueue_encoded(tx: &mpsc::Sender<Value>, mut event: Value, stop: &AtomicBool) -> Result<bool> {
+    while !stop.load(Ordering::Relaxed) {
+        match tx.try_send(event) {
+            Ok(()) => return Ok(true),
+            Err(mpsc::error::TrySendError::Full(value)) => {
+                event = value;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(anyhow!("DesktopEncoderConsumerClosed")),
+        }
+    }
+    Ok(false)
 }
 
 fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
@@ -123,7 +130,9 @@ fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
                             return Err(anyhow!("DesktopEncoderFrameTooLarge"));
                         }
                         if !announced {
-                            enqueue_encoded(&tx, started.clone())?;
+                            if !enqueue_encoded(&tx, started.clone(), &stop)? {
+                                break;
+                            }
                             ready.store(true, Ordering::Release);
                             announced = true;
                         }
@@ -131,9 +140,11 @@ fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
                                           "pts_ns":buffer.pts().map(|v| v.nseconds()),
                                           "keyframe":!buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
                                           "data":STANDARD.encode(data.as_slice())});
-                        // Only raw frames may be dropped. A missing H.264 reference
-                        // invalidates subsequent frames, so overload ends capture.
-                        enqueue_encoded(&tx, frame)?;
+                        // Wait for room so backpressure reaches the leaky raw
+                        // queue and encoded reference frames stay intact.
+                        if !enqueue_encoded(&tx, frame, &stop)? {
+                            break;
+                        }
                         last_frame = Instant::now();
                     } else if sink.is_eos() {
                         return Err(anyhow!("DesktopEncoderEnded"));
@@ -154,10 +165,11 @@ fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
         ready.store(false, Ordering::Release);
         stop.store(true, Ordering::Relaxed);
         if let Err(error) = result {
-            let message = if error.to_string() == "DesktopEncoderBackpressure" {
-                "DesktopEncoderBackpressure"
-            } else {
-                "DesktopEncoderFailed"
+            let message = match error.to_string().as_str() {
+                "DesktopEncoderStalled" => "DesktopEncoderStalled",
+                "DesktopEncoderEnded" => "DesktopEncoderEnded",
+                "DesktopEncoderFrameTooLarge" => "DesktopEncoderFrameTooLarge",
+                _ => "DesktopEncoderFailed",
             };
             // This separate channel still reports failure when the frame queue is full.
             let _ = ended.send(EncoderExit { generation, message });
@@ -612,11 +624,18 @@ mod tests {
     }
 
     #[test]
-    fn encoded_backpressure_reports_failure_without_replacing_reference_frames() {
+    fn encoded_backpressure_preserves_references_and_can_be_cancelled() {
         let (tx, mut rx) = mpsc::channel(1);
-        enqueue_encoded(&tx, json!({"sequence":1})).unwrap();
-        assert!(enqueue_encoded(&tx, json!({"sequence":2})).is_err());
-        assert_eq!(rx.try_recv().unwrap()["sequence"], 1);
+        let stop = AtomicBool::new(false);
+        assert!(enqueue_encoded(&tx, json!({"sequence":1}), &stop).unwrap());
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| enqueue_encoded(&tx, json!({"sequence":2}), &stop).unwrap());
+            assert_eq!(rx.blocking_recv().unwrap()["sequence"], 1);
+            assert!(pending.join().unwrap());
+        });
+        stop.store(true, Ordering::Relaxed);
+        assert!(!enqueue_encoded(&tx, json!({"sequence":3}), &stop).unwrap());
+        assert_eq!(rx.try_recv().unwrap()["sequence"], 2);
     }
 
     #[test]
