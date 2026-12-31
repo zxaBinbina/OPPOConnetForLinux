@@ -2,7 +2,7 @@
 
 这是针对目录中 O+ Connect 17.100.15 Windows 安装包的移植项目。当前主路线为 Rust 原生连接后端和中文 Qt 桌面界面；原 Wine 实验保留供研究和回滚。常规手机配对与数据同步已有实机验证，同账号免确认连接和官方手机远控仍在移植中。
 
-截至 2026-12-31，Linux 远控接收端已通过官方服务器的 SDK UDP 注册。实机验证了 TLS 转发、直连切换、桌面画面、指针事件转发及 KDE Portal 持久授权。回环 UDP 测试覆盖注册、合成画面与键盘输入，Windows 实录通过媒体和输入回放。手机主动断开、持续键鼠操作及通道故障回退仍待实机验证。详见 [控制面逆向记录](reports/Windows远程控制接收端逆向.md)、[成功会话抓包分析](reports/Windows远控成功会话抓包分析.md) 和 [传统媒体封装与 SDK 帧补充](reports/Windows远控传统媒体封装与SDK帧补充.md)。
+截至 2026-12-31，Linux 远控接收端已通过官方服务器的 SDK UDP 注册。实机验证了 TLS 转发、直连切换、桌面画面、指针事件转发、手机主动断开及 KDE Portal 持久授权。回环 UDP 测试覆盖注册、合成画面与键盘输入，Windows 实录通过媒体和输入回放。持续键鼠操作及通道故障回退仍待实机验证。详见 [控制面逆向记录](reports/Windows远程控制接收端逆向.md)、[成功会话抓包分析](reports/Windows远控成功会话抓包分析.md) 和 [传统媒体封装与 SDK 帧补充](reports/Windows远控传统媒体封装与SDK帧补充.md)。
 
 Windows 中文测试脚本按 ANSI / GBK 打包。软件英文显示名沿用用户指定的 `Official OPPO Connect For Linux`。早期云信令实现和 Windows 记录器的验证见 [远控移植续接进展](reports/远控移植续接进展.md)。
 

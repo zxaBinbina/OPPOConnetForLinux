@@ -259,8 +259,7 @@ def main():
     if args.check:
         CloudConfig.from_official_package(Path(__file__).resolve().parents[1])
         print(compact_json({"configuration": True, "receiver_ready": False,
-                            "pending_live_validation": ["sustained desktop video and input",
-                                                        "phone-initiated disconnect", "transport fallback"],
+                            "pending_live_validation": ["sustained desktop video and input", "transport fallback"],
                             "missing": ["full desktop codec negotiation", "ORTC business signaling"],
                             "available_protocols": ["oray-v3", "oray-v3-handshake", "oray-legacy-reliable",
                                                     "private-kcp-20", "sdk-business-20", "sdk-udp-registration",
