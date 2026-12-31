@@ -16,7 +16,8 @@ class SdkUdpControl:
     millisecond clock. It can share the local UDP port with other peer routes.
     """
 
-    def __init__(self, sock, peer, *, listen_address, close_transport=lambda: None):
+    def __init__(self, sock, peer, *, listen_address, close_transport=lambda: None,
+                 keep_bound_on_peer_close=lambda: False):
         if not isinstance(peer, tuple) or len(peer) != 2 or not isinstance(peer[0], str):
             raise ProtocolError("resolved SDK IPv4 endpoint required")
         try:
@@ -30,6 +31,7 @@ class SdkUdpControl:
         self.channel = self.registration = None
         self.client = SdkClientRegistration(self._send_sdk, close_transport=self.close)
         self.close_transport = close_transport
+        self.keep_bound_on_peer_close = keep_bound_on_peer_close
         self.attempts, self.deadline = 0, 0
         self.last_received = self.next_probe = None
         self.closed = False
@@ -120,7 +122,7 @@ class SdkUdpControl:
                 self.failure = "peer_closed"
                 if packet.kind == 5:
                     self._write(self.channel.control(0xFA))
-                self.close()
+                self.close(keep_bound=self.keep_bound_on_peer_close())
                 return []
             self.last_received = now
             if packet.kind == 7:
@@ -132,13 +134,13 @@ class SdkUdpControl:
             self._write(ack)
         return self.client.feed(payload) if payload is not None else []
 
-    def close(self):
+    def close(self, *, keep_bound=False):
         if self.closed:
             return
         self.closed = True
         self.registration = None
         try:
-            self.client.close()
+            self.client.close(keep_bound=keep_bound)
         finally:
             self.handshake.close()
             if self.channel is not None:

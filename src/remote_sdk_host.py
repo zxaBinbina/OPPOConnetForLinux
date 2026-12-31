@@ -517,13 +517,9 @@ class SdkDesktopHost:
                 # Keep audio latency bounded when the peer stops acknowledging.
                 budget = max(0, min(12, self.max_pending - 2) - len(self.pending))
                 sent = False
-                was_running = self.sound_sender.running
                 for packet in self.sound_sender.pump(budget):
                     self._send_desktop(packet)
                     sent = True
-                if was_running != self.sound_sender.running:
-                    event = 'sound_started' if self.sound_sender.running else 'sound_stopped'
-                    self.opening_controls[event] += 1
                 self.opening_failure = ''
                 return sent
             if self.starting_capture:

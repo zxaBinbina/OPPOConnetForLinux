@@ -88,6 +88,21 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(self.client.registered)
         self.assertEqual(self.closed, ["client"])
 
+    def test_listener_close_keeps_only_already_bound_businesses(self):
+        self.register(established=True)
+        self.client.feed(self.register_result)
+        grant = self.issue()
+        binding = self.client.registry.bind(SdkPeerHello(grant["session"].encode()), "attached-peer")
+        self.client.close(keep_bound=True)
+        self.assertFalse(self.client.registered)
+        self.assertFalse(binding.revoked)
+        with self.assertRaises(ProtocolError):
+            self.client.registry.bind(SdkPeerHello(grant["soundSession"].encode()), "late-peer")
+        with self.assertRaises(ProtocolError):
+            self.issue()
+        self.client.stop_businesses()
+        self.assertTrue(binding.revoked)
+
     def test_legacy_registration_retries_lost_ack_without_redelivering_request(self):
         dialing = OrayHandshake(15152, 4118, initiator=True)
         listening = OrayHandshake(4118, 15152, initiator=False, enable_kcp=False)

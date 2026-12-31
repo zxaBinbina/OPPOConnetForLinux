@@ -115,8 +115,17 @@ class SdkClientRegistration:
                 self._close_transport()
                 raise
 
-    def close(self):
+    def close(self, *, keep_bound=False):
         if self.state == "closed":
+            return
+        if keep_bound:
+            # Losing the listener stops new grants. Existing peer transports
+            # retain their own already bound businesses until the session ends.
+            self.listeners = 0
+            for binding in self.registry.bindings:
+                if binding.connection is None:
+                    binding.revoke()
+            self._close_transport()
             return
         try:
             self.stop_businesses()

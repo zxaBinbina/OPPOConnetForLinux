@@ -94,7 +94,8 @@ class SdkReceiverBackend:
                     raise
                 self.sock.bind((bind_address, 0))
             self.sock.setblocking(False)
-            self.control = SdkUdpControl(self.sock, peer, listen_address=local_address)
+            self.control = SdkUdpControl(self.sock, peer, listen_address=local_address,
+                                         keep_bound_on_peer_close=lambda: self.request_pending and self.active)
             self.control.start(registration, int(self.clock() * 1000))
             self.direct = SdkDirectPeers(self.sock, self.control.client.registry, self.capture_factory,
                                          clock=self.clock, events=self.events, join_relay=self._join_relay,
@@ -189,6 +190,9 @@ class SdkReceiverBackend:
         if self.sock is None:
             return
         now = int(self.clock() * 1000)
+        sound_running = self.sound_sender is not None and self.sound_sender.running
+        sound_packets = self.sound_sender.sequence if self.sound_sender is not None else 0
+        control_was_open = not self.control.closed
         for _ in range(128):
             try:
                 data, source = self.sock.recvfrom(MAX_DATAGRAM)
@@ -210,10 +214,19 @@ class SdkReceiverBackend:
                 elif data.startswith(b"rtun"):
                     self.direct.observe_probe(data, source, now)
         if self.control.closed:
-            raise ProtocolError("SDK UDP control disconnected")
-        self.control.tick(now)
+            if control_was_open:
+                self.events["sdk_control_" + (self.control.failure or "closed")] += 1
+            if self.control.failure != "peer_closed" or not self.active:
+                raise ProtocolError("SDK UDP control disconnected")
+        else:
+            self.control.tick(now)
         self.direct.tick(now)
         self._pump_relays()
+        if self.sound_sender is not None:
+            if self.sound_sender.running != sound_running:
+                self.events["sound_started" if self.sound_sender.running else "sound_stopped"] += 1
+            if sound_packets == 0 and self.sound_sender.sequence > 0:
+                self.events["sound_first_rtp"] += 1
         if self.request_pending and not self.direct.authorized:
             if not self.active and not any(binding.revoked for binding in self.control.client.registry.bindings):
                 self.events["session_open_timeout"] += 1
