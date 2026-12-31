@@ -32,9 +32,6 @@ def activate_existing(paths):
 
 
 def main():
-    # This interface uses static rectangles, text and icons; avoid a GPU driver
-    # allocation for ordinary file/clipboard work. Users may choose another backend.
-    os.environ.setdefault("QT_QUICK_BACKEND", "software")
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--send", nargs="+", metavar="FILE")
     parser.add_argument("--attach", action="store_true", help="预览界面，使用现有服务")
@@ -72,6 +69,10 @@ def main():
                 print("原生客户端已运行，请通过托盘打开。")
             return
 
+    # Keep the default renderer local to this UI. Desktop apps launched by
+    # the remote receiver should inherit the desktop session's settings.
+    if "QT_QUICK_BACKEND" not in os.environ:
+        QQuickWindow.setSceneGraphBackend("software")
     QQuickStyle.setStyle("Basic")
     QtWebEngineQuick.initialize()
     app = QApplication([sys.argv[0]])
