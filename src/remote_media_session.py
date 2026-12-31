@@ -42,13 +42,16 @@ class DesktopMediaSession:
         if self.active:
             raise ProtocolError("desktop media session already active")
         try:
-            self.geometry = self.capture.start(authorized=authorized, **settings)
-            self.active = True
-            self.send(image_info(self.geometry["width"], self.geometry["height"]).encode())
-            return dict(self.geometry)
+            return self.activate(self.capture.start(authorized=authorized, **settings))
         except Exception:
             self.close()
             raise
+
+    def activate(self, geometry):
+        self.geometry = geometry
+        self.active = True
+        self.send(image_info(geometry["width"], geometry["height"]).encode())
+        return dict(geometry)
 
     def pump(self, timeout=.1) -> bool:
         if not self.active:

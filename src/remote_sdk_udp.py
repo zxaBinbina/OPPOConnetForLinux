@@ -31,6 +31,7 @@ class SdkUdpControl:
         self.client = SdkClientRegistration(self._send_sdk, close_transport=self.close)
         self.close_transport = close_transport
         self.attempts, self.deadline = 0, 0
+        self.last_received = self.next_probe = None
         self.closed = False
 
     def start(self, registration, now):
@@ -68,6 +69,11 @@ class SdkUdpControl:
         try:
             if self.channel is not None:
                 self.client.check()
+                if now - self.last_received >= 30000:
+                    raise ProtocolError("SDK UDP control peer timed out")
+                if now >= self.next_probe:
+                    self._write(self.channel.control(7))
+                    self.next_probe = now + 5000
                 for wire in self.channel.flush(now):
                     self._write(wire)
             elif now >= self.deadline:
@@ -91,6 +97,7 @@ class SdkUdpControl:
                     if not isinstance(channel, OrayLegacyChannel):
                         raise ProtocolError("unsupported SDK UDP control channel")
                     self.channel = channel
+                    self.last_received, self.next_probe = now, now + 5000
                     self.client.start(self.registration, established=True, listen_address=self.listen_address,
                                       listen_port=self.local_port)
                     self.registration = None
@@ -101,7 +108,19 @@ class SdkUdpControl:
             return []
         if self.channel is None:
             return []
+        if (packet.source == self.peer[1] and packet.destination == self.local_port and packet.mode == 2
+                and packet.kind in (5, 7, 0xF8, 0xFA) and not packet.body):
+            if packet.kind in (5, 0xFA):
+                if packet.kind == 5:
+                    self._write(self.channel.control(0xFA))
+                self.close()
+                return []
+            self.last_received = now
+            if packet.kind == 7:
+                self._write(self.channel.control(0xF8))
+            return []
         payload, ack = self.channel.feed(data)
+        self.last_received = now
         if ack is not None:
             self._write(ack)
         return self.client.feed(payload) if payload is not None else []

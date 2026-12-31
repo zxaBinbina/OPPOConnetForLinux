@@ -10,7 +10,7 @@ import time
 
 from remote_protocol import ProtocolError
 from remote_sdk_binding import SdkBusinessRegistry
-from remote_sdk_endpoints import SDK_BUILD, parse_sdk_endpoints, registration_extra_fields
+from remote_sdk_endpoints import SDK_BUILD, advertise_sdk_endpoints, parse_sdk_endpoints, registration_extra_fields
 from remote_sdk_protocol import (CLIENT_REGISTER_RESULT, ClientBootstrap, ClientListenState,
                                  ClientRegisterRequest, ClientRegisterResult, SdkStream)
 
@@ -83,13 +83,14 @@ class SdkClientRegistration:
             self.close()
             raise
 
-    def issue(self, owner, session_types, *, authorized=False, address, license):
+    def issue(self, owner, session_types, *, authorized=False, address=None, license):
         self.check()
         if not self.registered:
             raise ProtocolError("successful SDK registration required before issuing businesses")
-        # The advertised network address and business license must come from
-        # the network/session owner. The cloud login descriptor is separate.
-        parse_sdk_endpoints(address)
+        if address is None:
+            address = advertise_sdk_endpoints(self.bootstrap.addresses, self.result.route_number)
+        else:
+            parse_sdk_endpoints(address)
         bindings = self.registry.issue(owner, session_types, authorized=authorized)
         try:
             response = self.registry.response_body(address, license)

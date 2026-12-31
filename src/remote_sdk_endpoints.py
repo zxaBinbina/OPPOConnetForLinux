@@ -88,3 +88,12 @@ def parse_sdk_endpoints(addresses):
 def registration_extra_fields(addresses):
     parse_sdk_endpoints(addresses)
     return ("host=" + sdk_percent_encode(addresses) + ";").encode("ascii")
+
+
+def advertise_sdk_endpoints(addresses, route_number, *, unreliable=False):
+    """Address returned by the SDK after successful PHSRC registration."""
+    endpoints = parse_sdk_endpoints(addresses)
+    if type(route_number) is not int or not 1 <= route_number <= 0xFFFFFFFF:
+        raise ProtocolError("SDK registration did not supply a route number")
+    routes = "".join(f"{endpoint.address()}/{route_number}/;" for endpoint in endpoints)
+    return routes + "UsingMultiChannel://MP;" + ("UR://;" if unreliable else "")

@@ -301,6 +301,10 @@ class ClientRegisterResult:
         return struct.unpack_from("<H", self.body, 8)[0]
 
     @property
+    def route_number(self) -> int:
+        return struct.unpack_from("<I", self.body, 12)[0]
+
+    @property
     def server_address(self) -> str:
         if len(self.body) <= 24:
             return ""

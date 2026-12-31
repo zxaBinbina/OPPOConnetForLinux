@@ -180,6 +180,7 @@ class RemoteCloudClient:
         self.base_url = cloud_url(config.base_url)
         self.headers = {}
         self.region = "CN"
+        self._receiver_payload = None
 
     def post(self, path: str, content: dict) -> dict:
         headers, body, key = self.crypto.request(path, content, self.headers)
@@ -241,6 +242,7 @@ class RemoteCloudClient:
         remotes[context] = self.post(REGISTER_PATH, payload).get("remoteDeviceId", "")
         if not remotes[context]:
             raise ProtocolError("missing registered remote device ID")
+        self._receiver_payload = {**payload, "remoteDeviceId": str(remotes[context])}
         sdk = self.post(SDK_PATH, {})
         if not sdk.get("loginAddr") or not sdk.get("session"):
             raise ProtocolError("incomplete SDK bootstrap")
@@ -248,6 +250,18 @@ class RemoteCloudClient:
                 "cloud_password": derived, "region": self.region, "base_url": self.base_url,
                 "sdk": {"login_addr": sdk["loginAddr"], "oppo_session": sdk["session"],
                         "region_name": sdk.get("regionName", self.region)}}
+
+    def set_receiver_ready(self, ready: bool):
+        payload = self._receiver_payload
+        if payload is None:
+            raise ProtocolError("remote device registration required")
+        switch = "y" if ready else "n"
+        if payload["remoteControlSwitch"] == switch:
+            return
+        result = self.post(REGISTER_PATH, {**payload, "remoteControlSwitch": switch})
+        if str(result.get("remoteDeviceId") or "") != payload["remoteDeviceId"]:
+            raise ProtocolError("remote device identity changed during receiver update")
+        payload["remoteControlSwitch"] = switch
 
     def websocket(self, registration: dict):
         timestamp, nonce = int(time.time() * 1000), secrets.token_hex(3)

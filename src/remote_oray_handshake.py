@@ -70,6 +70,10 @@ class OrayHandshake:
         """Return the current flight for a bounded retransmission by the owner."""
         return self._retry
 
+    @property
+    def desktop_transport(self):
+        return self.phase == "established" and self._kcp and self._chacha
+
     def feed(self, data):
         packet = OrayPacket.decode(data)
         if (packet.source != self.remote_id or packet.destination != self.local_id or packet.mode != 2

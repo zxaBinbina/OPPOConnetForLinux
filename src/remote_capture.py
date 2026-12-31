@@ -41,6 +41,16 @@ class NativeDesktopCapture:
         self._send({"action": "input", **operation})
 
     def start(self, *, authorized: bool, fps=30, bitrate=4000, timeout=30):
+        self.begin(authorized=authorized, fps=fps, bitrate=bitrate)
+        try:
+            if not self.started.wait(timeout):
+                raise ProtocolError("desktop authorization/capture timed out")
+            return self.poll_start()
+        except Exception:
+            self.close()
+            raise
+
+    def begin(self, *, authorized: bool, fps=30, bitrate=4000):
         if authorized is not True:
             raise ProtocolError("SDK session authorization required before desktop capture")
         if (self.process is not None or type(fps) is not int or type(bitrate) is not int
@@ -57,16 +67,18 @@ class NativeDesktopCapture:
         self.thread.start()
         try:
             self._send({"action": "start", "fps": fps, "bitrate": bitrate})
-            if not self.started.wait(timeout):
-                raise ProtocolError("desktop authorization/capture timed out")
-            with self.state_lock:
-                if self.error or not self.info:
-                    raise ProtocolError(self.error or "desktop capture did not start")
-                self.input.authorize(self.info["logical_width"], self.info["logical_height"])
-                return dict(self.info)
         except Exception:
             self.close()
             raise
+
+    def poll_start(self):
+        if not self.started.is_set():
+            return None
+        with self.state_lock:
+            if self.error or not self.info or self.closing:
+                raise ProtocolError(self.error or "desktop capture did not start")
+            self.input.authorize(self.info["logical_width"], self.info["logical_height"])
+            return dict(self.info)
 
     def _fail(self, message):
         with self.state_lock:

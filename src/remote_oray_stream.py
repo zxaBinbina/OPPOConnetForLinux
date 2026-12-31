@@ -28,15 +28,25 @@ class OrayKcpChannel:
     def receive(self):
         return self.stream.receive()
 
+    def packet(self, kind, *, sequence=0):
+        return OrayPacket(kind, self.local_id, self.remote_id, sequence=sequence, flags=self.flags,
+                          generation=self.generation).encode()
+
+    def inspect(self, data):
+        packet = OrayPacket.decode(data)
+        if (packet.mode != 2 or packet.extension_length or packet.source != self.remote_id
+                or packet.destination != self.local_id):
+            raise ProtocolError("unexpected Oray packet for this connection")
+        return packet
+
     def flush(self, now):
         return [OrayPacket(0x0D, self.local_id, self.remote_id, self.encrypt(packet),
                            sequence=1, flags=self.flags, generation=self.generation).encode()
                 for packet in self.stream.flush(now)]
 
     def feed(self, data, now):
-        packet = OrayPacket.decode(data)
-        if (packet.kind != 0x0D or packet.mode != 2 or packet.extension_length
-                or packet.source != self.remote_id or packet.destination != self.local_id):
+        packet = self.inspect(data)
+        if packet.kind != 0x0D or not packet.body:
             raise ProtocolError("unexpected Oray KCP packet for this connection")
         self.stream.input(self.decrypt(packet.content), now)
 
@@ -70,6 +80,9 @@ class OrayLegacyChannel:
     def _encode(self, kind, sequence, body=b""):
         return OrayPacket(kind, self.local_id, self.remote_id, body, sequence,
                           flags=self.flags, generation=self.generation).encode()
+
+    def control(self, kind):
+        return self._encode(kind, 0)
 
     def send(self, data):
         if self.closed or not isinstance(data, bytes) or not 1 <= len(data) <= MAX_DATAGRAM - 42:

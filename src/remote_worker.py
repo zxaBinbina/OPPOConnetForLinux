@@ -12,10 +12,12 @@ import time
 
 from native_backend import NativePaths
 from oppo_account import AccountSessionStore
+from remote_capture import NativeDesktopCapture
 from remote_cloud import CloudConfig, RemoteCloudClient, compact_json, decode_forward, private_json
 from remote_control import RemoteSettingsStore
 from remote_protocol import ProtocolError
-from remote_session import ReceiverSession
+from remote_sdk_backend import SdkReceiverBackend
+from remote_session import ReceiverSession, START_COMMANDS
 from websockets.sync.client import connect
 
 
@@ -24,19 +26,23 @@ class Worker:
         self.paths = paths
         self.settings_store = RemoteSettingsStore(paths.config)
         self.account_store = AccountSessionStore(paths.config)
-        self.receiver = ReceiverSession(history_path=paths.config / "remote-history.json")
+        self.sdk = SdkReceiverBackend(lambda: NativeDesktopCapture(paths))
+        self.receiver = ReceiverSession(backend=self.sdk, history_path=paths.config / "remote-history.json")
         self.actions = queue.Queue(maxsize=64)
         self.shutdown = False
         self.connection = None
         self.registration = {}
         self.account_revision = None
+        self.stage = "idle"
+        self.last_failure = ""
 
     def publish(self, status, message="", *, busy=False):
         state = {"event": "state", "status": status, "message": message,
                  "busy": busy, "ready": self.receiver.ready and self.receiver.enabled,
-                 "active": self.receiver.active, "peer_name": self.receiver.peer_name,
+                 "active": self.sdk.active, "peer_name": self.receiver.peer_name,
                  "device_code": self.registration.get("device_code", ""),
-                 "history": self.receiver.history()}
+                 "history": self.receiver.history(),
+                 "connection_stage": self.stage, "last_connection_failure": self.last_failure}
         private_json(self.paths.runtime / "oplus-connectd-remote.json", state)
         print(compact_json(state), flush=True)
 
@@ -86,6 +92,7 @@ class Worker:
             self.publish("login_required", "请先登录 OPPO 账号")
             return None
         config = CloudConfig.from_official_package(Path(__file__).resolve().parents[1])
+        self.stage = "cloud-registration"
         self.publish("connecting", busy=True)
         client = RemoteCloudClient(config)
         identity_path = self.paths.config / "remote-identity.json"
@@ -108,52 +115,76 @@ class Worker:
         self.account_revision = self.revision()
         return client
 
+    def register_sdk(self):
+        self.stage = "sdk-registration"
+        self.sdk.open(self.registration)
+        timeout = time.monotonic() + 35
+        while not self.sdk.ready:
+            if self.shutdown or self.action() in ("reload", "shutdown") or self.revision() != self.account_revision:
+                return False
+            if time.monotonic() >= timeout:
+                raise TimeoutError("SDK registration did not provide a usable route")
+            self.sdk.pump()
+            time.sleep(.015)
+        return True
+
     def connected(self, client):
+        if not self.register_sdk():
+            return
         url, key = client.websocket(self.registration)
+        self.stage = "cloud-websocket"
         # URL contains account material; it never enters a log or exception.
         with connect(url, open_timeout=15, close_timeout=2, max_size=2 * 1024 * 1024) as connection:
             self.connection = connection
-            self.publish("ready" if self.receiver.ready else "unavailable",
-                         "" if self.receiver.ready else "暂时无法接受远控连接")
+            self.stage = "cloud-availability"
+            client.set_receiver_ready(True)
+            self.stage = "online"
+            self.publish("ready")
             last_heartbeat = time.monotonic()
-            last_ack = last_heartbeat
+            was_active = False
             while not self.shutdown:
                 action = self.action()
                 if action in ("shutdown", "reload"):
                     return
-                if action:
-                    self.publish("active" if self.receiver.active else "ready" if self.receiver.ready else "unavailable",
-                                 "" if self.receiver.ready else "暂时无法接受远控连接")
                 if self.revision() != self.account_revision:
                     return
+                self.stage = "sdk-control"
+                self.sdk.pump()
+                self.stage = "online"
+                if self.receiver.active and not self.sdk.request_pending:
+                    self.receiver.stop(record=was_active)
+                    action = "ended"
+                if action or was_active != self.sdk.active:
+                    self.publish("active" if self.sdk.active else "connecting" if self.sdk.request_pending else "ready")
+                was_active = self.sdk.active
                 now = time.monotonic()
                 if now - last_heartbeat >= 7:
                     connection.send("healthy")
                     last_heartbeat = now
-                if now - last_ack > 21:
-                    raise TimeoutError("cloud heartbeat timeout")
                 try:
-                    raw = connection.recv(timeout=.5)
+                    self.stage = "cloud-websocket"
+                    raw = connection.recv(timeout=.015 if self.sdk.request_pending else .1)
                 except TimeoutError:
                     continue
+                self.stage = "online"
                 if raw in ("healthy", "HEALTHY"):
-                    last_ack = time.monotonic()
                     continue
                 try:
                     plain = json.loads(raw)
                     if isinstance(plain, dict) and (plain.get("command") == "HEALTHY"
                             or plain.get("type") == "HEALTHY"
                             or plain.get("Type") == 1 and plain.get("Parameters") == ["alive"]):
-                        last_ack = time.monotonic()
                         continue
                     kind, message_id, command = decode_forward(raw, key)
                     if kind not in ("FORWARD_DATA", "NOTIFY_DATA"):
                         continue
+                    if str(command.get("command")) in START_COMMANDS and (
+                            kind != "FORWARD_DATA"):
+                        continue
                     reply = self.receiver.command(command, message_id)
                     encrypted, _ = client.crypto.envelope(reply, key=key, include_realkey=True)
                     connection.send(compact_json(encrypted))
-                    self.publish("active" if self.receiver.active else "ready" if self.receiver.ready else "unavailable",
-                                 "" if self.receiver.ready else "暂时无法接受远控连接")
+                    self.publish("active" if self.sdk.active else "connecting" if self.sdk.request_pending else "ready")
                 except (ProtocolError, ValueError, TypeError):
                     print("RejectedInvalidRemoteCommand", file=sys.stderr, flush=True)
 
@@ -165,6 +196,7 @@ class Worker:
                 self.action()
                 if self.shutdown:
                     break
+                client = None
                 try:
                     client = self.prepare()
                     if client is None:
@@ -173,19 +205,33 @@ class Worker:
                     attempt = 0
                 except Exception as error:
                     # Exception strings from HTTP/WS can include auth URLs.
-                    print(type(error).__name__ + ": RemoteWorkerOperationFailed", file=sys.stderr, flush=True)
-                    self.publish("error", "无法连接远控服务，请检查网络后重试")
+                    self.last_failure = self.stage + "/" + type(error).__name__
+                    print(self.last_failure, file=sys.stderr, flush=True)
+                    message = ("远控传输连接已断开，正在重试" if self.stage.startswith("sdk-")
+                               else "远控云服务连接中断，正在重试")
+                    self.publish("error", message)
                     attempt += 1
                 finally:
                     self.connection = None
-                    self.receiver.stop()
+                    try:
+                        self.receiver.stop(record=self.sdk.active)
+                    finally:
+                        self.sdk.close()
+                        if client is not None:
+                            try:
+                                client.set_receiver_ready(False)
+                            except Exception:
+                                print("RemoteReceiverStatusUpdateFailed", file=sys.stderr, flush=True)
                 deadline = time.monotonic() + min(30, 2 ** min(attempt, 5))
                 while not self.shutdown and time.monotonic() < deadline:
                     if self.action() == "reload":
                         break
                     time.sleep(.1)
         finally:
-            self.receiver.stop()
+            try:
+                self.receiver.stop(record=self.sdk.active)
+            finally:
+                self.sdk.close()
             self.publish("disabled")
 
 

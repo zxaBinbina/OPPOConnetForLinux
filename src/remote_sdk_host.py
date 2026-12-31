@@ -34,6 +34,7 @@ class SdkDesktopHost:
         self.sequence, self.pending, self.pending_bytes = send_sequence, {}, 0
         self.binding = None
         self.closed = False
+        self.starting_capture = False
         self.deadline = self.clock() + handshake_timeout
         self.peer, self.sdk = SdkPeerStream(), SdkStream()
         self.receiver = SdkPeerReceiver(self._control, receive_sequence=receive_sequence)
@@ -75,7 +76,14 @@ class SdkDesktopHost:
     def _message(self, message):
         if message.kind in (PLUGIN_READY, PLUGIN_READY_LEGACY):
             if self.handshake.accept(message):
-                self.media.start(authorized=True, **self.capture_settings)
+                if hasattr(self.media.capture, "begin"):
+                    self.media.capture.begin(authorized=True, **self.capture_settings)
+                    self.starting_capture = True
+                    self.deadline = self.clock() + self.handshake_timeout
+                else:
+                    self.media.start(authorized=True, **self.capture_settings)
+            return 0
+        if self.starting_capture:
             return 0
         if not self.active:
             raise ProtocolError("SDK plugin confirmation required before desktop data")
@@ -112,6 +120,8 @@ class SdkDesktopHost:
     def feed_unreliable(self, data):
         try:
             self._check()
+            if self.starting_capture:
+                return 0
             if not self.active or self.binding is None:
                 raise ProtocolError("confirmed SDK desktop business required for unreliable data")
             packet = SdkPeerPacket.decode(data)
@@ -129,6 +139,12 @@ class SdkDesktopHost:
     def pump(self, timeout=.1):
         try:
             self._check()
+            if self.starting_capture:
+                geometry = self.media.capture.poll_start()
+                if geometry is None:
+                    return False
+                self.media.activate(geometry)
+                self.starting_capture = False
             if not self.active or len(self.pending) > self.max_pending - 2:
                 return False
             return self.media.pump(timeout)
@@ -144,9 +160,10 @@ class SdkDesktopHost:
         if self.binding is not None:
             self.binding.revoke()
         try:
-            if self.media.active:
+            if self.media.active or self.starting_capture:
                 self.media.close()
         finally:
+            self.starting_capture = False
             self.handshake.close()
             self.pending.clear()
             self.pending_bytes = 0
