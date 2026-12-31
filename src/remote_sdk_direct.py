@@ -24,13 +24,16 @@ class DirectOffer:
 
 
 class DirectPeer:
-    def __init__(self, sock, endpoint, registry, capture_factory, now, clock, join_relay, data_reply=None):
+    def __init__(self, sock, endpoint, registry, capture_factory, now, clock, join_relay, data_reply=None,
+                 file_receiver_factory=None, sound_sender_factory=None):
         self.sock, self.endpoint = sock, endpoint
         self.registry, self.capture_factory, self.clock = registry, capture_factory, clock
         self.handshake = OrayHandshake(sock.getsockname()[1], endpoint[1], initiator=False, enable_chacha=True)
         self.channel = self.desktop = None
         self.join_relay = join_relay
         self.data_reply = data_reply
+        self.file_receiver_factory = file_receiver_factory
+        self.sound_sender_factory = sound_sender_factory
         self.shared = False
         self.peer_stream = SdkPeerStream()
         self.send_reliable = None
@@ -79,7 +82,8 @@ class DirectPeer:
                 self.send_reliable = self.channel.send
                 self.desktop = SdkDesktopHost(self.registry, token_hex(16), self.capture_factory(), self.send_reliable,
                                               established=True, clock=self.clock, allow_route_opening=True,
-                                              data_reply=self.data_reply)
+                                              data_reply=self.data_reply, file_receiver_factory=self.file_receiver_factory,
+                                              sound_sender_factory=self.sound_sender_factory)
             else:
                 self.close()
             self.last_received = now
@@ -158,12 +162,14 @@ class SdkDirectPeers:
     """Bounded candidate set for one cloud request."""
 
     def __init__(self, sock, registry, capture_factory, *, clock=time.monotonic, events=None, join_relay=None,
-                 data_reply=None):
+                 data_reply=None, file_receiver_factory=None, sound_sender_factory=None):
         self.sock, self.registry, self.capture_factory, self.clock = sock, registry, capture_factory, clock
         self.offers, self.peers = {}, {}
         self.events = events if events is not None else Counter()
         self.join_relay = join_relay or (lambda name, send: None)
         self.data_reply = data_reply
+        self.file_receiver_factory = file_receiver_factory
+        self.sound_sender_factory = sound_sender_factory
 
     @property
     def authorized(self):
@@ -196,7 +202,7 @@ class SdkDirectPeers:
             if packet.kind != 4:
                 return
             peer = DirectPeer(self.sock, source, self.registry, self.capture_factory, now, self.clock,
-                              self.join_relay, self.data_reply)
+                              self.join_relay, self.data_reply, self.file_receiver_factory, self.sound_sender_factory)
             self.peers[source] = peer
             self.events["direct_peer_handshake"] += 1
         try:
@@ -208,7 +214,8 @@ class SdkDirectPeers:
             if not had_desktop and peer.desktop is not None:
                 self.events["direct_peer_connected"] += 1
             if not had_binding and peer.desktop is not None and peer.desktop.binding is not None and not peer.shared:
-                self.events["direct_data_bound" if peer.desktop.data_bound else "direct_desktop_bound"] += 1
+                business = 'data' if peer.desktop.data_bound else peer.desktop.binding.plugin
+                self.events['direct_' + business + '_bound'] += 1
             if had_desktop and peer.shared and not had_binding:
                 self.events["direct_route_joined"] += 1
         except (OSError, ProtocolError):

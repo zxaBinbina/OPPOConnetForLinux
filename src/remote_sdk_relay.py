@@ -71,7 +71,8 @@ def relay_request(hint):
 class SdkRelayChannel:
     """Framing and desktop state for one channel on the relay TLS connection."""
 
-    def __init__(self, local, remote, registry, capture_factory, send, clock, data_reply):
+    def __init__(self, local, remote, registry, capture_factory, send, clock, data_reply,
+                 file_receiver_factory=None, sound_sender_factory=None):
         self.local, self.remote, self.send = local, remote, send
         self.peer_buffer = bytearray()
         self.peer_prelude = False
@@ -82,7 +83,8 @@ class SdkRelayChannel:
         self.failure = ""
         self.desktop = SdkDesktopHost(registry, token_hex(16), capture_factory(), self._peer_data,
                                       established=True, clock=clock, allow_route_opening=True,
-                                      data_reply=data_reply)
+                                      data_reply=data_reply, file_receiver_factory=file_receiver_factory,
+                                      sound_sender_factory=sound_sender_factory)
 
     def _peer_data(self, data):
         self.send(RelayFrame(DATA, self.remote, self.local, data if self.peer_length_prefix else data[4:]))
@@ -161,10 +163,12 @@ class SdkRelayChannel:
 
 class SdkRelayPeer:
     def __init__(self, hint, endpoint, registry, capture_factory, *, clock=time.monotonic, events=None,
-                 data_reply=None):
+                 data_reply=None, file_receiver_factory=None, sound_sender_factory=None):
         self.hint, self.endpoint, self.clock = hint, endpoint, clock
         self.registry, self.capture_factory = registry, capture_factory
         self.data_reply = data_reply
+        self.file_receiver_factory = file_receiver_factory
+        self.sound_sender_factory = sound_sender_factory
         self.request = relay_request(hint)
         self.deadline = clock() + 10
         self.stream = RelayStream()
@@ -236,7 +240,7 @@ class SdkRelayPeer:
         local = self.next_channel
         self.next_channel += 1
         channel = SdkRelayChannel(local, remote, self.registry, self.capture_factory, self._send,
-                                  self.clock, self.data_reply)
+                                  self.clock, self.data_reply, self.file_receiver_factory, self.sound_sender_factory)
         self.channels[local] = channel
         self._send(RelayFrame(OPEN, remote, local))
         self.events["forward_route_established"] += 1
@@ -295,7 +299,8 @@ class SdkRelayPeer:
                     if channel.route_name is not None:
                         self.events["forward_mp_route"] += 1
                 if desktop.binding is not None and not bound:
-                    self.events["forward_data_bound" if desktop.data_bound else "forward_desktop_bound"] += 1
+                    business = 'data' if desktop.data_bound else desktop.binding.plugin
+                    self.events['forward_' + business + '_bound'] += 1
                 for control, count in (desktop.opening_controls - controls).items():
                     self.events["forward_opening_" + control] += count
 

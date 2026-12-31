@@ -2,6 +2,7 @@
 from __future__ import annotations
 import base64
 import json
+import os
 import queue
 import subprocess
 import threading
@@ -24,8 +25,12 @@ class NativeDesktopCapture:
         self.send_lock = threading.Lock()
         self.info = {}
         self.error = ""
+        self.denied_actions = 0
+        self.screen_change = None
+        self.screen_result = None
         self.closing = False
-        self.input = InputDispatcher(self._input)
+        kde = 'KDE' in os.environ.get('XDG_CURRENT_DESKTOP', '').upper().split(':')
+        self.input = InputDispatcher(self._input, system_action=self.system_action if kde else None)
 
     def _send(self, command):
         data = (json.dumps(command, separators=(",", ":")) + "\n").encode()
@@ -39,6 +44,38 @@ class NativeDesktopCapture:
 
     def _input(self, operation):
         self._send({"action": "input", **operation})
+
+    def release_input(self):
+        self.input.release(preserve_pointer_options=True)
+        self.input.authorize(self.info['logical_width'], self.info['logical_height'])
+
+    def system_action(self, name):
+        self._send({'action': 'desktop_action', 'name': name})
+
+    def set_bitrate(self, bitrate):
+        self._send({'action': 'bitrate', 'bitrate': bitrate})
+
+    def switch_screen(self, index):
+        with self.state_lock:
+            if self.screen_change is not None or not 0 <= index < len(self.info.get('screens', ())):
+                return False
+            self.input.release(preserve_pointer_options=True)
+            self.screen_change = index
+            self.screen_result = None
+            self.started.clear()
+            self._send({'action': 'switch_screen', 'screen': index})
+            return True
+
+    def poll_screen(self):
+        with self.state_lock:
+            if self.error or self.closing:
+                raise ProtocolError(self.error or 'native desktop capture is closing')
+            if self.screen_result is not None and self.started.is_set():
+                result = self.screen_result
+                self.screen_change = self.screen_result = None
+                self.input.authorize(self.info['logical_width'], self.info['logical_height'])
+                return result, dict(self.info)
+            return None
 
     def start(self, *, authorized: bool, fps=30, bitrate=4000, timeout=30):
         self.begin(authorized=authorized, fps=fps, bitrate=bitrate)
@@ -57,6 +94,8 @@ class NativeDesktopCapture:
                 or not 1 <= fps <= 60 or not 256 <= bitrate <= 20000):
             raise ProtocolError("invalid desktop capture state or settings")
         self.closing, self.error, self.info = False, "", {}
+        self.denied_actions = 0
+        self.screen_change = self.screen_result = None
         self.started.clear()
         self.failed.clear()
         self.frames = queue.Queue(maxsize=4)
@@ -102,14 +141,29 @@ class NativeDesktopCapture:
                 if not isinstance(event, dict):
                     raise ProtocolError("invalid native media event")
                 if event.get("event") == "started":
-                    if self.info or any(type(event.get(key)) is not int or not 1 <= event[key] <= 16384
+                    screen = event.get('screen', 0)
+                    if any(type(event.get(key)) is not int or not 1 <= event[key] <= 16384
                            for key in ("width", "height", "logical_width", "logical_height")):
                         raise ProtocolError("invalid native capture geometry")
                     if type(event.get("devices")) is not int or event["devices"] & 3 != 3:
                         raise ProtocolError("native capture did not grant keyboard and pointer")
+                    screens = event.get('screens', [[event['logical_width'], event['logical_height']]])
+                    if (not isinstance(screens, list) or not 1 <= len(screens) <= 16
+                            or any(not isinstance(size, list) or len(size) != 2
+                                   or any(type(value) is not int or not 1 <= value <= 16384 for value in size)
+                                   for size in screens)
+                            or type(screen) is not int or not 0 <= screen < len(screens)
+                            or screens[screen] != [event['logical_width'], event['logical_height']]):
+                        raise ProtocolError('invalid native screen list')
                     with self.state_lock:
+                        if self.info and (self.screen_change != screen or self.screen_result is not None):
+                            raise ProtocolError('unexpected native screen change')
+                        if self.screen_change is not None:
+                            self.frames = queue.Queue(maxsize=4)
+                            self.screen_result = True
                         self.info = {key: event[key] for key in
                                      ("width", "height", "logical_width", "logical_height", "devices")}
+                        self.info.update(screen=screen, screens=screens)
                 elif event.get("event") == "frame":
                     frame = {key: event.get(key) for key in ("codec", "width", "height", "pts_ns", "keyframe")}
                     frame["data"] = base64.b64decode(event["data"], validate=True)
@@ -119,13 +173,23 @@ class NativeDesktopCapture:
                             or not 1 <= len(frame["data"]) <= 2 * 1024 * 1024
                             or not frame["data"].startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01"))):
                         raise ProtocolError("unsupported native media frame")
-                    try:
-                        self.frames.put_nowait(frame)
-                    except queue.Full:
-                        raise ProtocolError("native media consumer is too slow") from None
-                    self.started.set()  # Input becomes available after the first frame.
+                    with self.state_lock:
+                        if self.screen_change is not None and self.screen_result is None:
+                            continue  # The previous source is draining before the new stream starts.
+                        try:
+                            self.frames.put_nowait(frame)
+                        except queue.Full:
+                            raise ProtocolError("native media consumer is too slow") from None
+                        self.started.set()  # Input becomes available after the first frame.
                 elif event.get("event") == "error":
                     raise ProtocolError("native desktop capture/input failed")
+                elif event.get("event") == "action_denied":
+                    self.denied_actions += 1
+                elif event.get('event') == 'switch_failed':
+                    with self.state_lock:
+                        if self.screen_change is not None:
+                            self.screen_result = False
+                            self.started.set()
                 elif event.get("event") == "stopped":
                     raise ProtocolError("native desktop capture ended")
                 else:

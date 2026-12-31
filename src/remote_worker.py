@@ -18,6 +18,7 @@ from remote_cloud import CloudConfig, RemoteCloudClient, compact_json, decode_fo
 from remote_control import RemoteSettingsStore
 from remote_protocol import ProtocolError
 from remote_sdk_backend import SdkReceiverBackend
+from remote_sdk_sound import MonitorAudio
 from remote_session import ReceiverSession, START_COMMANDS, STOP_COMMANDS
 from websockets.sync.client import connect
 
@@ -27,7 +28,9 @@ class Worker:
         self.paths = paths
         self.settings_store = RemoteSettingsStore(paths.config)
         self.account_store = AccountSessionStore(paths.config)
-        self.sdk = SdkReceiverBackend(lambda: NativeDesktopCapture(paths))
+        self.sdk = SdkReceiverBackend(
+            lambda: NativeDesktopCapture(paths), downloads=paths.downloads,
+            sound_capture_factory=MonitorAudio if MonitorAudio.available() else None)
         self.receiver = ReceiverSession(backend=self.sdk, history_path=paths.config / "remote-history.json")
         self.actions = queue.Queue(maxsize=64)
         self.shutdown = False

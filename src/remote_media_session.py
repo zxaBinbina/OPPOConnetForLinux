@@ -58,6 +58,11 @@ class DesktopMediaSession:
         self.send(image_info(geometry["width"], geometry["height"]).encode())
         return dict(geometry)
 
+    def change_screen(self, geometry):
+        self.pending.clear()
+        self.sent_frame = False
+        self.activate(geometry)
+
     def pump(self, timeout=.1) -> bool:
         if not self.active:
             raise ProtocolError("desktop media session is not active")

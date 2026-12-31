@@ -286,7 +286,8 @@ class DesktopInputTests(unittest.TestCase):
         self.assertTrue(dispatcher.dispatch(DesktopMessage(0xF2, 0x4A, struct.pack("<I", 1))))
         self.assertEqual(dispatcher.pointer_mode, 1)
         self.assertFalse(operations)
-        self.assertIsNone(decode_input(DesktopMessage(0xF2, 0x4C, bytes(12))))
+        self.assertEqual(decode_input(DesktopMessage(0xF2, 0x4C, bytes(12))),
+                         {"type": "pointer_origin", "sensitivity": 0, "x": 0, "y": 0})
         self.assertIsNone(decode_input(DesktopMessage(0xF2, 0x17, bytes(4))))
         self.assertEqual(decode_input(DesktopMessage(1, 0xB4, struct.pack("<I", 1))),
                          {"type":"desktop_mode", "value":1})

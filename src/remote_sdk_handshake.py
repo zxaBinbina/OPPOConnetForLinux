@@ -114,11 +114,12 @@ class HostPluginHandshake:
         self.result.message()
         self.state = "new"
 
-    def begin(self, *, bound=False):
+    def begin(self, *, bound=False, desktop_login=True):
         if bound is not True or self.state != "new":
             raise ProtocolError("bound SDK business required for plugin handshake")
         try:
-            self.send_message(SdkSessionData(self.result.message().encode()).message())
+            if desktop_login:
+                self.send_message(SdkSessionData(self.result.message().encode()).message())
             self.state = "waiting"
         except Exception:
             self.state = "closed"

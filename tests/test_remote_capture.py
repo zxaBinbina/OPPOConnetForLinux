@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import os
+import struct
 import sys
 import tempfile
 import time
@@ -83,6 +84,19 @@ class DesktopCaptureTests(unittest.TestCase):
         self.assertEqual([value["pts_ns"] for value in frames], [0, 1, 2, 3])
         self.assertEqual([value["data"][-1] for value in frames], [0, 1, 2, 3])
         self.assertEqual([value["keyframe"] for value in frames], [True, False, False, False])
+
+    def test_relative_mouse_and_accumulated_wheel_reach_worker_ipc(self):
+        self.capture.start(authorized=True, timeout=2)
+        self.capture.dispatch(DesktopMessage(None, 3, struct.pack('<BBbBhh', 1, 0, 0, 2, -1000, 2000)))
+        for _ in range(2):
+            self.capture.dispatch(DesktopMessage(None, 3, struct.pack('<BBbBhh', 11, 0, 60, 0, -1, -1)))
+        self.capture.close()
+        commands = [json.loads(line) for line in self.paths.log.read_text().splitlines()]
+        inputs = [value for value in commands if value['action'] == 'input']
+        self.assertEqual(inputs, [
+            {'action': 'input', 'type': 'motion_relative', 'dx': -58, 'dy': 88},
+            {'action': 'input', 'type': 'axis', 'axis': 0, 'steps': -1},
+        ])
 
     def test_overload_revokes_input_and_stops_worker_instead_of_dropping_frames(self):
         self.capture.start(authorized=True, timeout=2)

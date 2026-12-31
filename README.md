@@ -6,6 +6,8 @@
 
 Windows 中文测试脚本按 ANSI / GBK 打包。软件英文显示名沿用用户指定的 `Official OPPO Connect For Linux`。早期云信令实现和 Windows 记录器的验证见 [远控移植续接进展](reports/远控移植续接进展.md)。
 
+无人值守续接补齐了手机键盘授权回执和 Unicode 文本输入处理，接入 KDE 快捷键、锁屏、显示器切换、画质、电脑声音、手机发文件至电脑及关机／重启。新增功能已离线验证，手机端到端联调待恢复。隐私屏需要桌面合成器支持，目前返回关闭／不支持。详见 [桌面菜单与键盘移植](reports/远控桌面菜单与键盘移植.md)。
+
 桌面远控会向 KDE 请求保存屏幕共享和键鼠授权。首次连接时，请在电脑上选择要共享的屏幕并允许保存。后续连接会继续使用最近一次获得的 Portal 恢复令牌。若 KDE 撤销权限或原来共享的屏幕已不可用，KDE 会再次请求授权。
 
 当前优先推进同账号免确认连接：本机 Heytap 发现摘要、LanSdp 校验与自动连接策略已接入；真实官方录制包含两次 OOBKEY 协商，均到达 Finished 并进入后续加密通信，本机摘要与 Windows、手机对应一致。OOB 512 编解码与版本协商已实现，10 个明文消息全部通过生产解码器，含盐账号标识在 4 个 Hello 中匹配。NDSF 授权和 TrustRing 密钥查询已实测走通，新增登记签名、证书链校验、OIPC 解密与会话绑定的后台同步。本机登记仍返回业务 500，OOB 证明和会话加密尚未完成，自动认证就绪状态保持关闭。最新实现与验证见 [TrustRing 续接进展](reports/TrustRing续接进展.md)，录制与此前阶段见 [同账号无感连接实现进展](reports/同账号无感连接实现进展.md)。
@@ -24,7 +26,7 @@ Windows 中文测试脚本按 ANSI / GBK 打包。软件英文显示名沿用用
 
 连接后端是 Linux ELF 程序，界面使用 PySide6 / Qt，不通过 Wine。后端来自 MIT 开源项目 [RuriMeiko/oplus-connect-linux](https://github.com/RuriMeiko/oplus-connect-linux)，固定到 `4114491019c040ac26dd5c3af23160ae68055a10`，保留在 `native/oplus-connectd` 中并附许可证和来源记录。
 
-需要系统 Rust / Cargo、PySide6、GStreamer 运行库，以及 `wl-clipboard` 和 KDE 通知服务。当前 Fedora 缺失的 GStreamer app 开发文件由构建脚本下载并解包到项目 `work/native-sysroot`，不需要管理员权限。Cargo 依赖使用仓库中的锁文件。
+需要系统 Rust / Cargo、PySide6、GStreamer 运行库，以及 `wl-clipboard` 和 KDE 通知服务。远控电脑声音使用 PyGObject、GStreamer Opus/RTP 插件与 PipeWire 的 PulseAudio 兼容监听源。当前 Fedora 缺失的 GStreamer app 开发文件由构建脚本下载并解包到项目 `work/native-sysroot`，不需要管理员权限。Cargo 依赖使用仓库中的锁文件。
 
 界面提供扫码配对、文件列表与分页、收发文件、编辑回写、通知、剪贴板设置、统一账号、云便签及托盘。实验配对数据位于 `work/native-config`；IPC 位于用户运行目录下按项目区分的私有目录。接收文件使用系统下载目录中的 `O+Connect` 子目录。具体实机结果见 [当前进展](reports/当前进展.md)。
 
@@ -33,7 +35,7 @@ python3 -m unittest discover -s tests -p 'test_native*.py' -v
 ./scripts/run-native.sh --smoke-test --screenshot logs/native-smoke.png
 ```
 
-当前完整后端测试 102 项通过、1 项上游 Portal 交互测试忽略，release 构建通过。常规配对、文件传输、剪贴板和通知已有实机验证；同账号无感认证与官方手机远控仍须完成实现及端到端验证。早期原生路线记录见 [原生实现](reports/原生实现.md)。
+当前 Rust 后端测试 113 项通过，1 项 Portal 交互测试未运行，release 构建通过。常规配对、文件传输、剪贴板和通知已有实机验证。早期原生路线记录见 [原生实现](reports/原生实现.md)。
 
 桌面安装脚本将原生入口和 Dolphin 的“通过 OPPO 互联发送到手机”菜单写入当前用户目录；`./scripts/uninstall-desktop.sh` 可移除这些入口。菜单发送需要原生客户端已连接手机。`python3 tools/probe_native.py` 使用合成设备检查 OAF 认证与断开状态，不代表真实手机配对。
 

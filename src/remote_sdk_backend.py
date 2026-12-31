@@ -10,21 +10,30 @@ from remote_protocol import MAX_DATAGRAM, ProtocolError
 from remote_sdk_data import desktop_status_reply
 from remote_sdk_direct import SdkDirectPeers
 from remote_sdk_endpoints import parse_sdk_endpoints
+from remote_sdk_files import RemoteFileReceiver
 from remote_sdk_protocol import ClientBootstrap, FORWARD_SERVER_HINT, PEER_CONNECT_REQUEST
 from remote_sdk_relay import SdkRelayPeer, relay_request
 from remote_sdk_routes import ForwardServerHint, IPv4Route, PeerConnectOffer
+from remote_sdk_sound import RemoteSoundSender
 from remote_sdk_udp import SdkUdpControl
 from remote_session import ProtocolGap
 
 
 class SdkReceiverBackend:
-    def __init__(self, capture_factory, *, clock=time.monotonic):
+    def __init__(self, capture_factory, *, clock=time.monotonic, downloads=None, sound_capture_factory=None):
         self.capture_factory, self.clock = capture_factory, clock
         self.sock = self.control = self.direct = None
         self.request_pending = False
         self.relays = {}
         self.endpoints = ()
         self.events = Counter()
+        self.file_receiver_factory = None
+        self.sound_sender_factory = None
+        if downloads is not None:
+            self.file_receiver_factory = lambda: RemoteFileReceiver(downloads, allowed=lambda: self.active)
+        if sound_capture_factory is not None:
+            self.sound_sender_factory = lambda: RemoteSoundSender(
+                allowed=lambda: self.active, capture=sound_capture_factory())
 
     @property
     def ready(self):
@@ -35,6 +44,9 @@ class SdkReceiverBackend:
     @property
     def active(self):
         return bool((self.direct and self.direct.active) or any(relay.active for relay in self.relays.values()))
+
+    def _data_reply(self, data):
+        return desktop_status_reply(data, allow_files=self.file_receiver_factory is not None and self.active)
 
     def open(self, registration, *, lan_addresses=()):
         bootstrap = ClientBootstrap.from_registration(registration)
@@ -77,7 +89,8 @@ class SdkReceiverBackend:
             self.control.start(registration, int(self.clock() * 1000))
             self.direct = SdkDirectPeers(self.sock, self.control.client.registry, self.capture_factory,
                                          clock=self.clock, events=self.events, join_relay=self._join_relay,
-                                         data_reply=desktop_status_reply)
+                                         data_reply=self._data_reply, file_receiver_factory=self.file_receiver_factory,
+                                         sound_sender_factory=self.sound_sender_factory)
         except Exception:
             self.close()
             raise
@@ -86,7 +99,12 @@ class SdkReceiverBackend:
         if not self.ready or event not in (1, 5):
             raise ProtocolGap("desktop SDK session unavailable")
         owner = str(command["body"]["currentDevice"]["deviceId"])
-        body = self.control.client.issue(owner, (0, 4) if event == 5 else (0,),
+        types = (0, 4) if event == 5 else (0,)
+        if event == 5 and self.file_receiver_factory is not None:
+            types += (7,)
+        if event == 5 and self.sound_sender_factory is not None:
+            types += (13,)
+        body = self.control.client.issue(owner, types,
                                          authorized=True, license="noLicense")
         self.request_pending = True
         self.events["session_granted"] += 1
@@ -117,7 +135,9 @@ class SdkReceiverBackend:
             self.events["forward_route_refused"] += 1
             return
         relay = SdkRelayPeer(hint, endpoint, self.control.client.registry, self.capture_factory,
-                             clock=self.clock, events=self.events, data_reply=desktop_status_reply)
+                             clock=self.clock, events=self.events, data_reply=self._data_reply,
+                             file_receiver_factory=self.file_receiver_factory,
+                             sound_sender_factory=self.sound_sender_factory)
         self.relays[hint.route_name] = relay
         # The control reply acknowledges scheduling the relay connector. The
         # connector receives the PHSRC response asynchronously.

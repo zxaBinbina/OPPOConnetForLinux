@@ -13,7 +13,7 @@ from remote_sdk_client import SdkClientRegistration
 from remote_sdk_endpoints import parse_sdk_endpoints, registration_extra_fields
 from remote_sdk_handshake import PluginConnectRequest, PluginConnectResult, plugin_confirmation
 from remote_sdk_host import SdkDesktopHost
-from remote_sdk_protocol import (ClientListenState, ClientRegisterRequest, SdkMessage,
+from remote_sdk_protocol import (SESSION_DATA, ClientListenState, ClientRegisterRequest, SdkMessage,
                                  SdkPeerHello, SdkPeerPacket, SdkPeerStream, SdkSessionData)
 from remote_sdk_udp import SdkUdpControl
 from test_remote_sdk_session import Capture
@@ -267,6 +267,141 @@ class LifecycleTests(unittest.TestCase):
         host.feed_reliable(SdkPeerPacket(0, 0, plugin_confirmation().encode(), 2).stream_frame())
         self.assertEqual(self.capture.started, 1)
 
+    def test_pending_portal_retains_latest_configuration_but_never_replays_keys(self):
+        host, hello = self.open_host()
+        self.capture.begin = lambda **settings: None
+        self.capture.poll_start = lambda: self.capture.start(authorized=True)
+        host.feed_reliable(hello.stream_frame())
+        sequence = 0
+        def send(data):
+            nonlocal sequence
+            sequence += 1
+            host.feed_reliable(SdkPeerPacket(0, 0, SdkSessionData(data).message().encode(), sequence).stream_frame())
+        mode = lambda value: DesktopMessage(0xF2, 0x4A, struct.pack('<I', value)).encode()
+        key = bytes.fromhex('040000000400000011000000')
+        send(mode(0) + key)
+        self.assertTrue(host.starting_capture)
+        send(mode(1) + key)
+        self.assertFalse(self.capture.operations)
+        self.assertEqual(len(host.setup_controls), 1)
+        for gain, x, y in ((150, 8192, 24576), (0, 16384, 16384)):
+            send(DesktopMessage(0xf2, 0x4c, struct.pack('<III', gain, x, y)).encode())
+        host.pump(0)
+        self.assertTrue(host.active)
+        self.assertTrue(self.capture.input.pointer_mode)
+        self.assertEqual(self.capture.input.pointer_sensitivity, 150)
+        self.assertEqual(self.capture.input.pointer_origin, (16384, 16384))
+        self.assertFalse(self.capture.input.held_keys)
+        self.assertFalse(host.setup_controls)
+        send(key)
+        self.assertEqual(self.capture.input.held_keys, {29})
+        host.close()
+        self.assertFalse(self.capture.input.held_keys)
+
+    def test_fragment_crossing_portal_boundary_preserves_framing_without_replaying_input(self):
+        for tail_is_control in (False, True):
+            with self.subTest(control=tail_is_control):
+                self.setUp()
+                host, hello = self.open_host()
+                self.capture.begin = lambda **settings: None
+                self.capture.poll_start = lambda: self.capture.start(authorized=True)
+                host.feed_reliable(hello.stream_frame())
+                setup = DesktopMessage(0xF2, 0x0C, bytes(4)).encode()
+                key = bytes.fromhex('040000000400000011000000')
+                control = DesktopMessage(0xF2, 0x4A, struct.pack('<I', 1)).encode()
+                tail = control if tail_is_control else key
+                def send(data, sequence):
+                    host.feed_reliable(SdkPeerPacket(0, 0, SdkSessionData(data).message().encode(), sequence).stream_frame())
+                send(setup + tail[:5], 1)
+                host.pump(0)
+                self.assertTrue(host.active)
+                self.assertTrue(host.discard_setup_tail)
+                send(tail[5:] + DesktopMessage(None, 4, bytes.fromhex('41000000')).encode(), 2)
+                self.assertFalse(host.discard_setup_tail)
+                self.assertEqual(self.capture.input.held_keys, {30})
+                self.assertEqual(bool(self.capture.input.pointer_mode), tail_is_control)
+                host.close()
+
+    def test_phone_desktop_actions_and_keyboard_use_bound_session_and_portal(self):
+        host, hello = self.open_host()
+        self.capture.begin = lambda **settings: None
+        def finish_capture():
+            geometry = self.capture.start(authorized=True)
+            return {**geometry, 'screen': 0, 'screens': [[1280, 960], [1920, 1080]]}
+        self.capture.poll_start = finish_capture
+        self.capture.set_bitrate = lambda bitrate: self.capture.operations.append(('bitrate', bitrate))
+        self.capture.release_input = lambda: self.capture.input.release()
+        self.capture.system_action = lambda name: self.capture.operations.append(('power', name))
+        host.feed_reliable(hello.stream_frame())
+        sequence = 0
+        def send(*messages):
+            nonlocal sequence
+            sequence += 1
+            wire = b''.join(message.encode() for message in messages)
+            return host.feed_reliable(SdkPeerPacket(0, 0, SdkSessionData(wire).message().encode(), sequence).stream_frame())
+        def responses():
+            stream = SdkPeerStream()
+            for packet in stream.feed(b''.join(self.reliable)):
+                if packet.command == 0:
+                    message = SdkMessage.decode(packet.body)
+                    if message.kind == SESSION_DATA:
+                        yield DesktopMessage.decode(SdkSessionData.decode(message).data)
+        control = DesktopMessage(1, 0x1c, bytes((1, 0, 0, 0)))
+        auth = DesktopMessage(0xf2, 0x4d, struct.pack('<II', 23, 1))
+        power = DesktopMessage(None, 6, bytes(4) + bytes((2, 0, 0, 0)), b'\x06\0\0')
+        screen_list = DesktopMessage(0xf2, 0x14, b'')
+        send(control, auth, power, screen_list)
+        self.assertFalse(self.capture.operations)
+        self.assertNotIn('f2 4d', [message.type_label for message in responses()])
+        host.pump(0)
+        replies = {message.type_label: message.body for message in responses()}
+        self.assertEqual(replies['f2 4d'], struct.pack('<II', 23, 0))
+        self.assertEqual(replies['f2 09'], b'')
+        self.assertEqual(replies['f2 15'][0], 2)
+        self.assertFalse(self.capture.operations)  # Pre-consent power request was discarded.
+        ctrl_c = [DesktopMessage(None, 4, bytes.fromhex(raw))
+                  for raw in ('a2000000', '43000000', '43000100', 'a2000100')]
+        text = DesktopMessage(None, 0x1f, struct.pack('<I', 3) + '中😀'.encode('utf-16-le'))
+        self.assertEqual(send(*ctrl_c, text), 5)
+        self.assertEqual([op['keysym'] for op in self.capture.operations if op['type'] == 'keysym' and op['pressed']],
+                         [0x01004E2D, 0x0101F600])
+        self.assertFalse(self.capture.input.held_keys)
+        settings = b'layer=1;encoding=3;format=1;mode=5'
+        send(DesktopMessage(1, 0x1d, struct.pack('<I', len(settings)) + settings + bytes(4)))
+        send(power)
+        self.assertEqual(self.capture.operations[-2:], [('bitrate', 8000), ('power', 'reboot')])
+        send(DesktopMessage(None, 6, power.body))  # Different top-level command flags.
+        self.assertEqual(self.capture.operations.count(('power', 'reboot')), 1)
+        send(DesktopMessage(1, 0x1c, bytes((0, 1, 0, 0))), power, *ctrl_c)
+        self.assertEqual(self.capture.operations.count(('power', 'reboot')), 1)
+        self.assertEqual(host.opening_controls['key_forwarded'], 4)
+        self.assertFalse(self.capture.input.held_keys)
+
+    def test_screen_switch_waits_for_capture_and_renegotiates_geometry(self):
+        host, hello = self.open_host()
+        original = self.capture.start
+        self.capture.start = lambda **settings: {**original(**settings), 'screen': 0,
+                                                    'screens': [[1280, 960], [1920, 1080]]}
+        requests = []
+        self.capture.switch_screen = lambda index: requests.append(index) is None and index == 1
+        self.capture.poll_screen = lambda: None
+        host.feed_reliable(hello.stream_frame())
+        host.feed_reliable(SdkPeerPacket(0, 0, plugin_confirmation().encode(), 1).stream_frame())
+        change = DesktopMessage(0xf2, 0x12, bytes((1, 0, 0, 0)))
+        payload = SdkSessionData(change.encode()).message().encode()
+        host.feed_reliable(SdkPeerPacket(0, 0, payload, 2).stream_frame())
+        self.assertEqual(requests, [1])
+        self.assertFalse(host.pump(0))
+        self.assertEqual(host.media.geometry['screen'], 0)
+        self.capture.poll_screen = lambda: (True, {**host.media.geometry, 'screen': 1, 'width': 960, 'height': 540})
+        host.media.sent_frame = True
+        host.media.frame_id = 42
+        host.media.pending[41] = 0
+        self.assertFalse(host.pump(0))
+        self.assertEqual(host.media.geometry['screen'], 1)
+        self.assertFalse(host.media.sent_frame or host.media.pending)
+        self.assertEqual(host.media.frame_id, 42)
+        self.assertEqual(host.opening_controls['screen_switched'], 1)
     def test_bad_unreliable_pointer_leaves_the_bound_desktop_running(self):
         host, hello = self.open_host()
         host.feed_reliable(hello.stream_frame())

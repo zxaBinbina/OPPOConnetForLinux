@@ -884,6 +884,7 @@ pub(crate) struct PortalSession {
     logical_h: u32,
     devices: u32,
     restore_token: Option<String>,
+    streams: Vec<(u32, u32, u32)>,
 }
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
@@ -1076,7 +1077,7 @@ async fn acquire_portal_with_persistence(
     let mut opts: HashMap<&str, ZValue> = HashMap::new();
     opts.insert("handle_token", ZValue::from(token.as_str()));
     opts.insert("types", ZValue::from(if mode == 1 { 4u32 } else { 1u32 }));
-    opts.insert("multiple", ZValue::from(false));
+    opts.insert("multiple", ZValue::from(persist));
     opts.insert("cursor_mode", ZValue::from(2u32));
     portal_call(
         &conn,
@@ -1152,10 +1153,19 @@ async fn acquire_portal_with_persistence(
         logical_h: lh,
         devices,
         restore_token,
+        streams,
     })
 }
 
 impl PortalSession {
+    pub(crate) async fn desktop_call<B>(&self, destination: &str, path: &str, interface: &str,
+                                        method: &str, body: &B) -> Result<()>
+    where B: serde::Serialize + zbus::zvariant::DynamicType,
+    {
+        self.conn.call_method(Some(destination), path, Some(interface), method, body).await?;
+        Ok(())
+    }
+
     pub(crate) fn take_restore_token(&mut self) -> Option<String> {
         self.restore_token.take()
     }
@@ -1164,8 +1174,27 @@ impl PortalSession {
         (self.node, self.logical_w, self.logical_h, self.devices)
     }
 
+    pub(crate) fn remote_streams(&self) -> &[(u32, u32, u32)] {
+        &self.streams
+    }
+
+    pub(crate) fn select_remote_stream(&mut self, index: usize) -> Result<()> {
+        let &(node, width, height) = self.streams.get(index).context("screen was not shared")?;
+        (self.node, self.logical_w, self.logical_h) = (node, width, height);
+        Ok(())
+    }
+
     pub(crate) fn duplicate_pipewire_fd(&self) -> std::io::Result<OwnedFd> {
         self.fd.try_clone()
+    }
+
+    pub(crate) async fn open_pipewire_remote(&self) -> Result<OwnedFd> {
+        let opts: HashMap<&str, ZValue> = HashMap::new();
+        let result = self.conn.call_method(
+            Some(PORTAL_DEST), PORTAL_PATH, Some("org.freedesktop.portal.ScreenCast"),
+            "OpenPipeWireRemote", &(&self.session_obj, opts),
+        ).await?;
+        Ok(result.body().deserialize::<ZOwnedFd>()?.into())
     }
 
     pub(crate) async fn close_remote(&self) {
@@ -1173,6 +1202,16 @@ impl PortalSession {
             Some(PORTAL_DEST), self.session_path.as_str(),
             Some("org.freedesktop.portal.Session"), "Close", &(),
         ).await;
+    }
+
+    pub(crate) async fn notify_pointer_motion(&self, dx: f64, dy: f64) -> Result<()> {
+        let opts: HashMap<&str, ZValue> = HashMap::new();
+        self.conn.call_method(
+            Some(PORTAL_DEST), PORTAL_PATH,
+            Some("org.freedesktop.portal.RemoteDesktop"), "NotifyPointerMotion",
+            &(&self.session_obj, opts, dx, dy),
+        ).await.context("NotifyPointerMotion")?;
+        Ok(())
     }
 
     pub(crate) async fn notify_pointer_motion_absolute(&self, x: f64, y: f64) -> Result<()> {

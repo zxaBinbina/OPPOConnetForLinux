@@ -11,6 +11,7 @@ from native_backend import NativePaths
 
 paths = NativePaths.default()
 commands = [{"action": "input", "type": "keycode", "keycode": 29, "pressed": True},
+            {"action": "input", "type": "motion_relative", "dx": -58, "dy": 66},
             {"action": "start", "fps": 120},
             {"action": "start", "fps": True},
             {"action": "start", "bitrate": "4000"},
@@ -22,7 +23,7 @@ result = subprocess.run([str(paths.binary), "--remote-media"],
                         capture_output=True, timeout=10, env=paths.environment(), check=True)
 events = [json.loads(line) for line in result.stdout.splitlines()]
 assert [event.get("message") for event in events[:-1]] == [
-    "IPCCommandTooLarge", "InvalidIPCCommand", "InputNotAuthorizedOrInvalid",
+    "IPCCommandTooLarge", "InvalidIPCCommand", "InputNotAuthorizedOrInvalid", "InputNotAuthorizedOrInvalid",
     "InvalidEncoderSettings", "InvalidEncoderSettings", "InvalidEncoderSettings", "UnknownIPCCommand"]
 assert all(event["event"] == "error" for event in events[:-1])
 assert events[-1] == {"event": "stopped"}

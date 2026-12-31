@@ -13,7 +13,7 @@ use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use std::sync::{atomic::{AtomicBool, AtomicU32, Ordering}, Arc};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
@@ -58,7 +58,7 @@ fn encoder_chain(width: u32, height: u32, fps: u32, bitrate: u32) -> String {
         "queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
          videoconvert ! videoscale ! videorate drop-only=true max-rate={fps} ! \
          video/x-raw,format=I420,width={width},height={height},framerate=(fraction)[0/1,{fps}/1] ! \
-         x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate} key-int-max={fps} ! \
+         x264enc name=remote_encoder tune=zerolatency speed-preset=ultrafast bitrate={bitrate} key-int-max={fps} ! \
          h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
     )
 }
@@ -68,7 +68,7 @@ struct EncoderConfig {
     width: u32,
     height: u32,
     fps: u32,
-    bitrate: u32,
+    bitrate: Arc<AtomicU32>,
     started: Value,
 }
 
@@ -94,7 +94,8 @@ fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
         let EncoderConfig { node, width, height, fps, bitrate, started } = config;
         let result = (|| -> Result<()> {
             gst::init()?;
-            let chain = encoder_chain(width, height, fps, bitrate);
+            let mut applied_bitrate = bitrate.load(Ordering::Relaxed);
+            let chain = encoder_chain(width, height, fps, applied_bitrate);
             let description = format!(
                 "pipewiresrc fd={raw_fd} path={node} do-timestamp=true keepalive-time=1000 on-disconnect=error ! \
                  {chain} ! \
@@ -104,11 +105,17 @@ fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
                 .map_err(|_| anyhow!("remote encoder is not a pipeline"))?;
             let sink = pipeline.by_name("remote_sink").context("remote appsink missing")?
                 .downcast::<gst_app::AppSink>().map_err(|_| anyhow!("invalid remote appsink"))?;
+            let encoder = pipeline.by_name("remote_encoder").context("remote encoder missing")?;
             let outcome = (|| -> Result<()> {
                 pipeline.set_state(gst::State::Playing)?;
                 let mut announced = false;
                 let mut last_frame = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
+                    let requested_bitrate = bitrate.load(Ordering::Relaxed);
+                    if requested_bitrate != applied_bitrate {
+                        encoder.set_property("bitrate", requested_bitrate);
+                        applied_bitrate = requested_bitrate;
+                    }
                     if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
                         let buffer = sample.buffer().context("remote encoder returned no buffer")?;
                         let data = buffer.map_readable()?;
@@ -164,8 +171,11 @@ struct Capture {
     width: u32,
     height: u32,
     devices: u32,
+    fps: u32,
+    screen: usize,
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
+    bitrate: Arc<AtomicU32>,
     thread: Option<std::thread::JoinHandle<()>>,
     keys: BTreeSet<i32>,
     keysyms: BTreeSet<i32>,
@@ -180,7 +190,7 @@ impl Capture {
         }
         let token_path = crate::paths::config_dir().join("remote-portal-token");
         let mut portal = acquire_remote_portal(load_restore_token(&token_path).as_deref()).await?;
-        let (node, width, height, devices) = portal.remote_geometry();
+        let (_, width, height, devices) = portal.remote_geometry();
         if devices & 3 != 3 {
             portal.close_remote().await;
             return Err(anyhow!("RemoteDesktopPermissionIncomplete"));
@@ -188,23 +198,51 @@ impl Capture {
         if save_restore_token(&token_path, portal.take_restore_token().as_deref()).is_err() {
             tracing::warn!("Could not update the remote desktop Portal restore token");
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let ready = Arc::new(AtomicBool::new(false));
-        let (encoded_w, encoded_h) = encoder_size(width, height);
         let fd = match portal.duplicate_pipewire_fd() {
             Ok(fd) => fd,
             Err(error) => { portal.close_remote().await; return Err(error.into()); }
         };
-        let config = EncoderConfig { node, width: encoded_w, height: encoded_h, fps, bitrate,
+        let mut capture = Self { generation, portal, width, height, devices, fps, screen: 0,
+            stop: Arc::new(AtomicBool::new(false)), ready: Arc::new(AtomicBool::new(false)),
+            bitrate: Arc::new(AtomicU32::new(bitrate)), thread: None,
+            keys: BTreeSet::new(), keysyms: BTreeSet::new(), buttons: BTreeSet::new() };
+        if let Err(error) = capture.start_encoder(fd, tx, ended) {
+            capture.portal.close_remote().await;
+            return Err(error);
+        }
+        Ok(capture)
+    }
+
+    fn start_encoder(&mut self, fd: OwnedFd, tx: mpsc::Sender<Value>, ended: mpsc::UnboundedSender<EncoderExit>) -> Result<()> {
+        let (node, width, height, _) = self.portal.remote_geometry();
+        (self.width, self.height) = (width, height);
+        let (encoded_w, encoded_h) = encoder_size(width, height);
+        let screens: Vec<_> = self.portal.remote_streams().iter().take(16)
+            .map(|&(_, width, height)| [width, height]).collect();
+        let config = EncoderConfig { node, width: encoded_w, height: encoded_h,
+            fps: self.fps, bitrate: Arc::clone(&self.bitrate),
             started: json!({"event":"started", "logical_width":width, "logical_height":height,
-                           "width":encoded_w, "height":encoded_h, "devices":devices}) };
-        let encoder = spawn_encoder(fd, config, tx, Arc::clone(&stop), Arc::clone(&ready), ended, generation);
-        let thread = match encoder {
-            Ok(thread) => thread,
-            Err(error) => { portal.close_remote().await; return Err(error); }
-        };
-        Ok(Self { generation, portal, width, height, devices, stop, ready, thread: Some(thread),
-                  keys: BTreeSet::new(), keysyms: BTreeSet::new(), buttons: BTreeSet::new() })
+                           "width":encoded_w, "height":encoded_h, "devices":self.devices,
+                           "screen":self.screen, "screens":screens}) };
+        self.thread = Some(spawn_encoder(fd, config, tx, Arc::clone(&self.stop),
+                                         Arc::clone(&self.ready), ended, self.generation)?);
+        Ok(())
+    }
+
+    async fn switch_screen(&mut self, index: usize, tx: mpsc::Sender<Value>,
+                           ended: mpsc::UnboundedSender<EncoderExit>, generation: u64) -> Result<()> {
+        if index == self.screen || index >= self.portal.remote_streams().len().min(16) {
+            return Err(anyhow!("invalid requested screen"));
+        }
+        let fd = self.portal.open_pipewire_remote().await?;
+        self.release_inputs().await;
+        self.stop_encoder().await;
+        self.portal.select_remote_stream(index)?;
+        self.screen = index;
+        self.generation = generation;
+        self.stop = Arc::new(AtomicBool::new(false));
+        self.ready = Arc::new(AtomicBool::new(false));
+        self.start_encoder(fd, tx, ended)
     }
 
     async fn input(&mut self, command: &Value) -> Result<()> {
@@ -233,6 +271,11 @@ impl Capture {
                 let y = bounded_coordinate(command, "y", self.height)?;
                 self.portal.notify_pointer_motion_absolute(x, y).await?;
             }
+            "motion_relative" => {
+                let dx = bounded_delta(command, "dx", self.width)?;
+                let dy = bounded_delta(command, "dy", self.height)?;
+                self.portal.notify_pointer_motion(dx, dy).await?;
+            }
             "button" => {
                 let button = bounded_integer(command, "button", 272, 276)?;
                 let state = pressed()?;
@@ -249,16 +292,72 @@ impl Capture {
         Ok(())
     }
 
-    async fn close(mut self) {
+    async fn desktop_action(&self, name: &str) -> Result<()> {
+        if !self.ready.load(Ordering::Acquire) || self.stop.load(Ordering::Relaxed) || self.devices & 1 == 0 {
+            return Err(anyhow!("desktop input is not authorized"));
+        }
+        match name {
+            "poweroff" | "reboot" => {
+                let conn = zbus::Connection::system().await?;
+                let method = if name == "reboot" { "Reboot" } else { "PowerOff" };
+                conn.call_method(Some("org.freedesktop.login1"), "/org/freedesktop/login1",
+                                 Some("org.freedesktop.login1.Manager"), method, &(false,)).await?;
+            }
+            "lock" => {
+                self.portal.desktop_call("org.freedesktop.ScreenSaver", "/ScreenSaver",
+                                         "org.freedesktop.ScreenSaver", "Lock", &()).await?;
+            }
+            "overview" | "maximize" | "minimize" | "show_desktop" | "previous_desktop" | "next_desktop" => {
+                let shortcut = match name {
+                    "maximize" => "Window Maximize",
+                    "minimize" => "Window Minimize",
+                    "show_desktop" => "Show Desktop",
+                    "previous_desktop" => "Switch One Desktop to the Left",
+                    "next_desktop" => "Switch One Desktop to the Right",
+                    _ => "Overview",
+                };
+                self.portal.desktop_call("org.kde.kglobalaccel", "/component/kwin",
+                                         "org.kde.kglobalaccel.Component", "invokeShortcut", &(shortcut,)).await?;
+            }
+            "runner" | "settings" | "task_manager" | "file_manager" => {
+                let program = match name {
+                    "runner" => "krunner",
+                    "settings" => "systemsettings",
+                    "file_manager" => "dolphin",
+                    _ => "plasma-systemmonitor",
+                };
+                let mut child = tokio::process::Command::new(program)
+                    .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()).spawn()?;
+                tokio::spawn(async move { let _ = child.wait().await; });
+            }
+            "logout_prompt" => {
+                self.portal.desktop_call("org.kde.LogoutPrompt", "/LogoutPrompt",
+                                         "org.kde.LogoutPrompt", "promptAll", &()).await?;
+            }
+            _ => return Err(anyhow!("unknown desktop action")),
+        }
+        Ok(())
+    }
+
+    async fn release_inputs(&mut self) {
+        for key in std::mem::take(&mut self.keys) { let _ = self.portal.notify_keyboard_keycode(key, false).await; }
+        for key in std::mem::take(&mut self.keysyms) { let _ = self.portal.notify_keyboard_keysym(key, false).await; }
+        for button in std::mem::take(&mut self.buttons) { let _ = self.portal.notify_pointer_button(button, false).await; }
+    }
+
+    async fn stop_encoder(&mut self) {
         self.ready.store(false, Ordering::Release);
         self.stop.store(true, Ordering::Relaxed);
-        for key in &self.keys { let _ = self.portal.notify_keyboard_keycode(*key, false).await; }
-        for key in &self.keysyms { let _ = self.portal.notify_keyboard_keysym(*key, false).await; }
-        for button in &self.buttons { let _ = self.portal.notify_pointer_button(*button, false).await; }
-        self.portal.close_remote().await;
         if let Some(thread) = self.thread.take() {
             let _ = tokio::task::spawn_blocking(move || thread.join()).await;
         }
+    }
+
+    async fn close(mut self) {
+        self.release_inputs().await;
+        self.stop_encoder().await;
+        self.portal.close_remote().await;
     }
 }
 
@@ -279,6 +378,15 @@ fn bounded_coordinate(value: &Value, key: &str, maximum: u32) -> Result<f64> {
     let number = value.get(key).and_then(Value::as_f64).context("invalid coordinate")?;
     if !number.is_finite() || number < 0.0 || number >= f64::from(maximum) {
         return Err(anyhow!("coordinate outside authorized stream"));
+    }
+    Ok(number)
+}
+
+fn bounded_delta(value: &Value, key: &str, extent: u32) -> Result<f64> {
+    let number = value.get(key).and_then(Value::as_f64).context("invalid pointer delta")?;
+    // Normalized coordinates plus the supported 10x sensitivity remain bounded.
+    if !number.is_finite() || number.abs() > f64::from(extent) * 32.0 {
+        return Err(anyhow!("pointer delta outside authorized stream bounds"));
     }
     Ok(number)
 }
@@ -416,6 +524,31 @@ pub async fn run() -> Result<()> {
                     let _ = tx.send(json!({"event":"error","message":"InputNotAuthorizedOrInvalid"})).await;
                 }
             }
+            "bitrate" => {
+                if let (Some(value), Ok(bitrate)) = (&capture, bounded_integer(&command, "bitrate", 256, 20000)) {
+                    value.bitrate.store(bitrate as u32, Ordering::Relaxed);
+                }
+            }
+            "switch_screen" => {
+                generation = generation.wrapping_add(1);
+                let result = match (capture.as_mut(), bounded_integer(&command, "screen", 0, 15)) {
+                    (Some(value), Ok(index)) => value.switch_screen(index as usize, tx.clone(), ended_tx.clone(), generation).await,
+                    _ => Err(anyhow!("screen switch not authorized")),
+                };
+                if result.is_err() {
+                    let _ = tx.send(json!({"event":"switch_failed"})).await;
+                }
+            }
+            "desktop_action" => {
+                let result = match (&capture, command.get("name").and_then(Value::as_str)) {
+                    (Some(value), Some(name)) => tokio::time::timeout(Duration::from_secs(3), value.desktop_action(name))
+                        .await.context("desktop action timed out").and_then(|result| result),
+                    _ => Err(anyhow!("desktop action not authorized")),
+                };
+                if result.is_err() {
+                    let _ = tx.send(json!({"event":"action_denied"})).await;
+                }
+            }
             "stop" => {
                 if let Some(value) = capture.take() { value.close().await; }
                 let _ = tx.send(json!({"event":"stopped"})).await;
@@ -442,6 +575,11 @@ mod tests {
         assert_eq!(bounded_coordinate(&json!({"x":960.0}), "x", 1920).unwrap(), 960.0);
         assert!(bounded_coordinate(&json!({"x":1920.0}), "x", 1920).is_err());
         assert!(bounded_coordinate(&json!({"x":-1}), "x", 1920).is_err());
+        assert_eq!(bounded_delta(&json!({"dx":-58}), "dx", 1920).unwrap(), -58.0);
+        assert_eq!(bounded_delta(&json!({"dx":0}), "dx", 1920).unwrap(), 0.0);
+        for value in [json!(61441), json!(-61441), json!("1"), json!(null), json!(true)] {
+            assert!(bounded_delta(&json!({"dx":value}), "dx", 1920).is_err());
+        }
     }
 
     #[test]

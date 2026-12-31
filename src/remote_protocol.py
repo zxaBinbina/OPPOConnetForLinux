@@ -442,6 +442,10 @@ class DesktopStream:
     def __init__(self):
         self._buffer = bytearray()
 
+    @property
+    def has_pending(self):
+        return bool(self._buffer)
+
     def feed(self, data: bytes) -> list[DesktopMessage]:
         if len(self._buffer) + len(data) > MAX_MESSAGE:
             raise ProtocolError("desktop stream buffer limit exceeded")
@@ -492,6 +496,11 @@ def decode_input(message: DesktopMessage) -> dict | None:
             raise ProtocolError("truncated input/mode control")
         names = {LOCK_STATE_MESSAGE: "lock_state", POINTER_MODE_MESSAGE: "pointer_mode"}
         return {"type": names[message.kind], "value": struct.unpack_from("<I", data)[0]}
+    if message.group == 0xF2 and message.kind == 0x4C:
+        if len(data) < 12:
+            raise ProtocolError("truncated pointer origin configuration")
+        sensitivity, x, y = struct.unpack_from('<III', data)
+        return {"type": "pointer_origin", "sensitivity": sensitivity, "x": x, "y": y}
     if message.group == 1 and message.kind == 0xB4:
         if len(data) < 4:
             raise ProtocolError("truncated desktop stream selection")

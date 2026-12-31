@@ -10,7 +10,11 @@ import struct
 import time
 
 from remote_media_session import DesktopMediaSession, FrameFeedbackTimeout
-from remote_protocol import MAX_MESSAGE, POINTER_MESSAGE, DesktopMessage, DesktopStream, ProtocolError, decode_input
+from remote_desktop_controls import (CONTROL_MODE, KEY_MOUSE_AUTH, PRIVACY, QUALITY, SCREEN_LIST,
+                                     SCREEN_SWITCH, desktop_capture_bitrate, desktop_power_action,
+                                     keyboard_authorization_reply, screen_catalog, screen_switch_result)
+from remote_protocol import (KEYBOARD_MESSAGE, MAX_MESSAGE, POINTER_MESSAGE, TEXT_MESSAGE,
+                             DesktopMessage, DesktopStream, ProtocolError, decode_input)
 from remote_sdk_binding import SdkOpeningError
 from remote_sdk_handshake import HostPluginHandshake, PLUGIN_READY, PLUGIN_READY_LEGACY, PluginConnectRequest
 from remote_sdk_protocol import (SESSION_DATA, SdkMessage, SdkPeerHello, SdkPeerPacket,
@@ -23,7 +27,7 @@ class SdkDesktopHost:
                  established=False, receive_sequence=0, send_sequence=1, clock=time.monotonic,
                  handshake_timeout=30, ack_timeout=30, max_pending=128,
                  permission_data=None, capture_settings=None, allow_route_opening=False,
-                 data_reply=None, **media_settings):
+                 data_reply=None, file_receiver_factory=None, sound_sender_factory=None, **media_settings):
         if established is not True:
             raise ProtocolError("established SDK peer transport required")
         if (not isinstance(connection, str) or not connection or len(connection) > 256 or "\0" in connection
@@ -40,6 +44,10 @@ class SdkDesktopHost:
         self.sequence, self.pending, self.pending_bytes = send_sequence, {}, 0
         self.binding = None
         self.data_reply = data_reply
+        self.file_receiver_factory = file_receiver_factory
+        self.file_receiver = None
+        self.sound_sender_factory = sound_sender_factory
+        self.sound_sender = None
         self.allow_route_opening = allow_route_opening
         self.route_opened = False
         self.route_announced = False
@@ -50,6 +58,10 @@ class SdkDesktopHost:
         self.deadline = self.clock() + handshake_timeout
         self.peer, self.sdk = SdkPeerStream(), SdkStream()
         self.setup = DesktopStream()
+        self.setup_controls = {}
+        self.discard_setup_tail = False
+        self.controlling = True
+        self.screen_switch_deadline = None
         self.receiver = SdkPeerReceiver(self._control, receive_sequence=receive_sequence)
         self.handshake = HostPluginHandshake(self._send_sdk, permission_data=permission_data)
         self.media = DesktopMediaSession(capture, self._send_desktop, clock=clock, **media_settings)
@@ -63,17 +75,28 @@ class SdkDesktopHost:
     def data_bound(self):
         return self.binding is not None and self.binding.session_type == 4
 
+    @property
+    def file_bound(self):
+        return self.binding is not None and self.binding.session_type == 7
+
+    @property
+    def sound_bound(self):
+        return self.binding is not None and self.binding.session_type == 13
+
     def _check(self):
         if self.closed:
             raise ProtocolError("SDK desktop connection is closed")
         if self.binding is not None and (self.binding.revoked or self.binding.connection != self.connection):
             raise ProtocolError("SDK desktop business was revoked")
-        if not self.active and not self.data_bound and self.clock() >= self.deadline:
+        if not (self.active or self.data_bound or self.file_bound or self.sound_bound) and self.clock() >= self.deadline:
             self.opening_failure = "capture_timeout" if self.starting_capture else "desktop_setup_timeout"
             raise ProtocolError("SDK desktop startup timed out")
         if any(self.clock() - started >= self.ack_timeout for _, started in self.pending.values()):
             self.opening_failure = "peer_ack_timeout"
             raise ProtocolError("SDK peer acknowledgement timed out")
+        if self.screen_switch_deadline is not None and self.clock() >= self.screen_switch_deadline:
+            self.opening_failure = 'screen_switch_timeout'
+            raise ProtocolError('screen switch timed out')
 
     def _control(self, packet):
         (self.control_send or self.send_reliable)(packet.stream_frame())
@@ -144,22 +167,154 @@ class SdkDesktopHost:
         if self.active or self.starting_capture:
             return
         self.opening_failure = "capture_start"
-        self.setup = DesktopStream()
         if hasattr(self.media.capture, "begin"):
             self.media.capture.begin(authorized=True, **self.capture_settings)
             self.starting_capture = True
             self.deadline = self.clock() + self.handshake_timeout
         else:
             self.media.start(authorized=True, **self.capture_settings)
+            self._finish_setup()
         self.opening_controls["capture_requested"] += 1
+
+    @staticmethod
+    def _input_configuration(message):
+        tag = (message.group, message.kind)
+        if tag in CONTROL_MODE and len(message.body) == 4 and message.body[:2] in (b'\x01\0', b'\0\x01'):
+            return message
+        if tag == KEY_MOUSE_AUTH and len(message.body) == 8:
+            return message
+        if tag in QUALITY and desktop_capture_bitrate(message) is not None:
+            return message
+        if tag == SCREEN_LIST and not message.body:
+            return message
+        if tag in PRIVACY and len(message.body) in (0, 4):
+            return message
+        if message.group == 0xF2 and message.kind in (0x4A, 0x4C, 0x50):
+            decode_input(message)  # Validate the recovered DWORD before retaining it.
+            length = 12 if message.kind == 0x4C else 4
+            return DesktopMessage(message.group, message.kind, message.body[:length])
+        return None
+
+    def _remember_setup(self, messages):
+        for message in messages:
+            control = self._input_configuration(message)
+            if control is not None:
+                # Keep the latest value of each supported configuration, never queued input events.
+                if control.kind == 0x4C and control.body[:4] == bytes(4) and control.kind in self.setup_controls:
+                    # Zero means keep the previous sensitivity, not reset it.
+                    control = DesktopMessage(control.group, control.kind,
+                                             self.setup_controls[control.kind].body[:4] + control.body[4:])
+                key = 0x17 if (control.group, control.kind) in QUALITY else control.kind
+                self.setup_controls[key] = control
+
+    def _finish_setup(self):
+        self.discard_setup_tail = self.setup.has_pending
+        mode = self.setup_controls.pop(0x1C, None)
+        if mode is not None:
+            self._desktop_message(mode)
+        for control in self.setup_controls.values():
+            self._desktop_message(control)
+        self.setup_controls.clear()
+
+    def _desktop_message(self, message):
+        tag = (message.group, message.kind)
+        if tag in CONTROL_MODE:
+            if len(message.body) == 4 and message.body[:2] in (b'\x01\0', b'\0\x01'):
+                self.controlling = bool(message.body[0])
+                if not self.controlling and self.screen_switch_deadline is None and hasattr(self.media.capture, 'release_input'):
+                    self.media.capture.release_input()
+                self._send_desktop(DesktopMessage(0xF2, 0x09 if self.controlling else 0x0A, b'').encode())
+            return 0
+        if tag == KEY_MOUSE_AUTH:
+            reply = keyboard_authorization_reply(message)
+            if reply is not None and self.controlling:
+                self._send_desktop(reply.encode())
+                self.opening_controls['keyboard_authorized'] += 1
+            return 0
+        if tag in QUALITY:
+            bitrate = desktop_capture_bitrate(message)
+            if bitrate is not None and hasattr(self.media.capture, 'set_bitrate'):
+                self.media.capture.set_bitrate(bitrate)
+                self.opening_controls['quality_changed'] += 1
+            return 0
+        if tag in PRIVACY:
+            # The captured Portal streams do not include an API to blank a
+            # physical output while continuing to stream it.
+            if (tag == (0xF2, 0x0C) and len(message.body) == 4
+                    or tag != (0xF2, 0x0C) and not message.body):
+                kind = 0x33 if tag == (0xF2, 0x0E) else 0x32
+                self._send_desktop(DesktopMessage(1, kind, bytes(4)).encode())
+            return 0
+        if tag == SCREEN_LIST and not message.body:
+            geometry = self.media.geometry
+            screens = geometry.get('screens', [[geometry['width'], geometry['height']]])
+            self._send_desktop(screen_catalog(screens).encode())
+            return 0
+        if tag == SCREEN_SWITCH and len(message.body) == 4:
+            index = message.body[0]
+            if self.screen_switch_deadline is None and index == self.media.geometry.get('screen', 0):
+                self._send_desktop(screen_switch_result(True).encode())
+            elif (self.screen_switch_deadline is None and self.controlling
+                  and hasattr(self.media.capture, 'switch_screen') and self.media.capture.switch_screen(index)):
+                self.screen_switch_deadline = self.clock() + 15
+            else:
+                self._send_desktop(screen_switch_result(False).encode())
+            return 0
+        action = desktop_power_action(message)
+        if action is not None:
+            if self.controlling and self.screen_switch_deadline is None and hasattr(self.media.capture, 'system_action'):
+                self.media.capture.system_action(action)
+                self.opening_controls['power_requested'] += 1
+            return 0
+        input_kind = None
+        if message.group is None:
+            input_kind = {KEYBOARD_MESSAGE: 'key', TEXT_MESSAGE: 'text', POINTER_MESSAGE: 'pointer'}.get(message.kind)
+        if input_kind is not None:
+            self.opening_controls[input_kind + '_received'] += 1
+            if not self.controlling or self.screen_switch_deadline is not None:
+                return 0
+        handled = self.media.feed_message(message)
+        if input_kind is not None and handled:
+            self.opening_controls[input_kind + '_forwarded'] += 1
+        return handled
+
+    def _feed_desktop(self, data):
+        handled = 0
+        for message in self.setup.feed(data):
+            if self.discard_setup_tail:
+                self.discard_setup_tail = False
+                # A message begun before Portal consent must not become a key
+                # press just because its final fragment arrived afterwards.
+                message = self._input_configuration(message)
+                if message is None:
+                    continue
+            handled += self._desktop_message(message)
+        return handled
 
     def _message(self, message):
         if message.kind in (PLUGIN_READY, PLUGIN_READY_LEGACY):
             self.opening_failure = "plugin_confirmation"
             if self.handshake.accept(message):
                 self.opening_controls["plugin_confirmed"] += 1
-                if not self.data_bound:
+                if not (self.data_bound or self.file_bound or self.sound_bound):
                     self._start_capture()
+            return 0
+        if self.sound_bound:
+            if message.kind == SESSION_DATA:
+                self.opening_failure = 'sound_message'
+                was_running = self.sound_sender.running
+                for response in self.sound_sender.feed(SdkSessionData.decode(message).data):
+                    self._send_desktop(response)
+                if was_running != self.sound_sender.running:
+                    event = 'sound_started' if self.sound_sender.running else 'sound_stopped'
+                    self.opening_controls[event] += 1
+            return 0
+        if self.file_bound:
+            if message.kind == SESSION_DATA:
+                from_before = self.file_receiver.completed
+                for response in self.file_receiver.feed(SdkSessionData.decode(message).data):
+                    self._send_desktop(response)
+                self.opening_controls['files_received'] += self.file_receiver.completed - from_before
             return 0
         if self.data_bound:
             if message.kind == SESSION_DATA:
@@ -168,6 +323,8 @@ class SdkDesktopHost:
                     self._send_sdk(SdkSessionData(response).message())
             return 0
         if self.starting_capture:
+            if message.kind == SESSION_DATA:
+                self._remember_setup(self.setup.feed(SdkSessionData.decode(message).data))
             return 0
         if not self.active:
             if message.kind == SESSION_DATA and self.handshake.state == "waiting":
@@ -175,6 +332,7 @@ class SdkDesktopHost:
                 # keepalive. Input is never forwarded while Portal is pending.
                 data = SdkSessionData.decode(message).data
                 messages = self.setup.feed(data)
+                self._remember_setup(messages)
                 self.opening_controls["desktop_before_confirmation"] += 1
                 if any(item.group in (0x01, 0xF2) for item in messages):
                     self._start_capture()
@@ -183,7 +341,7 @@ class SdkDesktopHost:
             raise ProtocolError("SDK plugin confirmation required before desktop data")
         if message.kind == SESSION_DATA:
             had_feedback = self.media.received_feedback
-            handled = self.media.feed(SdkSessionData.decode(message).data)
+            handled = self._feed_desktop(SdkSessionData.decode(message).data)
             if not had_feedback and self.media.received_feedback:
                 self.opening_controls["first_frame_feedback"] += 1
             return handled
@@ -191,14 +349,24 @@ class SdkDesktopHost:
 
     def _bind_opening(self, hello):
         self.opening_failure = "peer_business_unbound"
+        types = [0]
+        if self.data_reply is not None:
+            types.append(4)
+        if self.file_receiver_factory is not None:
+            types.append(7)
+        if self.sound_sender_factory is not None:
+            types.append(13)
         try:
-            self.binding = self.registry.bind(hello, self.connection,
-                                              session_type=(0, 4) if self.data_reply is not None else 0)
+            self.binding = self.registry.bind(hello, self.connection, session_type=tuple(types))
         except SdkOpeningError as error:
             self.opening_failure = error.reason
             raise
         self.deadline = self.clock() + self.handshake_timeout
-        self.handshake.begin(bound=True)
+        if self.file_bound:
+            self.file_receiver = self.file_receiver_factory()
+        if self.sound_bound:
+            self.sound_sender = self.sound_sender_factory()
+        self.handshake.begin(bound=True, desktop_login=not (self.file_bound or self.sound_bound))
         self.opening_failure = ""
 
     def _open_route(self, hello):
@@ -329,7 +497,7 @@ class SdkDesktopHost:
                 self.opening_controls["unreliable_rejected"] += 1
                 return 0
             self.opening_failure = "unreliable_input_dispatch"
-            handled = self.media.feed_message(desktop)
+            handled = self._desktop_message(desktop)
             self.opening_failure = ""
             if handled and not self.opening_controls["first_unreliable_pointer"]:
                 self.opening_controls["first_unreliable_pointer"] += 1
@@ -341,6 +509,16 @@ class SdkDesktopHost:
     def pump(self, timeout=.1):
         try:
             self._check()
+            if self.sound_bound:
+                self.opening_failure = 'sound_capture'
+                # Keep audio latency bounded when the peer stops acknowledging.
+                budget = max(0, min(12, self.max_pending - 2) - len(self.pending))
+                sent = False
+                for packet in self.sound_sender.pump(budget):
+                    self._send_desktop(packet)
+                    sent = True
+                self.opening_failure = ''
+                return sent
             if self.starting_capture:
                 self.opening_failure = "capture_start"
                 geometry = self.media.capture.poll_start()
@@ -348,8 +526,22 @@ class SdkDesktopHost:
                 if geometry is None:
                     return False
                 self.media.activate(geometry)
+                self._finish_setup()
                 self.starting_capture = False
             if not self.active or len(self.pending) > self.max_pending - 2:
+                return False
+            if self.screen_switch_deadline is not None:
+                result = self.media.capture.poll_screen()
+                if result is None:
+                    return False
+                success, geometry = result
+                self.screen_switch_deadline = None
+                self._send_desktop(screen_switch_result(success).encode())
+                if not success:
+                    self.opening_failure = 'screen_switch_failed'
+                    raise ProtocolError('authorized screen could not be opened')
+                self.media.change_screen(geometry)
+                self.opening_controls['screen_switched'] += 1
                 return False
             self.opening_failure = "media_pump"
             had_frame = self.media.sent_frame
@@ -374,8 +566,12 @@ class SdkDesktopHost:
         if self.binding is not None:
             self.binding.revoke()
         try:
+            if self.sound_sender is not None:
+                self.sound_sender.close()
             if self.media.active or self.starting_capture:
                 self.media.close()
+            if self.file_receiver is not None:
+                self.file_receiver.close()
         finally:
             self.starting_capture = False
             self.handshake.close()
@@ -384,4 +580,6 @@ class SdkDesktopHost:
             self.pending_bytes = 0
             self.peer, self.sdk = SdkPeerStream(), SdkStream()
             self.setup = DesktopStream()
+            self.setup_controls.clear()
+            self.discard_setup_tail = False
             self.close_transport()
