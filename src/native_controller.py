@@ -32,6 +32,7 @@ from oppo_account import (
 from notes_client import build_bridge_script
 from account_bridge import AccountBridge
 from assistant_web import AssistantWeb
+from assistant_controller import Assistant
 from remote_control import detect_remote_control_status, open_krdp_settings, set_krdp_running
 from remote_bridge import RemoteBridge
 from remote_paste import RemotePaste
@@ -159,6 +160,7 @@ class NativeController(QObject):
     notesProfilePath = Property(str, lambda self: str(self.paths.config / "notes-web-profile"), constant=True)
     notesBridge = Property(QObject, lambda self: self._notes_bridge, constant=True)
     assistantWeb = Property(QObject, lambda self: self._assistant_web, constant=True)
+    assistant = Property(QObject, lambda self: self._assistant, constant=True)
     castActive = value_property("castActive", bool, screenChanged)
     expandActive = value_property("expandActive", bool, screenChanged)
     expandMode = value_property("expandMode", int, screenChanged)
@@ -259,6 +261,7 @@ class NativeController(QObject):
         self._cast = CastController(self)
         self._key_mouse = KeyMouse(self)
         self._share = DesktopShare(self)
+        self._assistant = Assistant(self, account_session)
         self.connectionAdded.connect(lambda: self._support.record("connected"))
         self.thumbnails = PhoneThumbnails(self)
         self._tracked = False
@@ -1390,6 +1393,7 @@ class NativeController(QObject):
         account_session = self.account_store.load_session()
         self._note_search.check_account(account_session)
         self._assistant_web.check_account(account_session)
+        self._assistant.check_account(account_session)
         account = self.account_store.public_state(account_session)
         self.update(self.accountChanged, accountLoggedIn=account["logged_in"], accountName=account["name"],
                     accountAvatar=account["avatar"], accountCountry=account["country"], accountBrand=account["brand"])
@@ -1658,6 +1662,7 @@ class NativeController(QObject):
         self.transfer_queue.interrupt()
         self._recent_timeout.stop()
         self._assistant_web.close()
+        self._assistant.shutdown()
         self._notes_bridge.close()
         self._remote_bridge.close()
         self.restart_pending = False
