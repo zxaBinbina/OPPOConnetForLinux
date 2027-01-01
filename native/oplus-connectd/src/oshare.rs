@@ -35,6 +35,7 @@ pub struct OShareRouter {
     pub init_info: Option<OShareInitInfo>,
     /// Primary OShare control session ID (channel 104)
     pub ctrl_sid: Option<u16>,
+    management_check: ManagementCheck,
     /// Phone device ID (e.g. "04810748FDFF")
     pub peer_device_id: String,
     pub peer_address: Option<std::net::IpAddr>,
@@ -54,6 +55,18 @@ pub struct OShareRouter {
     pub last_list_path: String,
 }
 
+// OShare 17.20 can accept the control channel, answer file requests and
+// still omit init.connected. A permission query grants no transfer identity.
+#[derive(Default)]
+enum ManagementCheck {
+    #[default]
+    Idle,
+    Waiting(std::time::Instant),
+    Sent(String),
+    Denied,
+    Ready,
+}
+
 struct PendingFolder {
     root: String,
     sender: String,
@@ -68,6 +81,38 @@ impl Drop for OShareRouter {
 }
 
 impl OShareRouter {
+    pub fn service_accepted(&mut self, profile: &str, sessions: &[u16]) {
+        if profile == "app:oshare.mac.agent"
+            && self.ctrl_sid.is_some_and(|sid| sessions.contains(&sid))
+            && self.init_info.is_none()
+            && matches!(self.management_check, ManagementCheck::Idle)
+        {
+            self.management_check = ManagementCheck::Waiting(std::time::Instant::now());
+        }
+    }
+
+    pub fn management_query(&mut self, now: std::time::Instant) -> Option<(u16, Vec<u8>)> {
+        let ManagementCheck::Waiting(start) = self.management_check else { return None; };
+        if self.init_info.is_some() || now.saturating_duration_since(start).as_secs() < 6 {
+            return None;
+        }
+        let sid = self.ctrl_sid?;
+        let device = crate::discovery::normalize_protocol_device_id(&self.peer_device_id)?;
+        let session = format!("permissions-{:032x}", rand::random::<u128>());
+        // AppPermissionsRequest type 3 is query-only. Other types can
+        // prompt for access, so never use them for automatic recovery.
+        let request = serde_json::json!({
+            "api": "app.permissions", "deviceId": device, "sessionId": session,
+            "body": {"deviceId": device, "type": 3, "permissions": 3}
+        });
+        self.management_check = ManagementCheck::Sent(session);
+        Some((sid, request.to_string().into_bytes()))
+    }
+
+    pub fn management_ready(&self) -> bool {
+        self.init_info.is_some() || matches!(self.management_check, ManagementCheck::Ready)
+    }
+
     pub async fn cancel_transfer(&mut self, id: &str) {
         let Some(ticket) = self.transfers.find(id) else { return; };
         if ticket.stopped() { return; }
@@ -367,6 +412,15 @@ impl OShareRouter {
     fn handle_oshare_api(&mut self, sid: u16, api: &str, val: &serde_json::Value) -> Vec<Vec<u8>> {
         let status = val.get("statusCode").and_then(|v| v.as_i64()).unwrap_or(-1);
         match api {
+            "app.permissions" if self.ctrl_sid == Some(sid) && self.init_info.is_none() => {
+                let ManagementCheck::Sent(session) = &self.management_check else { return vec![]; };
+                if val["sessionId"].as_str() != Some(session.as_str()) { return vec![]; }
+                self.management_check = if status == 0 && val["result"]["result"].as_i64() == Some(3) {
+                    ManagementCheck::Ready
+                } else {
+                    ManagementCheck::Denied
+                };
+            }
             "file.list.search" if self.ctrl_sid == Some(sid) => {
                 let Some(session) = val["sessionId"].as_str() else { return Vec::new(); };
                 let Some(lookup) = self.folder_lookups.remove(session) else { return Vec::new(); };
@@ -384,8 +438,8 @@ impl OShareRouter {
                     }
                 }
             }
-            "init.connected" => {
-                if let Some(res) = val.get("result") {
+            "init.connected" if self.ctrl_sid == Some(sid) => {
+                if let Some(res) = val.get("result").filter(|r| r.is_object() && !r["port"].is_null()) {
                     let info_obj = OShareInitInfo {
                         ip: res.get("ip").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         port: res.get("port").and_then(|v| v.as_u64().and_then(|n|n.try_into().ok())).unwrap_or(0),
@@ -534,5 +588,83 @@ impl OShareRouter {
             }
         }
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod management_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::time::{Duration, Instant};
+
+    const PROFILE: &str = "app:oshare.mac.agent";
+    const DEVICE: &str = "02112233AABB";
+
+    fn channel() -> OShareRouter {
+        let mut router = OShareRouter::default();
+        router.peer_device_id = DEVICE.into();
+        router.register_service(PROFILE, &[10, 11], &[104, 110]);
+        router
+    }
+
+    fn delayed(router: &mut OShareRouter) -> Value {
+        router.service_accepted(PROFILE, &[10, 11]);
+        let now = Instant::now();
+        assert!(router.management_query(now).is_none());
+        let later = now + Duration::from_secs(7);
+        let (sid, bytes) = router.management_query(later).unwrap();
+        assert_eq!(sid, 10);
+        assert!(router.management_query(later).is_none());
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request["api"], "app.permissions");
+        assert_eq!(request["deviceId"], DEVICE);
+        assert_eq!(request["body"], json!({"deviceId":DEVICE,"type":3,"permissions":3}));
+        json!({"api":"app.permissions","sessionId":request["sessionId"],"statusCode":0,"result":{"result":3}})
+    }
+
+    #[test]
+    fn permission_reply_is_bound_to_the_control_channel_and_query() {
+        let mut router = channel();
+        router.service_accepted("another.agent", &[10]);
+        router.service_accepted(PROFILE, &[11]);
+        assert!(router.management_query(Instant::now() + Duration::from_secs(30)).is_none());
+        let reply = delayed(&mut router);
+        let mut wrong = reply.clone();
+        wrong["sessionId"] = json!("another");
+        router.handle_data(10, wrong.to_string().as_bytes());
+        router.handle_data(11, reply.to_string().as_bytes());
+        assert!(!router.management_ready());
+        router.handle_data(10, reply.to_string().as_bytes());
+        assert!(router.management_ready());
+        assert!(router.init_info.is_none());
+        let init = br#"{"api":"init.connected","result":{"port":49897,"fileMgrVersion":2000}}"#;
+        router.handle_data(10, init);
+        assert_eq!(router.init_info.as_ref().unwrap().file_mgr_version, 2000);
+    }
+
+    #[test]
+    fn missing_permissions_and_failed_replies_never_enable_management() {
+        for (status, mask) in [(0, 0), (0, 1), (0, 2), (1, 3)] {
+            let mut router = channel();
+            let mut reply = delayed(&mut router);
+            let ok = reply.clone();
+            reply["statusCode"] = json!(status);
+            reply["result"]["result"] = json!(mask);
+            router.handle_data(10, reply.to_string().as_bytes());
+            router.handle_data(10, ok.to_string().as_bytes());
+            assert!(!router.management_ready());
+            assert!(router.init_info.is_none());
+        }
+    }
+
+    #[test]
+    fn normal_initialization_needs_no_extra_permission_request() {
+        let mut router = channel();
+        router.service_accepted(PROFILE, &[10]);
+        router.handle_data(10, br#"{"api":"init.connected","result":{}}"#);
+        assert!(!router.management_ready());
+        router.handle_data(10, br#"{"api":"init.connected","result":{"port":49897}}"#);
+        assert!(router.management_ready());
+        assert!(router.management_query(Instant::now() + Duration::from_secs(30)).is_none());
     }
 }

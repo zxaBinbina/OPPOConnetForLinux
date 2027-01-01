@@ -880,6 +880,14 @@ async fn serve_datatrans(
                             let _ = stream.shutdown().await;
                             return;
                         }
+                        if let (Some(_), Some(cipher)) = (&connection, app_cipher.as_mut()) {
+                            if let Some((sid, request)) = oshare_router.management_query(std::time::Instant::now()) {
+                                if let Ok(enc) = cipher.encrypt_frame_compact(&request) {
+                                    info!("OShare initialization delayed, checking file management permissions");
+                                    if stream.write_all(&oaf::frame_tl_data(sid, &enc)).await.is_err() { return; }
+                                }
+                            }
+                        }
                     }
                     Ok(cmdline) = cmd_rx.recv() => {
                         if connection.is_none() { continue; }
@@ -2112,6 +2120,7 @@ async fn serve_datatrans(
                                                             let _ = stream.write_all(&frame).await;
                                                         } else if let Ok(reply) = oaf::session_mgmt::CreateServiceReply::parse(&full_msg) {
                                                             if reply.status == 0 {
+                                                                oshare_router.service_accepted(&reply.profile_id, &reply.session_ids);
                                                                 info!(
                                                                     "  -> *** OSHARE SERVICE ACCEPTED! *** profile={:?} remote_agent={} local_agent={} sessions={:?}",
                                                                     reply.profile_id, reply.remote_agent_id, reply.local_agent_id, reply.session_ids
@@ -2825,13 +2834,20 @@ async fn serve_datatrans(
                                                             } else {
                                                                 None
                                                             };
+                                                            if oshare_router.ctrl_sid == Some(sid) && decrypted.is_none() {
+                                                                warn!("Ignoring unauthenticated OShare control message");
+                                                                continue;
+                                                            }
                                                             let payload_for_router = decrypted.as_deref().unwrap_or(&full_msg);
                                                             let ready = oshare_router.init_info.is_some();
+                                                            let management_ready = oshare_router.management_ready();
                                                             oshare_router.foreground = peers.selected(&oshare_router.peer_device_id).is_some();
                                                             let replies = oshare_router.handle_data(sid, payload_for_router);
                                                             if !ready {
                                                                 if let Some(info) = &oshare_router.init_info {
                                                                     peers.ready(&oshare_router.peer_device_id, info);
+                                                                } else if !management_ready && oshare_router.management_ready() {
+                                                                    peers.management_ready(&oshare_router.peer_device_id);
                                                                 }
                                                             }
                                                             for reply_bytes in replies {

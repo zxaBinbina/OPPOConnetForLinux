@@ -111,7 +111,7 @@ impl Peers {
         state
             .devices
             .push(json!({"device_id":id, "peer":peer.to_string(),
-            "transport":if usb {"usb"} else {"lan"}, "file_ready":false}));
+            "transport":if usb {"usb"} else {"lan"}, "file_ready":false, "management_ready":false}));
         self.publish(&mut state, first);
         Some(Connection {
             peers: self.clone(),
@@ -147,10 +147,19 @@ impl Peers {
         true
     }
 
+    pub fn management_ready(&self, id: &str) {
+        let mut state = self.lock();
+        if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
+            entry["management_ready"] = json!(true);
+            self.publish(&mut state, false);
+        }
+    }
+
     pub fn ready(&self, id: &str, info: &crate::oshare::OShareInitInfo) {
         let mut state = self.lock();
         if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
             entry["file_ready"] = json!(true);
+            entry["management_ready"] = json!(true);
             entry["transfer_api"] = json!(1);
             entry["thumbnail_api"] = json!(1);
             entry["default_path"] = json!(info.default_path);
@@ -248,6 +257,11 @@ mod tests {
             .is_none());
         assert_eq!(status()["transport"], "lan");
         assert!(peers.contains(b) && peers.contains(a));
+        peers.management_ready(b);
+        assert_eq!(status()["management_ready"], false);
+        assert_eq!(status()["devices"][1]["management_ready"], true);
+        assert_eq!(status()["devices"][1]["file_ready"], false);
+        assert!(status()["devices"][1].get("transfer_api").is_none());
         peers.ready(
             b,
             &crate::oshare::OShareInitInfo {
