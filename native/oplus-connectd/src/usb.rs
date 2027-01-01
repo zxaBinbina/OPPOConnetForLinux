@@ -173,13 +173,24 @@ impl Link {
 
     /// A short-lived forward to an already paired Android wireless-debugging
     /// service. Never pair, connect, change ADB settings or switch data routes.
-    pub(crate) async fn for_certificate(serial: &str, peer: IpAddr) -> Result<Self> {
+    pub(crate) async fn for_certificate(selected: Option<&str>, peer: IpAddr) -> Result<Self> {
         let program = PathBuf::from("adb");
-        let services = adb(&program, None, &["mdns", "services"]).await?;
-        ensure!(
-            wireless_service_matches(&services, serial, peer),
-            "ADB target does not match OShare peer"
-        );
+        let mut matched = None;
+        // A newly started ADB server may still be discovering a paired device.
+        for attempt in 0..4 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+            }
+            let online = adb(&program, None, &["devices"]).await?;
+            let services = adb(&program, None, &["mdns", "services"]).await?;
+            if let Some(serial) = matching_debugger(&online, &services, selected, peer)? {
+                matched = Some(serial);
+                break;
+            }
+        }
+        let serial = matched
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("No paired ADB target matches OShare peer"))?;
         ensure!(
             adb(&program, Some(serial), &["get-state"]).await? == "device",
             "ADB not authorized"
@@ -263,6 +274,25 @@ impl Link {
         self.port = self.forward(scp_port).await?;
         self.reverse(REVERSE_PORT).await
     }
+}
+
+fn matching_debugger(
+    online: &str,
+    services: &str,
+    selected: Option<&str>,
+    peer: IpAddr,
+) -> Result<Option<String>> {
+    let mut matches = online.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let serial = fields.next()?;
+        (fields.next() == Some("device")
+            && selected.is_none_or(|s| s == serial)
+            && wireless_service_matches(services, serial, peer))
+        .then_some(serial)
+    });
+    let serial = matches.next();
+    ensure!(matches.next().is_none(), "Ambiguous ADB route");
+    Ok(serial.map(str::to_owned))
 }
 
 fn wireless_service_matches(services: &str, serial: &str, peer: IpAddr) -> bool {
@@ -457,6 +487,28 @@ mod tests {
         assert!(devices(&format!("{serial} device model:Phone"))
             .0
             .is_empty());
+        let online = format!("USB device\n{serial} device\nadb-three._adb-tls-connect._tcp device");
+        assert_eq!(
+            matching_debugger(&online, list, None, phone)
+                .unwrap()
+                .as_deref(),
+            Some(serial)
+        );
+        assert_eq!(
+            matching_debugger(&online, list, Some("other"), phone).unwrap(),
+            None
+        );
+        assert_eq!(
+            matching_debugger(&format!("{serial} unauthorized"), list, None, phone).unwrap(),
+            None
+        );
+        assert!(matching_debugger(
+            &format!("{online}\n192.0.2.9:36000 device"),
+            list,
+            None,
+            phone
+        )
+        .is_err());
     }
 
     #[tokio::test]

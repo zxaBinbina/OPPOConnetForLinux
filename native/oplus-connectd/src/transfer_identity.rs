@@ -61,15 +61,19 @@ pub(super) async fn configuration(
     peer: &str,
     port: u16,
     usb: Option<&Link>,
+    verify_adb: bool,
 ) -> Result<Arc<ClientConfig>> {
     let standard = build_mtls_config(info)?;
     let result = if let Some(link) = usb {
         paired_configuration(link, port).await
-    } else if let Ok(serial) = std::env::var("OPPO_OSHARE_ADB_SERIAL") {
-        if serial.is_empty() || port == info.port {
+    } else {
+        let serial = std::env::var("OPPO_OSHARE_ADB_SERIAL")
+            .ok()
+            .filter(|s| !s.is_empty());
+        if (!verify_adb && serial.is_none()) || port == info.port {
             return Ok(standard);
         }
-        match Link::for_certificate(&serial, peer.parse()?).await {
+        match Link::for_certificate(serial.as_deref(), peer.parse()?).await {
             Ok(link) => {
                 let result = paired_configuration(&link, port).await;
                 link.release().await;
@@ -77,8 +81,6 @@ pub(super) async fn configuration(
             }
             Err(error) => Err(error),
         }
-    } else {
-        return Ok(standard);
     };
     match result {
         Ok(config) => {

@@ -367,6 +367,32 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertTrue(self.command.call_args.args[0].startswith("cancel_transfer "))
             self.escape()
 
+        def test_explicit_file_certificate_confirmation(self):
+            self.device()
+            self.ctrl._active_device = "aa"
+            self.ctrl._tracked = True
+            self.ctrl._ready_peers.add("aa")
+            (self.paths.runtime / "oplus-connectd-state.json").write_text('{"connected":true,"device_id":"AA"}')
+            self.click("card-files")
+            queue = self.ctrl.transfer_queue
+            queue.add("下载", ["/storage/emulated/0/样本.txt"])
+            job = queue.jobs[0]
+            (self.paths.runtime / ("transfer-" + job["id"] + ".json")).write_text(json.dumps(
+                dict(id=job["id"], device="aa", state="unverified", bytes=0, total=0)))
+            queue.tick()
+            self.click("showTransfers", wait=180)
+            self.command.reset_mock()
+            self.click("transferButton-0", wait=160)
+            self.screenshot("verify")
+            self.escape()
+            self.command.assert_not_called()
+            self.click("transferButton-0", wait=160)
+            self.click("verifyAndRetry")
+            command = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+            self.assertIs(command["verify_adb"], True)
+            self.assertEqual(command["path"], job["path"])
+            self.escape()
+
         @unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg to generate silent local media")
         def test_local_media_preview(self):
             for kind, filename, stream in [("video", "sample.mp4", "color=c=navy:s=160x120:r=10"),

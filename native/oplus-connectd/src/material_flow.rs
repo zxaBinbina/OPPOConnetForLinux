@@ -47,6 +47,7 @@ pub fn request(text: &str, device: &str) -> Option<transfers::Request> {
             .to_string(),
         device: device.into(),
         op: "get".into(),
+        verify_adb: false,
         path: path.into(),
         target: String::new(),
         folder: false,

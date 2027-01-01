@@ -84,6 +84,7 @@ async fn run() -> Result<()> {
             path: "/storage/emulated/0/文件.txt".into(),
             target: String::new(),
             folder: false,
+            verify_adb: false,
         };
         let ticket = book.register(&req, "PHONE")?;
         tx.send(crate::oshare::OShareRouter::build_download_request_ws_msg(
@@ -266,6 +267,7 @@ async fn early_close() -> Result<()> {
         path: "/storage/emulated/0/a".into(),
         target: String::new(),
         folder: false,
+        verify_adb: false,
     };
     let initial = request(1, "get");
     let queued = request(2, "get");
@@ -353,6 +355,7 @@ async fn legacy_folders() -> Result<()> {
             path: root.into(),
             target: String::new(),
             folder: true,
+            verify_adb: false,
         };
         let ticket = router.transfers.register(&request, "PHONE")?;
         let frame = router

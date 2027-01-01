@@ -96,6 +96,40 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.c.activeTransfers, 0)
         self.assertEqual(self.c.transfers[0]["state"], "done")
 
+    def test_unverified_transfer_stops_and_waits_for_a_manual_retry(self):
+        notices = []
+        self.c.toast.connect(notices.append)
+        self.c.download(0)
+        job, = self.queue.jobs
+        self.status(job, "unverified")
+        self.assertIn("证书", self.c.transfers[0]["status"])
+        self.assertIn("证书", notices[-1])
+        self.assertTrue(self.c.transfers[0]["retry"])
+        self.assertEqual(self.c.activeTransfers, 0)
+        self.assertEqual(self.command.call_count, 1)
+        self.c.transferAction(job["id"], "retry")
+        self.assertEqual(self.command.call_count, 2)
+        self.assertNotIn("verify_adb", self.command.call_args.args[0])
+
+    def test_certificate_retry_is_device_bound_explicit_and_not_persisted(self):
+        self.c.download(0)
+        job, = self.queue.jobs
+        self.status(job, "unverified")
+        self.c._active_device = "bb"
+        with self.assertRaisesRegex(ValueError, "原来的设备"):
+            self.queue.act(job["id"], "verify")
+        self.c._active_device = "aa"
+        self.queue.act(job["id"], "verify")
+        command = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+        self.assertIs(command.pop("verify_adb"), True)
+        self.assertEqual((command["device"], command["op"], command["path"]), ("aa", "get", job["path"]))
+        self.assertNotIn("verify_adb", self.queue.path.read_text())
+        with self.assertRaisesRegex(ValueError, "传输结束"):
+            self.queue.act(job["id"], "verify")
+        self.status(self.queue.jobs[0], "interrupted")
+        self.queue.act(self.queue.jobs[0]["id"], "retry")
+        self.assertNotIn("verify_adb", self.command.call_args.args[0])
+
     def test_folder_request_keeps_folder_flag_on_retry_and_can_reveal_empty_copy(self):
         self.c.data["files"] = [dict(name="假期", path=PHONE_ROOT + "/假期", is_dir=True)]
         self.c.download(0)

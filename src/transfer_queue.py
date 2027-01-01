@@ -13,10 +13,11 @@ STATES = {
     "cancelling": "正在取消", "cancelled": "已取消", "done": "已完成", "failed": "失败",
     "rejected": "手机已拒绝", "no_space": "手机空间不足",
     "interrupted": "已中断", "timeout": "确认超时", "submitted": "已提交，未确认",
+    "unverified": "未能验证手机传输证书",
 }
 ACTIONS = {"下载": "get", "导入": "put", "编辑": "get", "回写": "put_edit", "预览": "get"}
 ACTIVE = {"waiting", "running", "confirming", "cancelling"}
-RETRYABLE = {"cancelled", "failed", "timeout", "interrupted", "no_space", "rejected"}
+RETRYABLE = {"cancelled", "failed", "timeout", "interrupted", "no_space", "rejected", "unverified"}
 
 
 def make_id():
@@ -98,7 +99,7 @@ class TransferQueue:
             if tmp:
                 tmp.unlink(missing_ok=True)
 
-    def add(self, action, paths, target="", *, device=None, folders=()):
+    def add(self, action, paths, target="", *, device=None, folders=(), verify_adb=False):
         if not paths:
             return False
         if action not in ACTIONS or len(paths) > 200:
@@ -110,6 +111,12 @@ class TransferQueue:
         peer = self.ui.active_file_device().casefold()
         if device and peer != device:
             raise ValueError("设备已切换，请重新选择文件")
+        if verify_adb:
+            if ACTIONS[action] != "get" or len(paths) != 1:
+                raise ValueError("请选择单个下载任务进行验证")
+            if not self.ui.peer_file_ready(peer) or any(
+                    j["device"] == peer and j["state"] in ACTIVE | {"queued"} for j in self.jobs):
+                raise ValueError("请等当前设备的传输结束后再验证")
         stamp = time.strftime("%m-%d %H:%M")
         jobs = []
         for name in paths:
@@ -130,14 +137,16 @@ class TransferQueue:
                              target=target, state="queued", folder=name in folders, bytes=0, total=0))
         if jobs:
             self.jobs[0:0] = reversed(jobs)
-            self.tick(force=True)
+            # A single explicit retry may consult paired wireless debugging.
+            # Never persist this choice or attach it to a subsequent request.
+            self.tick(force=True, verify_id=jobs[0]["id"] if verify_adb else None)
         return True
 
     def pending_writes(self, device):
         return {j["target"] for j in self.jobs if j["device"] == device
                 and j["action"] == "回写" and j["state"] in ACTIVE | {"queued"}}
 
-    def tick(self, *, force=False):
+    def tick(self, *, force=False, verify_id=None):
         now = time.monotonic()
         dirty = force
         busy = set()
@@ -181,6 +190,8 @@ class TransferQueue:
             if not self.ui.peer_file_ready(j["device"]):
                 continue
             req = dict(id=j["id"], device=j["device"], op=ACTIONS[j["action"]], path=j["path"], target=j["target"])
+            if j["id"] == verify_id:
+                req["verify_adb"] = True
             if j.get("folder") and j["action"] == "下载":
                 req["folder"] = True
             if self.ui.command("transfer " + json.dumps(req, ensure_ascii=False, separators=(",", ":"))):
@@ -239,8 +250,10 @@ class TransferQueue:
                 j["state"] = "cancelling"
                 self.activity[ident] = time.monotonic()
             self.publish()
-        if action == "retry" and j["state"] in RETRYABLE:
+        if action in ("retry", "verify") and j["state"] in RETRYABLE:
+            if action == "verify" and j["state"] != "unverified":
+                raise ValueError("当前任务不需要验证手机传输证书")
             if j["device"] != self.ui._active_device or not self.ui.peer_file_ready(j["device"]):
                 raise ValueError("请先连接并选中原来的设备")
-            self.add(j["action"], [j["path"]], j["target"], device=j["device"],
+            self.add(j["action"], [j["path"]], j["target"], device=j["device"], verify_adb=action == "verify",
                      folders={j["path"]} if j.get("folder") else ())

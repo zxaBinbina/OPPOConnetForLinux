@@ -21,6 +21,8 @@ pub struct Request {
     pub target: String,
     #[serde(default)]
     pub folder: bool,
+    #[serde(default)]
+    pub verify_adb: bool,
 }
 
 impl Request {
@@ -44,6 +46,7 @@ impl Request {
         };
         ensure!(valid_path(&self.path), "invalid path");
         ensure!(!self.folder || self.op == "get", "invalid folder request");
+        ensure!(!self.verify_adb || self.op == "get", "not a download");
         match self.op.as_str() {
             "put" if self.target.is_empty() => {}
             "put" | "put_edit" => ensure!(
@@ -65,6 +68,7 @@ struct Inner {
     id: String,
     device: String,
     output: PathBuf,
+    verify_adb: bool,
     state: Mutex<Progress>,
     stopped: watch::Sender<bool>,
 }
@@ -81,11 +85,17 @@ struct Progress {
 }
 
 impl Ticket {
+    #[cfg(test)]
     pub(crate) fn new(id: &str, device: &str, output: PathBuf) -> Self {
+        Self::create(id, device, output, false)
+    }
+
+    fn create(id: &str, device: &str, output: PathBuf, verify_adb: bool) -> Self {
         let t = Self(Arc::new(Inner {
             id: id.into(),
             device: device.into(),
             output,
+            verify_adb,
             state: Mutex::new(Progress {
                 phase: "waiting",
                 total: 0,
@@ -103,6 +113,10 @@ impl Ticket {
 
     pub fn id(&self) -> &str {
         &self.0.id
+    }
+
+    pub(crate) fn verify_adb(&self) -> bool {
+        self.0.verify_adb && !self.stopped()
     }
 
     fn publish(&self, p: &mut Progress) {
@@ -204,7 +218,7 @@ impl Book {
         }
         ensure!(jobs.len() < 256, "too many transfers");
         let output = crate::paths::runtime_file(&format!("transfer-{}.json", req.id));
-        let t = Ticket::new(&req.id, device, output);
+        let t = Ticket::create(&req.id, device, output, req.verify_adb);
         jobs.insert(req.id.clone(), t.clone());
         Ok(t)
     }
@@ -254,11 +268,15 @@ mod tests {
             id: "1234567890123456789".into(),
             device: "AA".into(),
             folder: false,
+            verify_adb: false,
             op: "put".into(),
             path: "/tmp/file".into(),
             target: "/storage/emulated/0".into(),
         };
         assert!(r.validate("aa").is_ok());
+        r.verify_adb = true;
+        assert!(r.validate("aa").is_err());
+        r.verify_adb = false;
         assert!(r.validate("BB").is_err());
         r.target = "/storage/../escape".into();
         assert!(r.validate("AA").is_err());

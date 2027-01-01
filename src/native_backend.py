@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import shlex
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -118,8 +119,12 @@ class NativePaths:
             raise ValueError("本地套接字路径过长，请设置较短的 OPPO_RUNTIME_DIR。")
 
     def environment(self) -> dict[str, str]:
-        return {**os.environ, "OPPO_CONFIG_DIR": str(self.config), "OPPO_RUNTIME_DIR": str(self.runtime),
-                "OPPO_DOWNLOAD_DIR": str(self.downloads), "RUST_LOG": "oplus_connectd=info"}
+        env = {**os.environ, "OPPO_CONFIG_DIR": str(self.config), "OPPO_RUNTIME_DIR": str(self.runtime),
+               "OPPO_DOWNLOAD_DIR": str(self.downloads), "RUST_LOG": "oplus_connectd=info"}
+        tools = PROJECT_ROOT / "work/android-platform-tools/platform-tools"
+        if not shutil.which("adb") and (tools / "adb").is_file() and os.access(tools / "adb", os.X_OK):
+            env["PATH"] = os.pathsep.join((env.get("PATH") or os.defpath, str(tools)))
+        return env
 
     def arguments(self, interface: LanInterface, name: str) -> list[str]:
         return ["--ip", interface.address, "--ssid", interface.ssid, "--name", name,

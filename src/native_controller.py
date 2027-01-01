@@ -869,7 +869,9 @@ class NativeController(QObject):
             self.pending_edits.pop(job["path"], None)
             self._refresh_edit_summary()
         if state != "done":
-            if state != "cancelled":
+            if state == "unverified":
+                self.toast.emit("未能验证手机传输证书，请在传输记录中选择“验证并重试”")
+            elif state != "cancelled":
                 self.toast.emit(f"{job['name']} 未确认完成，可在传输记录中重试")
             return
         if action in ("导入", "回写"):

@@ -50,8 +50,14 @@ OPanel {
                 OButton {
                     objectName: "transferButton-" + row.index
                     visible: row.modelData.cancel || row.modelData.retry
-                    text: row.modelData.cancel ? "取消" : "重试"; quiet: true; textColor: Theme.blue
-                    onClicked: backend.transferAction(row.modelData.id, row.modelData.cancel ? "cancel" : "retry")
+                    text: row.modelData.cancel ? "取消" : row.modelData.state === "unverified" ? "验证并重试" : "重试"
+                    quiet: true; textColor: Theme.blue
+                    onClicked: {
+                        if (row.modelData.state === "unverified") {
+                            verification.task = row.modelData.id
+                            verification.open()
+                        } else backend.transferAction(row.modelData.id, row.modelData.cancel ? "cancel" : "retry")
+                    }
                 }
                 OButton {
                     objectName: "locateTransfer-" + row.index
@@ -63,5 +69,43 @@ OPanel {
             OText { anchors.centerIn: parent; text: "暂无传输记录"; color: Theme.muted; visible: !parent.count }
         }
         OButton { Layout.alignment: Qt.AlignRight; text: "打开接收目录"; onClicked: backend.openDownloads() }
+    }
+    OPanel {
+        id: verification
+        property string task: ""
+        title: "验证手机传输证书"
+        width: 454
+        height: content.implicitHeight + 84
+        ColumnLayout {
+            id: content
+            anchors.fill: parent
+            anchors.leftMargin: 24
+            anchors.rightMargin: 24
+            anchors.bottomMargin: 22
+            spacing: 18
+            OText {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                lineHeight: 1.25
+                text: "请在手机上开启无线调试，并确认这台电脑已配对。允许后，互联会通过 ADB 核对当前手机的传输证书，再通过局域网重试下载。只对本次连接有效。"
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                OButton { text: "取消"; onClicked: verification.close() }
+                Item { Layout.fillWidth: true }
+                OButton {
+                    objectName: "plainRetry"
+                    text: "普通重试"
+                    onClicked: { verification.close(); backend.transferAction(verification.task, "retry") }
+                }
+                OButton {
+                    objectName: "verifyAndRetry"
+                    text: "允许并重试"
+                    primary: true
+                    onClicked: { verification.close(); backend.transferAction(verification.task, "verify") }
+                }
+            }
+        }
     }
 }

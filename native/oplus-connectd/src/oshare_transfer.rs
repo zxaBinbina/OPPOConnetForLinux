@@ -848,7 +848,9 @@ pub fn spawn_ws_client(
                 if endpoint.port != 0 { endpoint.port = link.forward(endpoint.port).await?; }
                 (endpoint.ip.clone(),local)
             } else { (ip,port) };
-            let tls = transfer_identity::configuration(&endpoint, &ws_ip, ws_port, usb.as_deref()).await?;
+            let verify_adb = queued.iter().filter_map(|frame| download_ticket(&book, frame))
+                .any(|ticket| ticket.verify_adb());
+            let tls = transfer_identity::configuration(&endpoint, &ws_ip, ws_port, usb.as_deref(), verify_adb).await?;
             run_ws_client(&ip, port, &endpoint, &mut cmd_rx, &mut queued, book.clone(), tls).await
         }.await;
         // Mapping, TLS and HTTP upgrade can fail before the WS loop runs.
@@ -868,12 +870,15 @@ pub fn spawn_ws_client(
     cmd_tx
 }
 
+fn download_ticket(book: &Book, frame: &str) -> Option<Ticket> {
+    let ("action", _, "downloadRequest", body) = parse_ws_command(frame)? else {return None;};
+    let value = serde_json::from_str(body).ok()?;
+    book.find(&task_identifier(&value))
+}
+
 fn interrupt_download(book: &Book, frame: &str, reason: &'static str) {
-    let Some(("action", _, "downloadRequest", body)) = parse_ws_command(frame) else {return;};
-    if let Ok(value) = serde_json::from_str(body) {
-        if let Some(ticket) = book.find(&task_identifier(&value)) {
-            ticket.finish(reason, None);
-        }
+    if let Some(ticket) = download_ticket(book, frame) {
+        ticket.finish(reason, None);
     }
 }
 
@@ -1913,7 +1918,7 @@ mod tests {
         let ip = "127.0.0.1".parse()?;
         let mut request = crate::transfers::Request {
             id: "1000000000000000001".into(), device: "mock".into(), op: "put".into(),
-            path: dir.to_str().unwrap().into(), target: String::new(), folder: false,
+            path: dir.to_str().unwrap().into(), target: String::new(), folder: false, verify_adb: false,
         };
         let first = Ticket::new(&request.id, "mock", root.0.join("first"));
         assert!(router.start_transfer(&request, &first, "Linux", ip, "127.0.0.1").await?.is_none());
