@@ -445,6 +445,100 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(host.media.sent_frame or host.media.pending)
         self.assertEqual(host.media.frame_id, 42)
         self.assertEqual(host.opening_controls['screen_switched'], 1)
+
+    def test_video_setup_is_merged_coalesced_and_applied_only_after_consent(self):
+        from remote_desktop_controls import VideoProfile
+        from test_remote_video import quality
+        host, hello = self.open_host()
+        ready, changes = [], []
+        self.capture.begin = lambda **kwargs: None
+        self.capture.poll_start = lambda: self.capture.start(authorized=True) if ready else None
+        self.capture.set_bitrate = lambda value: self.capture.operations.append(('bitrate', value))
+        self.capture.change_video = lambda profile: changes.append(profile) is None
+        self.capture.poll_screen = lambda: None
+        host.feed_reliable(hello.stream_frame())
+        sequence = 0
+
+        def send(*controls):
+            nonlocal sequence
+            sequence += 1
+            body = SdkSessionData(b''.join(control.encode() for control in controls)).message().encode()
+            return host.feed_reliable(SdkPeerPacket(0, 0, body, sequence).stream_frame())
+
+        def labels():
+            messages = []
+            for packet in SdkPeerStream().feed(b''.join(self.reliable)):
+                if packet.command == 0:
+                    sdk = SdkMessage.decode(packet.body)
+                    if sdk.kind == SESSION_DATA:
+                        messages.append(DesktopMessage.decode(SdkSessionData.decode(sdk).data).type_label)
+            return messages
+
+        vp9 = quality('layer=1;encoding=2;format=1;mode=3')
+        size = DesktopMessage(0xf2, 0x1b, struct.pack('<HHB3x', 1280, 720, 1))
+        fps = DesktopMessage(1, 0x34, struct.pack('<III', 60, 1, 1))
+        key = DesktopMessage(None, 4, bytes.fromhex('11000000'))
+        send(vp9, size, fps, key)
+        self.assertEqual(len(host.setup_controls), 3)
+        self.assertFalse(host.pump(0))
+        self.assertFalse(changes or self.capture.operations)
+        self.assertNotIn('01 3a', labels())
+        ready.append(True)
+        host.pump(0)
+        self.assertEqual(labels().count('01 3a'), 1)
+        self.assertEqual(self.capture.operations, [('bitrate', 5000)])
+        self.assertEqual(changes, [])
+        self.now += .2
+        host.pump(0)
+        self.assertEqual(changes, [VideoProfile(60, 1280, 720, 'vp9')])
+        self.assertEqual(send(key, vp9, size, fps), 0)
+        self.assertFalse(self.capture.input.held_keys)
+        self.capture.poll_screen = lambda: (True, {**host.media.geometry, **changes[-1].fallback().native()})
+        host.pump(0)
+        self.assertEqual(host.opening_controls['video_fallback'], 1)
+        self.assertEqual(host.opening_controls['video_changed'], 1)
+        self.assertEqual(labels().count('01 0c'), 2)
+        self.assertNotIn('f2 13', labels())
+        send(vp9, size, fps)
+        self.now += 2
+        host.pump(0)
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(send(key), 1)
+        host.close()
+
+    def test_inflight_video_updates_are_serialized_rate_limited_and_time_out(self):
+        from remote_desktop_controls import VideoProfile
+        host, hello = self.open_host()
+        changes = []
+        self.capture.change_video = lambda profile: changes.append(profile) is None
+        self.capture.poll_screen = lambda: None
+        host.feed_reliable(hello.stream_frame())
+        host.feed_reliable(SdkPeerPacket(0, 0, plugin_confirmation().encode(), 1).stream_frame())
+
+        def set_fps(fps):
+            host._desktop_message(DesktopMessage(1, 0x34, struct.pack('<III', fps, 1, 1)))
+
+        set_fps(60)
+        set_fps(24)
+        self.now += .5
+        host.pump(0)
+        set_fps(15)
+        self.capture.poll_screen = lambda: (True, {**host.media.geometry, **changes[-1].native()})
+        host.pump(0)
+        self.now += .5
+        host.pump(0)
+        self.assertEqual(changes, [VideoProfile(24)])
+        self.now += 1
+        host.pump(0)
+        self.assertEqual(changes, [VideoProfile(24), VideoProfile(15)])
+        self.capture.poll_screen = lambda: None
+        self.now += 16
+        with self.assertRaisesRegex(ProtocolError, 'timed out'):
+            host.pump(0)
+        self.assertTrue(host.closed)
+        self.assertEqual(host.opening_failure, 'video_change_timeout')
+        self.assertFalse(self.capture.input.authorized)
+
     def test_bad_unreliable_pointer_leaves_the_bound_desktop_running(self):
         host, hello = self.open_host()
         host.feed_reliable(hello.stream_frame())

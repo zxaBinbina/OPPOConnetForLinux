@@ -11,8 +11,9 @@ import time
 
 from remote_media_session import DesktopMediaSession, FrameFeedbackTimeout
 from remote_desktop_controls import (CONTROL_MODE, KEY_MOUSE_AUTH, PRIVACY, QUALITY, SCREEN_LIST,
-                                     SCREEN_SWITCH, desktop_capture_bitrate, desktop_power_action,
-                                     keyboard_authorization_reply, screen_catalog, screen_switch_result)
+                                     SCREEN_SWITCH, VIDEO_CONTROLS, VideoProfile, desktop_video_request,
+                                     desktop_power_action, keyboard_authorization_reply, max_fps_report,
+                                     screen_catalog, screen_switch_result)
 from remote_protocol import (KEYBOARD_MESSAGE, LOCK_STATE_MESSAGE, MAX_MESSAGE, POINTER_MESSAGE, TEXT_MESSAGE,
                              DesktopMessage, DesktopStream, ProtocolError, decode_input)
 from remote_sdk_binding import SdkOpeningError
@@ -67,6 +68,10 @@ class SdkDesktopHost:
         self.handshake = HostPluginHandshake(self._send_sdk, permission_data=permission_data)
         self.media = DesktopMediaSession(capture, self._send_desktop, clock=clock, **media_settings)
         self.capture_settings = dict(capture_settings or {})
+        self.video_requested = self.video_applied = VideoProfile(
+            self.capture_settings.get('fps', 30), legacy=self.media.codec_family == 'h264_legacy')
+        self.video_pending = None
+        self.next_video_change = 0
 
     @property
     def active(self):
@@ -96,8 +101,8 @@ class SdkDesktopHost:
             self.opening_failure = "peer_ack_timeout"
             raise ProtocolError("SDK peer acknowledgement timed out")
         if self.screen_switch_deadline is not None and self.clock() >= self.screen_switch_deadline:
-            self.opening_failure = 'screen_switch_timeout'
-            raise ProtocolError('screen switch timed out')
+            self.opening_failure = 'video_change_timeout' if self.video_pending else 'screen_switch_timeout'
+            raise ProtocolError('desktop stream change timed out')
 
     def _control(self, packet):
         (self.control_send or self.send_reliable)(packet.stream_frame())
@@ -190,7 +195,7 @@ class SdkDesktopHost:
             return message
         if tag == KEY_MOUSE_AUTH and len(message.body) == 8:
             return message
-        if tag in QUALITY and desktop_capture_bitrate(message) is not None:
+        if tag in VIDEO_CONTROLS and desktop_video_request(message) is not None:
             return message
         if tag == SCREEN_LIST and not message.body:
             return message
@@ -208,21 +213,51 @@ class SdkDesktopHost:
             control = self._input_configuration(message)
             if control is not None:
                 # Keep the latest value of each supported configuration, never queued input events.
-                if control.kind == 0x4C and control.body[:4] == bytes(4) and control.kind in self.setup_controls:
+                tag = control.group, control.kind
+                key = 'quality' if tag in QUALITY else 'control' if tag in CONTROL_MODE else tag
+                if tag == (0xF2, 0x4C) and control.body[:4] == bytes(4) and key in self.setup_controls:
                     # Zero means keep the previous sensitivity, not reset it.
                     control = DesktopMessage(control.group, control.kind,
-                                             self.setup_controls[control.kind].body[:4] + control.body[4:])
-                key = 0x17 if (control.group, control.kind) in QUALITY else control.kind
+                                             self.setup_controls[key].body[:4] + control.body[4:])
                 self.setup_controls[key] = control
 
     def _finish_setup(self):
         self.discard_setup_tail = self.setup.has_pending
-        mode = self.setup_controls.pop(0x1C, None)
+        mode = self.setup_controls.pop('control', None)
         if mode is not None:
             self._desktop_message(mode)
         for control in self.setup_controls.values():
             self._desktop_message(control)
         self.setup_controls.clear()
+        if hasattr(self.media.capture, 'change_video'):
+            self._send_desktop(max_fps_report().encode())
+
+    def _video_request(self, message):
+        parsed = desktop_video_request(message, self.video_requested)
+        if parsed is None:
+            return
+        requested, bitrate = parsed
+        if bitrate is not None and hasattr(self.media.capture, 'set_bitrate'):
+            self.media.capture.set_bitrate(bitrate)
+            self.opening_controls['quality_changed'] += 1
+        if requested != self.video_requested and hasattr(self.media.capture, 'change_video'):
+            # The controller can send resolution, codec and FPS separately.
+            # Coalesce a burst and limit expensive pipeline restarts.
+            if self.video_requested == self.video_applied:
+                self.next_video_change = max(self.next_video_change, self.clock() + .12)
+            self.video_requested = requested
+
+    def _begin_video_change(self):
+        if self.video_requested == self.video_applied or self.clock() < self.next_video_change:
+            return False
+        self.opening_failure = 'video_change'
+        if not self.media.capture.change_video(self.video_requested):
+            raise ProtocolError('native capture rejected desktop stream change')
+        self.video_pending = self.video_requested
+        self.screen_switch_deadline = self.clock() + 15
+        if self.desktop_services:
+            self.desktop_services.set_control(False)
+        return True
 
     def _desktop_message(self, message):
         tag = (message.group, message.kind)
@@ -245,11 +280,8 @@ class SdkDesktopHost:
                 self._send_desktop(reply.encode())
                 self.opening_controls['keyboard_authorized'] += 1
             return 0
-        if tag in QUALITY:
-            bitrate = desktop_capture_bitrate(message)
-            if bitrate is not None and hasattr(self.media.capture, 'set_bitrate'):
-                self.media.capture.set_bitrate(bitrate)
-                self.opening_controls['quality_changed'] += 1
+        if tag in VIDEO_CONTROLS:
+            self._video_request(message)
             return 0
         if tag in PRIVACY:
             # The captured Portal streams do not include an API to blank a
@@ -572,12 +604,30 @@ class SdkDesktopHost:
                     return False
                 success, geometry = result
                 self.screen_switch_deadline = None
+                if self.video_pending:
+                    if not success:
+                        raise ProtocolError('native desktop stream change failed')
+                    target, self.video_pending = self.video_pending, None
+                    if any(geometry.get(k) != v for k, v in target.native().items()):
+                        if any(geometry.get(k) != v for k, v in target.fallback().native().items()):
+                            raise ProtocolError('unrequested native desktop profile')
+                        self.opening_controls['video_fallback'] += 1
+                    # Keep the requested and actual profile separate. A missing
+                    # plugin must not cause repeated restarts on identical requests.
+                    self.video_applied = target
+                    self.next_video_change = self.clock() + 1
+                    self.media.change_screen(geometry, legacy=target.legacy)
+                    self.opening_controls['video_changed'] += 1
+                    self.opening_failure = ''
+                    return False
                 self._send_desktop(screen_switch_result(success).encode())
                 if not success:
                     self.opening_failure = 'screen_switch_failed'
                     raise ProtocolError('authorized screen could not be opened')
                 self.media.change_screen(geometry)
                 self.opening_controls['screen_switched'] += 1
+                return False
+            if self._begin_video_change():
                 return False
             if (self.desktop_services and self.controlling and self.screen_switch_deadline is None
                     and self.desktop_services.status() is False and len(self.pending) < self.max_pending - 2):

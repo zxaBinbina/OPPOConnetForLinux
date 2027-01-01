@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use crate::expand_cast::{acquire_remote_portal, PortalSession};
+use crate::remote_video::Profile;
 
 fn valid_restore_token(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_graphic())
@@ -47,33 +48,18 @@ fn save_restore_token(path: &Path, value: Option<&str>) -> std::io::Result<()> {
     result
 }
 
-fn encoder_size(width: u32, height: u32) -> (u32, u32) {
-    let scale = (1600.0 / f64::from(width.max(height).max(2))).min(1.0);
-    (((f64::from(width) * scale) as u32 & !1).max(2),
-     ((f64::from(height) * scale) as u32 & !1).max(2))
-}
-
-fn encoder_chain(width: u32, height: u32, fps: u32, bitrate: u32) -> String {
-    format!(
-        "queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
-         videoconvert ! videoscale ! videorate drop-only=true max-rate={fps} ! \
-         video/x-raw,format=I420,width={width},height={height},framerate=(fraction)[0/1,{fps}/1] ! \
-         x264enc name=remote_encoder tune=zerolatency speed-preset=ultrafast bitrate={bitrate} key-int-max={fps} ! \
-         h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
-    )
-}
-
 struct EncoderConfig {
     node: u32,
     width: u32,
     height: u32,
-    fps: u32,
+    profile: Profile,
     bitrate: Arc<AtomicU32>,
     started: Value,
 }
 
 struct EncoderExit {
     generation: u64,
+    announced: bool,
     message: &'static str,
 }
 
@@ -98,11 +84,12 @@ fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
     Ok(std::thread::Builder::new().name("oppo-remote-encoder".into()).spawn(move || {
         let raw_fd = fd.as_raw_fd();
         let _fd_guard = fd;
-        let EncoderConfig { node, width, height, fps, bitrate, started } = config;
+        let EncoderConfig { node, width, height, profile, bitrate, started } = config;
+        let mut announced = false;
         let result = (|| -> Result<()> {
             gst::init()?;
             let mut applied_bitrate = bitrate.load(Ordering::Relaxed);
-            let chain = encoder_chain(width, height, fps, applied_bitrate);
+            let chain = profile.chain(width, height, applied_bitrate);
             let description = format!(
                 "pipewiresrc fd={raw_fd} path={node} do-timestamp=true keepalive-time=1000 on-disconnect=error ! \
                  {chain} ! \
@@ -115,12 +102,11 @@ fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
             let encoder = pipeline.by_name("remote_encoder").context("remote encoder missing")?;
             let outcome = (|| -> Result<()> {
                 pipeline.set_state(gst::State::Playing)?;
-                let mut announced = false;
                 let mut last_frame = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     let requested_bitrate = bitrate.load(Ordering::Relaxed);
                     if requested_bitrate != applied_bitrate {
-                        encoder.set_property("bitrate", requested_bitrate);
+                        profile.codec.set_bitrate(&encoder, requested_bitrate);
                         applied_bitrate = requested_bitrate;
                     }
                     if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
@@ -130,13 +116,16 @@ fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
                             return Err(anyhow!("DesktopEncoderFrameTooLarge"));
                         }
                         if !announced {
+                            if buffer.flags().contains(gst::BufferFlags::DELTA_UNIT) {
+                                return Err(anyhow!("initial desktop keyframe missing"));
+                            }
                             if !enqueue_encoded(&tx, started.clone(), &stop)? {
                                 break;
                             }
                             ready.store(true, Ordering::Release);
                             announced = true;
                         }
-                        let frame = json!({"event":"frame", "codec":"h264", "width":width, "height":height,
+                        let frame = json!({"event":"frame", "codec":profile.codec.name(), "width":width, "height":height,
                                           "pts_ns":buffer.pts().map(|v| v.nseconds()),
                                           "keyframe":!buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
                                           "data":STANDARD.encode(data.as_slice())});
@@ -172,7 +161,7 @@ fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
                 _ => "DesktopEncoderFailed",
             };
             // This separate channel still reports failure when the frame queue is full.
-            let _ = ended.send(EncoderExit { generation, message });
+            let _ = ended.send(EncoderExit { generation, announced, message });
         }
     })?)
 }
@@ -183,7 +172,7 @@ struct Capture {
     width: u32,
     height: u32,
     devices: u32,
-    fps: u32,
+    profile: Profile,
     screen: usize,
     stop: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
@@ -214,7 +203,7 @@ impl Capture {
             Ok(fd) => fd,
             Err(error) => { portal.close_remote().await; return Err(error.into()); }
         };
-        let mut capture = Self { generation, portal, width, height, devices, fps, screen: 0,
+        let mut capture = Self { generation, portal, width, height, devices, profile: Profile::initial(fps), screen: 0,
             stop: Arc::new(AtomicBool::new(false)), ready: Arc::new(AtomicBool::new(false)),
             bitrate: Arc::new(AtomicU32::new(bitrate)), thread: None,
             keys: BTreeSet::new(), keysyms: BTreeSet::new(), buttons: BTreeSet::new() };
@@ -228,29 +217,36 @@ impl Capture {
     fn start_encoder(&mut self, fd: OwnedFd, tx: mpsc::Sender<Value>, ended: mpsc::UnboundedSender<EncoderExit>) -> Result<()> {
         let (node, width, height, _) = self.portal.remote_geometry();
         (self.width, self.height) = (width, height);
-        let (encoded_w, encoded_h) = encoder_size(width, height);
+        let (encoded_w, encoded_h) = self.profile.size(width, height);
         let screens: Vec<_> = self.portal.remote_streams().iter().take(16)
             .map(|&(_, width, height)| [width, height]).collect();
         let config = EncoderConfig { node, width: encoded_w, height: encoded_h,
-            fps: self.fps, bitrate: Arc::clone(&self.bitrate),
+            profile: self.profile, bitrate: Arc::clone(&self.bitrate),
             started: json!({"event":"started", "logical_width":width, "logical_height":height,
                            "width":encoded_w, "height":encoded_h, "devices":self.devices,
+                           "codec":self.profile.codec.name(), "fps":self.profile.fps,
+                           "max_width":self.profile.limit.0, "max_height":self.profile.limit.1,
+                           "monochrome":self.profile.monochrome,
                            "screen":self.screen, "screens":screens}) };
         self.thread = Some(spawn_encoder(fd, config, tx, Arc::clone(&self.stop),
                                          Arc::clone(&self.ready), ended, self.generation)?);
         Ok(())
     }
 
-    async fn switch_screen(&mut self, index: usize, tx: mpsc::Sender<Value>,
-                           ended: mpsc::UnboundedSender<EncoderExit>, generation: u64) -> Result<()> {
-        if index == self.screen || index >= self.portal.remote_streams().len().min(16) {
+    async fn restart(&mut self, screen: Option<usize>, profile: Profile, tx: mpsc::Sender<Value>,
+                     ended: mpsc::UnboundedSender<EncoderExit>, generation: u64) -> Result<()> {
+        if screen.is_some_and(|index| index == self.screen || index >= self.portal.remote_streams().len().min(16)) {
             return Err(anyhow!("invalid requested screen"));
         }
+        // Reopen the same granted session. No new Portal request or extra display.
         let fd = self.portal.open_pipewire_remote().await?;
         self.release_inputs().await;
         self.stop_encoder().await;
-        self.portal.select_remote_stream(index)?;
-        self.screen = index;
+        if let Some(index) = screen {
+            self.portal.select_remote_stream(index)?;
+            self.screen = index;
+        }
+        self.profile = profile;
         self.generation = generation;
         self.stop = Arc::new(AtomicBool::new(false));
         self.ready = Arc::new(AtomicBool::new(false));
@@ -488,6 +484,17 @@ pub async fn run() -> Result<()> {
             event = ended_rx.recv() => {
                 if let Some(event) = event {
                     if capture.as_ref().is_some_and(|value| value.generation == event.generation) {
+                        // A codec plugin can be present but refuse the source caps. Only
+                        // retry before announcing the profile and at most once.
+                        if let Some(value) = capture.as_mut() {
+                            let fallback = value.profile.fallback();
+                            if !event.announced && fallback != value.profile {
+                                generation = generation.wrapping_add(1);
+                                if value.restart(None, fallback, tx.clone(), ended_tx.clone(), generation).await.is_ok() {
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some(value) = capture.take() { value.close().await; }
                         let _ = tx.send(json!({"event":"error","message":event.message})).await;
                     }
@@ -544,11 +551,25 @@ pub async fn run() -> Result<()> {
             "switch_screen" => {
                 generation = generation.wrapping_add(1);
                 let result = match (capture.as_mut(), bounded_integer(&command, "screen", 0, 15)) {
-                    (Some(value), Ok(index)) => value.switch_screen(index as usize, tx.clone(), ended_tx.clone(), generation).await,
+                    (Some(value), Ok(index)) => value.restart(Some(index as usize), value.profile,
+                        tx.clone(), ended_tx.clone(), generation).await,
                     _ => Err(anyhow!("screen switch not authorized")),
                 };
                 if result.is_err() {
                     let _ = tx.send(json!({"event":"switch_failed"})).await;
+                }
+            }
+            "video_profile" => {
+                generation = generation.wrapping_add(1);
+                let result = match (capture.as_mut(), Profile::requested(&command)) {
+                    (Some(value), Ok(profile)) if value.ready.load(Ordering::Acquire) => {
+                        let profile = if profile.available() { profile } else { profile.fallback() };
+                        value.restart(None, profile, tx.clone(), ended_tx.clone(), generation).await
+                    }
+                    _ => Err(anyhow!("video profile not authorized or invalid")),
+                };
+                if result.is_err() {
+                    let _ = tx.send(json!({"event":"error","message":"VideoProfileFailed"})).await;
                 }
             }
             "desktop_action" => {
@@ -596,9 +617,10 @@ mod tests {
 
     #[test]
     fn encoded_size_preserves_desktop_aspect_and_even_dimensions() {
-        assert_eq!(encoder_size(2880, 1800), (1600, 1000));
-        assert_eq!(encoder_size(1920, 1200), (1600, 1000));
-        assert_eq!(encoder_size(1280, 720), (1280, 720));
+        let profile = Profile::initial(30);
+        assert_eq!(profile.size(2880, 1800), (1600, 1000));
+        assert_eq!(profile.size(1920, 1200), (1600, 1000));
+        assert_eq!(profile.size(1280, 720), (1280, 720));
     }
 
     #[test]
@@ -641,7 +663,7 @@ mod tests {
     #[test]
     fn synthetic_frames_encode_and_decode_without_duplicating_idle_updates() -> Result<()> {
         gst::init()?;
-        let chain = encoder_chain(320, 240, 30, 1000);
+        let chain = Profile::initial(30).chain(320, 240, 1000);
         let pipeline = gst::parse::launch(&format!(
             "videotestsrc is-live=true num-buffers=3 pattern=black ! \
              video/x-raw,width=320,height=240,framerate=10/1 ! {chain} ! \

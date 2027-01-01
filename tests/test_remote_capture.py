@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from remote_capture import NativeDesktopCapture
+from remote_desktop_controls import VideoProfile
 from remote_protocol import DesktopMessage, ProtocolError
 
 
@@ -35,6 +36,21 @@ for line in sys.stdin:
         if mode != "no_frame": frame()
     elif command["action"] == "fixture_frames":
         for _ in range(command["count"]): frame()
+    elif command["action"] == "video_profile":
+        profile = dict(command)
+        del profile['action']
+        if mode == 'fallback':
+            profile.update(codec='h264', fps=30, monochrome=False)
+        elif mode == 'wrong_profile':
+            profile['fps'] = 17
+        width, height = (1280, 960) if mode == 'resized_grant' else (1920, 1440)
+        emit({"event":"started", "width":640, "height":480, "logical_width":width,
+              "logical_height":height, "devices":3, **profile})
+        if mode == "no_new_frame": continue
+        data = {"vp8": "9000009d012a8002e001", "vp9": "8249834200",
+                "h264": "000000016588", "h265": "00000001400188"}[profile["codec"]]
+        emit({"event":"frame", "codec":profile["codec"], "width":640, "height":480,
+              "pts_ns":999, "keyframe":mode != 'delta', "data":base64.b64encode(bytes.fromhex(data)).decode()})
     elif command["action"] == "shutdown":
         if mode == "flush_close":
             sys.stdout.write('{"event":"stopped"}\n' * 30000)
@@ -113,6 +129,47 @@ class DesktopCaptureTests(unittest.TestCase):
             self.capture.start(authorized=True, timeout=.1)
         self.assertFalse(self.capture.input.authorized)
         self.assertIsNone(self.capture.process)
+
+    def test_video_switch_drains_a_full_queue_releases_input_and_keeps_logical_coordinates(self):
+        self.capture.start(authorized=True, timeout=2)
+        self.capture.dispatch(DesktopMessage(None, 4, bytes.fromhex('11000000')))
+        self.capture._send({'action': 'fixture_frames', 'count': 7})
+        request = VideoProfile(60, 640, 480, 'vp8', True)
+        self.assertTrue(self.capture.change_video(request))
+        self.assertFalse(self.capture.input.authorized)
+        self.assertFalse(self.capture.switch_screen(0))
+        self.assertFalse(self.capture.change_video(request))
+        self.assertTrue(self.capture.started.wait(2))
+        success, info = self.capture.poll_screen()
+        self.assertTrue(success and self.capture.input.authorized)
+        self.assertEqual((info['codec'], info['fps'], info['logical_width']), ('vp8', 60, 1920))
+        self.assertEqual((self.capture.input.width, self.capture.input.height), (1920, 1440))
+        self.assertEqual(self.capture.next_frame(timeout=0)['pts_ns'], 999)
+        self.assertIsNone(self.capture.next_frame(timeout=0))
+        commands = [json.loads(line) for line in self.paths.log.read_text().splitlines()]
+        self.assertEqual(commands[-1], {'action': 'video_profile', **request.native()})
+        self.assertFalse(commands[-2]['pressed'])
+
+    def test_switch_requires_a_new_keyframe_in_granted_geometry_and_known_profile(self):
+        for mode in ('wrong_profile', 'resized_grant', 'delta', 'no_new_frame', 'fallback'):
+            with self.subTest(mode=mode):
+                self.paths.mode = mode
+                self.capture.start(authorized=True, timeout=2)
+                self.assertTrue(self.capture.change_video(VideoProfile(60, 640, 480, 'vp8', True)))
+                if mode == 'no_new_frame':
+                    self.assertFalse(self.capture.started.wait(.1))
+                    self.assertIsNone(self.capture.poll_screen())
+                elif mode == 'fallback':
+                    self.assertTrue(self.capture.started.wait(2))
+                    self.assertEqual(self.capture.poll_screen()[1]['codec'], 'h264')
+                    self.assertTrue(self.capture.input.authorized)
+                else:
+                    self.assertTrue(self.capture.failed.wait(2))
+                    with self.assertRaises(ProtocolError):
+                        self.capture.poll_screen()
+                if mode != 'fallback':
+                    self.assertFalse(self.capture.input.authorized)
+                self.capture.close()
 
     def test_malformed_geometry_fails_startup_and_closes_worker(self):
         self.paths.mode = "bad_geometry"

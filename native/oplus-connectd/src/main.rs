@@ -23,6 +23,7 @@ mod cast_webrtc;
 mod expand_cast;
 mod key_mouse;
 mod remote_media;
+mod remote_video;
 mod discovery;
 mod usb_cast;
 mod scrcpy;

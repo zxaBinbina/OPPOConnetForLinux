@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-from remote_media_protocol import FrameFeedback, H264AccessUnit, ImageFrame, VpxH264AccessUnit, frame_end
+from remote_media_protocol import FrameFeedback, H264AccessUnit, ImageFrame, VpxAccessUnit, frame_end
 from remote_protocol import DesktopStream, ProtocolError, image_info
 
 
@@ -16,7 +16,7 @@ class DesktopMediaSession:
 
     send receives complete wire buffers. The SDK adapter supplies the bound
     business after plugin confirmation. Capture requires Portal keyboard and
-    pointer permission and waits for the first H.264 access unit.
+    pointer permission and waits for the first encoded keyframe.
     """
 
     def __init__(self, capture, send, *, clock=time.monotonic, feedback_timeout=5, window=4,
@@ -58,9 +58,14 @@ class DesktopMediaSession:
         self.send(image_info(geometry["width"], geometry["height"]).encode())
         return dict(geometry)
 
-    def change_screen(self, geometry):
+    def change_screen(self, geometry, *, legacy=None):
         self.pending.clear()
         self.sent_frame = False
+        if legacy is not None:
+            self.codec_family = "h264_legacy" if legacy else "vpx_h264"
+            self.stream_marker = 0 if legacy else 5
+            if legacy:
+                self.frame_id &= 0xFFFF
         self.activate(geometry)
 
     def pump(self, timeout=.1) -> bool:
@@ -76,12 +81,14 @@ class DesktopMediaSession:
                 return False
             if frame["width"] != self.geometry["width"] or frame["height"] != self.geometry["height"]:
                 raise ProtocolError("desktop geometry changed without renegotiation")
-            if frame["codec"] != "h264" or not self.sent_frame and frame["keyframe"] is not True:
-                raise ProtocolError("desktop stream must begin with an H.264 keyframe")
+            if (frame["codec"] != self.geometry.get("codec", "h264")
+                    or self.codec_family == "h264_legacy" and frame["codec"] != "h264"
+                    or not self.sent_frame and frame["keyframe"] is not True):
+                raise ProtocolError("desktop stream requires a keyframe and the negotiated codec")
             if self.codec_family == "vpx_h264":
-                unit = VpxH264AccessUnit(frame["width"], frame["height"], self.frame_id,
-                                         frame["keyframe"], frame["data"])
-                message = ImageFrame.vpx_h264(unit).message()
+                unit = VpxAccessUnit(frame["width"], frame["height"], self.frame_id,
+                                     frame["keyframe"], frame["data"], codec=frame["codec"])
+                message = ImageFrame.vpx(unit).message()
                 mask = 0xFFFFFFFF
             else:
                 unit = H264AccessUnit(frame["width"], frame["height"], self.frame_id,

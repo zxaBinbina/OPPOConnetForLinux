@@ -8,6 +8,8 @@ import subprocess
 import threading
 
 from remote_input import InputDispatcher, keyboard_indicator
+from remote_desktop_controls import VideoProfile
+from remote_media_protocol import validate_video_payload
 from remote_protocol import DesktopMessage, ProtocolError
 
 
@@ -16,7 +18,7 @@ class NativeDesktopCapture:
         self.paths = paths
         self.process = None
         self.thread = None
-        # Backpressure keeps H.264 reference frames in order.
+        # Backpressure keeps encoded reference frames in order.
         self.frames = queue.Queue(maxsize=4)
         self.started = threading.Event()
         self.failed = threading.Event()
@@ -28,6 +30,8 @@ class NativeDesktopCapture:
         self.denied_actions = 0
         self.screen_change = None
         self.screen_result = None
+        self.video_change = None
+        self.profile = VideoProfile()
         self.closing = False
         kde = 'KDE' in os.environ.get('XDG_CURRENT_DESKTOP', '').upper().split(':')
         self.input = InputDispatcher(self._input, system_action=self.system_action if kde else None,
@@ -58,13 +62,27 @@ class NativeDesktopCapture:
 
     def switch_screen(self, index):
         with self.state_lock:
-            if self.screen_change is not None or not 0 <= index < len(self.info.get('screens', ())):
+            if (self.screen_change is not None or type(index) is not int or not self.started.is_set()
+                    or not 0 <= index < len(self.info.get('screens', ()))):
                 return False
             self.input.release(preserve_pointer_options=True)
             self.screen_change = index
             self.screen_result = None
             self.started.clear()
             self._send({'action': 'switch_screen', 'screen': index})
+            return True
+
+    def change_video(self, profile):
+        with self.state_lock:
+            if (self.screen_change is not None or not self.started.is_set() or self.closing or self.error
+                    or not self.info or not isinstance(profile, VideoProfile)):
+                return False
+            self.input.release(preserve_pointer_options=True)
+            self.screen_change = self.info['screen']
+            self.video_change = profile
+            self.screen_result = None
+            self.started.clear()
+            self._send({'action': 'video_profile', **profile.native()})
             return True
 
     def poll_screen(self):
@@ -74,7 +92,9 @@ class NativeDesktopCapture:
             if self.screen_result is not None and self.started.is_set():
                 result = self.screen_result
                 self.screen_change = self.screen_result = None
-                self.input.authorize(self.info['logical_width'], self.info['logical_height'])
+                self.video_change = None
+                if result:
+                    self.input.authorize(self.info['logical_width'], self.info['logical_height'])
                 return result, dict(self.info)
             return None
 
@@ -98,6 +118,8 @@ class NativeDesktopCapture:
         self.failure_reason = ""
         self.denied_actions = 0
         self.screen_change = self.screen_result = None
+        self.video_change = None
+        self.profile = VideoProfile(fps)
         self.started.clear()
         self.failed.clear()
         self.frames = queue.Queue(maxsize=4)
@@ -160,25 +182,41 @@ class NativeDesktopCapture:
                     with self.state_lock:
                         if self.info and (self.screen_change != screen or self.screen_result is not None):
                             raise ProtocolError('unexpected native screen change')
+                        if self.video_change and (screens != self.info['screens'] or self.info['devices'] != event['devices']):
+                            raise ProtocolError('authorization changed during video adjustment')
+                        expected = self.video_change or self.profile
+                        if self.video_change or 'codec' in event:
+                            for candidate in (expected, expected.fallback()):
+                                if all(type(event.get(key)) is type(value) and event[key] == value
+                                       for key, value in candidate.native().items()):
+                                    self.profile = candidate
+                                    break
+                            else:
+                                raise ProtocolError('unexpected native video profile')
+                            if (max(event['width'], event['height']) > self.profile.max_width
+                                    or min(event['width'], event['height']) > self.profile.max_height
+                                    or event['width'] > event['logical_width'] or event['height'] > event['logical_height']):
+                                raise ProtocolError('native stream exceeds authorized video dimensions')
                         if self.screen_change is not None:
                             self.frames = queue.Queue(maxsize=4)
                             self.screen_result = True
                         self.info = {key: event[key] for key in
                                      ("width", "height", "logical_width", "logical_height", "devices")}
-                        self.info.update(screen=screen, screens=screens)
+                        self.info.update(screen=screen, screens=screens, **self.profile.native())
                 elif event.get("event") == "frame":
                     frame = {key: event.get(key) for key in ("codec", "width", "height", "pts_ns", "keyframe")}
                     frame["data"] = base64.b64decode(event["data"], validate=True)
-                    if (not self.info or event.get("codec") != "h264"
+                    if (not self.info or event.get("codec") != self.profile.codec
                             or any(type(event.get(key)) is not int or event[key] != self.info[key]
-                                   for key in ("width", "height"))
-                            or not 1 <= len(frame["data"]) <= 2 * 1024 * 1024
-                            or not frame["data"].startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01"))):
+                                   for key in ("width", "height"))):
                         raise ProtocolError("unsupported native media frame")
+                    validate_video_payload(frame["codec"], frame["keyframe"], frame["data"])
                     while not self.closing:
                         with self.state_lock:
                             if self.screen_change is not None and self.screen_result is None:
                                 break  # Drain frames from the previous screen.
+                            if not self.started.is_set() and not frame["keyframe"]:
+                                raise ProtocolError("native capture did not start with a keyframe")
                             try:
                                 self.frames.put_nowait(frame)
                             except queue.Full:
@@ -195,6 +233,7 @@ class NativeDesktopCapture:
                         "DesktopEncoderEnded": "encoder_ended",
                         "DesktopEncoderFrameTooLarge": "encoder_frame_size",
                         "DesktopEncoderFailed": "encoder_failed",
+                        "VideoProfileFailed": "video_profile_failed",
                         "InputNotAuthorizedOrInvalid": "native_input",
                         "RemoteDesktopPermissionOrCaptureFailed": "portal_permission_or_capture",
                     }.get(name, "native_media")

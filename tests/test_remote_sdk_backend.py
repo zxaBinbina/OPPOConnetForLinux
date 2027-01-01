@@ -224,6 +224,8 @@ class BackendTests(unittest.TestCase):
                             continue
                         message = DesktopMessage.decode(SdkSessionData.decode(sdk).data)
                         captured.append(message.type_label)
+                        if message.type_label == "01 3a":
+                            self.assertEqual(message.body, struct.pack("<II", 60, 0))
                         if message.type_label == "f2 02":
                             self.assertFalse(backend.active)
                             send_sdk(plugin_confirmation())
@@ -237,7 +239,7 @@ class BackendTests(unittest.TestCase):
             self.assertTrue(confirmed)
             self.assertTrue(backend.active)
             self.assertEqual(backend.events["direct_opening_counter"], 1)
-            self.assertEqual(captured[:4], ["f2 02", "01 0c", "01 0a", "01 0f"])
+            self.assertEqual(captured[:5], ["f2 02", "01 0c", "01 3a", "01 0a", "01 0f"])
 
             response = receiver.command({"command": "1002", "remoteDeviceId": "fixture-pc", "body": who}, "stop")
             self.assertEqual(response["clientCode"], "200")
