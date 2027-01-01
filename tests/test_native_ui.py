@@ -486,6 +486,36 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertIs(req["verify_adb"], True)
             self.assertFalse(self.ctrl.fileReady)
 
+        def test_note_search_rejects_replaced_account_and_opens_only_once(self):
+            import time
+            session = dict(token="synthetic", expirationDate=time.time() + 1000)
+            self.ctrl.account_store.save_session(session)
+            self.ctrl._sync_account_state()
+            record = dict(note=dict(recordId="123", rawTitle="行程", rawText="海边旅行计划"),
+                          dataTypeExtra=dict(fileName="海边旅行.pdf", url="synthetic.pdf"))
+            with patch("notes_search.search_page", return_value=([record], False)) as fetch:
+                self.click("openSearch")
+                self.item("sideQuery").setProperty("text", "旅行")
+                self.click("side-notes")
+                self.assertEqual(fetch.call_args.args[1], "notes")
+                self.click("noteAttachments")
+                for _ in range(50):
+                    if not self.ctrl.noteSearch.busy:
+                        break
+                    QTest.qWait(20)
+                self.assertEqual(fetch.call_args.args[1], "attachments")
+                self.assertTrue(self.ctrl.noteSearch.results, self.ctrl.noteSearch.hint)
+                self.assertTrue(self.ctrl.noteSearch.results[0]["downloadable"])
+                self.screenshot("note-search")
+                from PySide6.QtCore import QSignalBlocker
+                with QSignalBlocker(self.ctrl):  # Opening the online editor is outside this offline test.
+                    self.click("openNote-0")
+                self.assertEqual(json.loads(self.ctrl.notesBridge.takeSearchResult()), record)
+                self.assertFalse(self.ctrl.notesBridge.takeSearchResult())
+                self.ctrl.account_store.save_session(dict(session, token="new"))
+                self.ctrl._sync_account_state()
+                self.assertFalse(self.ctrl.noteSearch.results)
+
         def test_search_offline_folder_and_ordered_phone_answer(self):
             self.win.resize(880, 620)
             folder = self.paths.downloads

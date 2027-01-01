@@ -24,6 +24,7 @@ class AccountBridge(QObject):
         self.busy = False
         self._closed = False
         self._generation = 0
+        self._selected_note = None
         self._retry_after = 0.0
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="oppo-account")
         self._completed.connect(self._finish)
@@ -100,7 +101,18 @@ class AccountBridge(QObject):
             self.loginRequested.emit()
         return ""
 
+    def select_result(self, record, account):
+        self._selected_note = (account, record, time.monotonic() + 45)
+
+    @Slot(result=str)
+    def takeSearchResult(self):
+        selection, self._selected_note = self._selected_note, None
+        if selection and selection[2] > time.monotonic() and self.current_token() == selection[0]:
+            return json.dumps(selection[1], ensure_ascii=False)
+        return ""
+
     def logout(self):
+        self._selected_note = None
         session = self.store.load_session()
         self._generation += 1
         self.busy = False

@@ -77,12 +77,13 @@ Popup {
         RowLayout {
             Layout.fillWidth: true
             Repeater {
-                model: [{label:"电脑本地", scope:"local"}, {label:"手机 AI 搜索", scope:"ai"}]
+                model: [{label:"电脑本地", scope:"local"}, {label:"手机 AI", scope:"ai"}, {label:"云便签", scope:"notes"}]
                 OButton {
                     required property var modelData
                     Layout.fillWidth: true
                     objectName: "side-" + modelData.scope
                     implicitHeight: 30
+                    font.pixelSize: 13
                     text: modelData.label
                     reason: modelData.scope === "ai" && !backend.managementReady ? "连接手机并开启跨端文件管理后使用" : ""
                     onClicked: { panel.scoped(modelData.scope, input.text); panel.close() }

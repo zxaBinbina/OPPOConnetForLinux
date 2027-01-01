@@ -24,13 +24,13 @@ Item {
 
     function applyScriptsAndLoad(targetMode) {
         mode = targetMode
-        var scriptUrl = backend.prepareNotesBridgeScript()
+        var scriptUrl = targetMode === "login" ? backend.prepareAccountBridgeScript() : backend.prepareNotesBridgeScript()
         notesWeb.userScripts.collection = [{
             name: "oppo-notes-bridge",
             injectionPoint: WebEngineScript.DocumentCreation,
             worldId: WebEngineScript.MainWorld,
             sourceUrl: scriptUrl,
-            runsOnSubFrames: true
+            runsOnSubFrames: false
         }]
         if (targetMode === "login") {
             notesWeb.loadHtml(backend.notesLoginHtml(), "https://pcassistant-account-gl.oppo.com/")
@@ -87,12 +87,16 @@ Item {
                 onNavigationRequested: function(request) {
                     if (backend.handleNotesNavigation(request.url.toString())) {
                         request.reject()
+                    } else if (notesRoot.mode === "notes" && request.isMainFrame &&
+                               !request.url.toString().startsWith("https://owork-api-cn.oppo.com/")) {
+                        request.reject()
+                        backend.notesBridge.openExternal(request.url.toString())
                     }
                 }
 
                 onNewWindowRequested: function(request) {
                     if (!backend.handleNotesNavigation(request.requestedUrl.toString())) {
-                        notesWeb.url = request.requestedUrl
+                        backend.notesBridge.openExternal(request.requestedUrl.toString())
                     }
                 }
             }

@@ -10,17 +10,23 @@ Item {
     property alias searchTerm: query.text
     property string scope: "phone"
     readonly property bool extendedSearch: searching && scope !== "phone"
+    readonly property bool notesSearch: scope === "notes" || scope === "attachments"
+    function clearSearch() {
+        backend.search.clear()
+        backend.noteSearch.clear()
+    }
     function searchIn(target, term) {
         query.text = term
         scope = target
         clearSelection()
+        clearSearch()
         if (term.trim()) submitted(term)
         if (target === "phone") {
-            backend.search.clear()
             backend.searchPhone(term)
         } else {
             backend.endSearch()
-            if (target === "local") backend.search.local(term)
+            if (notesSearch) backend.noteSearch.start(target, term)
+            else if (target === "local") backend.search.local(term)
             else if (term.trim()) backend.search.ask(term)
             else backend.search.clear()
         }
@@ -136,11 +142,11 @@ Item {
     PhoneFileDialog { id: phoneDialog }
     onSearchingChanged: if (!searching) {
         scope = "phone"
-        backend.search.clear()
+        clearSearch()
         backend.endSearch()
     }
     Component.onDestruction: if (searching && backend) {
-        backend.search.clear()
+        clearSearch()
         backend.endSearch()
     }
     function editPath() {
@@ -161,10 +167,10 @@ Item {
             objectName: "query"
             Layout.fillWidth: true
             leftPadding: 14; rightPadding: 34
-            placeholderText: pane.scope === "local" ? "输入文件名" : pane.scope === "ai" ? "向手机提问，至少 4 个字" : "按回车搜索手机文件和相册"
+            placeholderText: pane.notesSearch ? "搜索云便签" : pane.scope === "local" ? "输入文件名" : pane.scope === "ai" ? "向手机提问，至少 4 个字" : "按回车搜索手机文件和相册"
             maximumLength: 200
             onAccepted: pane.searchIn(pane.scope, text)
-            onTextEdited: if (pane.extendedSearch) backend.search.clear()
+            onTextEdited: if (pane.extendedSearch) pane.clearSearch()
             onTextChanged: if (backend.searchWord && text.trim() !== backend.searchWord) backend.endSearch()
             selectByMouse: true
             Keys.onEscapePressed: pane.back()
@@ -174,19 +180,29 @@ Item {
                 artwork: Theme.icon("close-line"); iconSize: 14; implicitHeight: 26
                 hint: "清空"; quiet: true
                 anchors.right: parent.right; anchors.rightMargin: 5; anchors.verticalCenter: parent.verticalCenter
-                onClicked: { query.clear(); query.forceActiveFocus() }
+                onClicked: { query.clear(); pane.clearSearch(); query.forceActiveFocus() }
             }
         }
         OButton { text: "搜索手机"; objectName: "searchPhone"; reason: pane.offline; primary: pane.scope === "phone"; onClicked: pane.searchIn("phone", query.text) }
         OButton { text: "电脑本地"; objectName: "searchLocal"; primary: pane.scope === "local"; onClicked: pane.searchIn("local", query.text) }
         OButton { text: "AI 搜索"; objectName: "searchAI"; reason: pane.offline; primary: pane.scope === "ai"; onClicked: pane.searchIn("ai", query.text) }
+        OButton { text: "云便签"; objectName: "searchNotes"; primary: pane.notesSearch; onClicked: pane.searchIn("notes", query.text) }
     }
     Loader {
         anchors { top: searchHeader.bottom; bottom: parent.bottom; left: parent.left; right: parent.right; margins: 14 }
-        active: pane.extendedSearch
+        active: pane.extendedSearch && !pane.notesSearch
         sourceComponent: SearchResults {
             local: pane.scope === "local"
             onRun: pane.searchIn(pane.scope, query.text)
+        }
+    }
+
+    Loader {
+        anchors { top: searchHeader.bottom; bottom: parent.bottom; left: parent.left; right: parent.right; margins: 14 }
+        active: pane.searching && pane.notesSearch
+        sourceComponent: NoteResults {
+            attachments: pane.scope === "attachments"
+            onSwitchMode: target => pane.searchIn(target, query.text)
         }
     }
 

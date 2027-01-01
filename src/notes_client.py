@@ -57,11 +57,23 @@ def build_bridge_script(initial_token: str, initial_store: dict) -> str:
     return f"""
 {qwebchannel_js}
 (function() {{
+  if (window.top !== window) return;
+  const notesOrigin = location.origin === 'https://owork-api-cn.oppo.com';
   let _token = {token_json};
   const _store = {store_json};
   const _langCallbacks = [];
   const _themeCallbacks = [];
   const _searchCallbacks = [];
+  let _searchReady = false;
+  function deliverSearch() {{
+    if (!_searchReady || !_searchCallbacks.length || !notesOrigin) return;
+    _searchReady = false;
+    _bridgeReady.then(b => {{
+      if (b && b.takeSearchResult) b.takeSearchResult(raw => {{
+        if (raw) _searchCallbacks.forEach(cb => cb(JSON.parse(raw)));
+      }});
+    }});
+  }}
   let _bridge = null;
   let _bridgeReadyResolve = null;
   const _bridgeReady = new Promise(resolve => {{ _bridgeReadyResolve = resolve; }});
@@ -91,6 +103,7 @@ def build_bridge_script(initial_token: str, initial_store: dict) -> str:
     }}
   }};
 
+  if (!notesOrigin) return;
   window.electronAPI = {{
     toLogin: async function() {{
       const b = await _bridgeReady;
@@ -147,9 +160,10 @@ def build_bridge_script(initial_token: str, initial_store: dict) -> str:
         console.error('[note]', tag, msg);
       }}
     }},
-    startListenSearchData: function() {{}},
+    startListenSearchData: function() {{ _searchReady = true; deliverSearch(); }},
     openSearchResult: function(cb) {{
       if (typeof cb === 'function') _searchCallbacks.push(cb);
+      deliverSearch();
     }}
   }};
 }})();
