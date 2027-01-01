@@ -292,11 +292,15 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.ctrl.update(self.ctrl.connectionChanged, usbChoices=["平板 · 0123"])
             self.ctrl._usb_serials = ["mock0123"]
             self.click("usbTab")
+            self.assertIn("手机或平板上确认", self.item("usbInstructions").property("text"))
+            self.assertFalse(any(item.objectName() == "usbManualConnect"
+                                 for item in self.items(self.win.contentItem())))
             self.screenshot("usb")
             self.click("usbConnect")
             self.command.assert_called_with("connect usb mock0123")
-            self.click("usbManualConnect")
-            self.command.assert_called_with("connect usb-manual mock0123")
+            self.ctrl.update(self.ctrl.connectionChanged, connecting=True, connectionHint="请在手机上确认连接")
+            self.assertFalse(self.item("usbConnect").isEnabled())
+            self.ctrl.update(self.ctrl.connectionChanged, connecting=False, connectionHint="")
             self.escape()
             self.click("disconnect-1", wait=200)
             self.click("confirmAction")

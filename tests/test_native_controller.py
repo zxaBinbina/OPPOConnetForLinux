@@ -139,33 +139,32 @@ class StartupReconnectTests(unittest.TestCase):
         c.chooseUsb(1)
         with self.listener.accept()[0] as connection:
             self.assertEqual(connection.recv(1024), b"connect usb abcdefghij\n")
-        c.confirmUsbManually(1)
-        with self.listener.accept()[0] as connection:
-            self.assertEqual(connection.recv(1024), b"connect usb-manual abcdefghij\n")
         path.write_text(json.dumps(dict(seq="2", status="usb_authorize")))
         c._connection_result(True)
         self.assertFalse(c.usbChoices)
         self.assertIn("USB 调试", c.connectionHint)
 
-    def test_usb_same_account_status_and_explicit_manual_fallback(self):
+    def test_usb_still_waits_for_phone_confirmation_when_logged_in(self):
         c = self.controller
-        c.data.update(multiDevice=True, accountLoggedIn=True)
+        c.data.update(multiDevice=True, accountLoggedIn=True, autoConnect=True, hasPaired=True)
         path = self.paths.runtime / "oplus-connectd-connection.json"
-        path.write_text(json.dumps(dict(seq="1", status="usb_account")))
+        c.connectUsb()
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"connect usb\n")
+        path.write_text(json.dumps(dict(seq="1", status="usb_confirm")))
         c._connection_result(True)
         self.assertTrue(c.connecting)
-        self.assertIn("同一账号", c.connectionHint)
-        self.assertNotIn("确认", c.connectionHint)
-        c.confirmUsbManually(-1)
-        path.write_text(json.dumps(dict(seq="2", status="usb_account_failed")))
+        self.assertIn("手机上确认", c.connectionHint)
+        c.connectUsb()
+        path.write_text(json.dumps(dict(seq="2", status="usb_failed")))
         c._connection_result(True)
         self.assertFalse(c.connecting)
-        self.assertIn("手动确认", c.connectionHint)
+        self.assertIn("USB 连接失败", c.connectionHint)
         with self.assertRaises(TimeoutError):
             self.listener.accept()
-        c.confirmUsbManually(-1)
+        c.connectUsb()
         with self.listener.accept()[0] as connection:
-            self.assertEqual(connection.recv(1024), b"connect usb-manual\n")
+            self.assertEqual(connection.recv(1024), b"connect usb\n")
 
     def test_device_change_and_disconnect_invalidate_files_and_edit_watches(self):
         controller = self.controller

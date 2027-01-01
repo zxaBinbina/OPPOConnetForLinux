@@ -703,8 +703,6 @@ class NativeController(QObject):
         status = event.get("status") if seq else "idle"
         messages = {
             "connecting": "正在连接设备…", "usb_confirm": "请在手机上确认连接",
-            "usb_account": "正在通过 USB 验证同一账号…",
-            "usb_account_failed": "USB 同账号认证未完成，请检查登录状态，或选择“手动确认连接”",
             "usb_authorize": "请解锁手机并允许这台电脑进行 USB 调试，然后重试",
             "adb_missing": "ADB 不可用，请安装 Android platform-tools 并检查权限",
             "usb_missing": "未检测到已授权的 USB 设备，请检查数据线和 USB 调试",
@@ -722,7 +720,7 @@ class NativeController(QObject):
         devices = [d for d in event.get("usb", []) if isinstance(d, dict) and d.get("serial")] if status == "usb_choose" else []
         self._usb_serials = [str(d["serial"]) for d in devices]
         choices = [f"{d.get('model') or 'Android'} · {serial[-4:]}" for d, serial in zip(devices, self._usb_serials)]
-        self.update(self.connectionChanged, connecting=status in ("connecting", "usb_confirm", "usb_account"),
+        self.update(self.connectionChanged, connecting=status in ("connecting", "usb_confirm"),
                     connectionHint=hint, usbChoices=choices)
         if hint and not self.connecting:
             self.toast.emit(hint)
@@ -755,15 +753,6 @@ class NativeController(QObject):
     def chooseUsb(self, index):
         if 0 <= index < len(self._usb_serials) and not self.connecting:
             self.command("connect usb " + self._usb_serials[index])
-
-    @Slot(int)
-    def confirmUsbManually(self, index):
-        if self.connecting:
-            return
-        if index == -1 and not self._usb_serials:
-            self.command("connect usb-manual")
-        elif 0 <= index < len(self._usb_serials):
-            self.command("connect usb-manual " + self._usb_serials[index])
 
     @Slot(int, str, result=bool)
     def prepareDeviceAction(self, index, action):

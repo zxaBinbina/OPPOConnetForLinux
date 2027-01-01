@@ -136,7 +136,15 @@ OPanel {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 8
             OText { text: "1. 使用 USB 数据线连接设备，开启 USB 调试并授权这台电脑。" }
-            OText { text: "2. 点击“发起连接”。同账号可免确认，其他设备请手动确认连接。" }
+            OText {
+                objectName: "usbInstructions"
+                text: "2. 点击“发起连接”，在手机或平板上确认本次连接。"
+            }
+            OText {
+                visible: backend.connected
+                text: "如果这台设备已通过无线连接，请先断开它的无线连接。"
+                color: Theme.muted; font.pixelSize: 12
+            }
             OText {
                 text: "* USB 仅支持连接 ColorOS 16 / OxygenOS 16 / realme UI 7.0 及以上版本的手机/平板"
                 color: Theme.muted; font.pixelSize: 11; topPadding: 8
@@ -156,22 +164,12 @@ OPanel {
             width: 252
             model: backend.usbChoices
         }
-        Row {
+        OButton {
+            objectName: "usbConnect"
             anchors.horizontalCenter: parent.horizontalCenter
-            spacing: 12
-            OButton {
-                objectName: "usbConnect"
-                text: "发起连接"; primary: true
-                reason: !backend.running ? "请先启动连接服务" : backend.connecting ? "正在连接设备" : ""
-                onClicked: usbChoice.count ? backend.chooseUsb(usbChoice.currentIndex) : backend.connectUsb()
-            }
-            OButton {
-                objectName: "usbManualConnect"
-                text: "手动确认连接"
-                visible: backend.multiDevice && backend.accountLoggedIn
-                reason: !backend.running ? "请先启动连接服务" : backend.connecting ? "正在连接设备" : ""
-                onClicked: backend.confirmUsbManually(usbChoice.count ? usbChoice.currentIndex : -1)
-            }
+            text: "发起连接"; primary: true
+            reason: !backend.running ? "请先启动连接服务" : backend.connecting ? "正在连接设备" : ""
+            onClicked: usbChoice.count ? backend.chooseUsb(usbChoice.currentIndex) : backend.connectUsb()
         }
     }
 }
