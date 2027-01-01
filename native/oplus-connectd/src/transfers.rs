@@ -91,6 +91,11 @@ impl Ticket {
         Self::create(id, device, output, false, false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn verified(id: &str, device: &str, output: PathBuf) -> Self {
+        Self::create(id, device, output, true, false)
+    }
+
     fn create(id: &str, device: &str, output: PathBuf, verify_adb: bool, folder: bool) -> Self {
         let t = Self(Arc::new(Inner {
             id: id.into(),

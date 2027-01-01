@@ -181,6 +181,23 @@ async fn single_verified() -> Result<()> {
 }
 
 #[test]
+fn refresh_is_limited_to_tcp_refusal_before_dispatch() {
+    use std::io::{Error, ErrorKind};
+    let queued = vec!["downloadRequest".to_string()];
+    let refused = Err(Error::from(ErrorKind::ConnectionRefused).into());
+    assert!(retry_unopened(&refused, &queued));
+    assert!(!retry_unopened(&refused, &[]));
+    assert!(!retry_unopened(&Ok(()), &queued));
+    for error in [
+        ErrorKind::TimedOut,
+        ErrorKind::ConnectionReset,
+        ErrorKind::InvalidData,
+    ] {
+        assert!(!retry_unopened(&Err(Error::from(error).into()), &queued));
+    }
+}
+
+#[test]
 fn single_file_confirmation_rejects_other_names_folders_and_manifests() {
     use serde_json::json;
     let file = json!({"fileId":"one","fileName":"a.txt"});

@@ -868,28 +868,35 @@ pub fn spawn_ws_client(
 }
 
 /// The one-shot connection is deliberately not placed in the reusable WS
-/// slot. Only its originating ticket can send or receive a file on it.
-pub fn spawn_verified_file(
-    peer: String, port: u16, name: String, frame: String, ticket: Ticket, book: Book,
-) {
-    tokio::spawn(async move {
-        if !ticket.verify_adb() { return; }
-        let Ok(tls) = transfer_identity::paired_wireless(&peer, port, None).await else {
-            ticket.finish("unverified", None);
-            return;
-        };
-        if ticket.stopped() { return; }
-        let (_guard, mut rx) = mpsc::unbounded_channel();
-        let result = run_ws_client(
-            &peer, port, DownloadScope::Single(&ticket, &name), &mut rx, &mut vec![frame], book, tls,
-        ).await;
-        let reason = if result.as_ref().is_err_and(transfer_identity::is_certificate_error) {
-            "unverified"
-        } else {
-            "interrupted"
-        };
-        ticket.finish(reason, None);
-    });
+/// slot. A true return means TCP refused the connection with the original
+/// download frame still unsent. No certificate error can request a retry.
+pub async fn download_verified_file(
+    peer: &str, port: u16, name: &str, frame: &str, ticket: &Ticket, book: Book,
+) -> bool {
+    if !ticket.verify_adb() { return false; }
+    let Ok(tls) = transfer_identity::paired_wireless(peer, port, None).await else {
+        ticket.finish("unverified", None);
+        return false;
+    };
+    if ticket.stopped() { return false; }
+    let (_guard, mut rx) = mpsc::unbounded_channel();
+    let mut queued = vec![frame.to_owned()];
+    let result = run_ws_client(
+        peer, port, DownloadScope::Single(ticket, name), &mut rx, &mut queued, book, tls,
+    ).await;
+    if ticket.verify_adb() && retry_unopened(&result, &queued) { return true; }
+    let reason = if result.as_ref().is_err_and(transfer_identity::is_certificate_error) {
+        "unverified"
+    } else {
+        "interrupted"
+    };
+    ticket.finish(reason, None);
+    false
+}
+
+fn retry_unopened(result: &Result<()>, queued: &[String]) -> bool {
+    queued.len() == 1 && result.as_ref().is_err_and(|e| e.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused))
 }
 
 #[derive(Clone, Copy)]
@@ -1157,6 +1164,9 @@ async fn run_ws_client(
                 }
             }
         }
+    }
+    if matches!(scope, DownloadScope::Single(..)) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ws_stream.close(None)).await;
     }
     // Dropping the JoinSet cancels HTTP bodies before this peer's route is reused.
     for id in requested.iter().chain(active.keys()) {

@@ -46,6 +46,7 @@ pub struct OShareRouter {
     /// Queued `downloadRequest` frames waiting for phone `serverstart`
     pub pending_downloads: Vec<String>,
     pending_verified: Option<VerifiedFile>,
+    verified_refresh: Option<tokio::sync::oneshot::Receiver<VerifiedFile>>,
     folder_lookups: HashMap<String, PendingFolder>,
     /// Local mTLS upload server (PC -> Phone)
     pub upload_server: Option<std::sync::Arc<crate::oshare_transfer::OShareUploadServer>>,
@@ -82,6 +83,7 @@ struct VerifiedFile {
     frame: String,
     ticket: crate::transfers::Ticket,
     started: std::time::Instant,
+    refreshed: bool,
 }
 
 impl Drop for OShareRouter {
@@ -139,6 +141,7 @@ impl OShareRouter {
         self.folder_lookups.clear();
         self.pending_downloads.clear();
         self.pending_verified = None;
+        self.verified_refresh = None;
         self.active_ws_endpoint = None;
         self.ws_client_tx = None;
         self.upload_server = None;
@@ -163,6 +166,29 @@ impl OShareRouter {
     }
 
     pub fn expire_requests(&mut self) {
+        // The previous one-shot server can retire just after the phone
+        // advertises it. Only retry the service handshake, never file data.
+        if let Some(rx) = self.verified_refresh.as_mut() {
+            use tokio::sync::oneshot::error::TryRecvError;
+            match rx.try_recv() {
+                Ok(mut pending) => {
+                    self.verified_refresh = None;
+                    let ticket = pending.ticket.clone();
+                    if !self.management_ready() || self.pending_verified.is_some() || !ticket.verify_adb() {
+                        ticket.finish("interrupted", None);
+                    } else {
+                        pending.refreshed = true;
+                        pending.started = std::time::Instant::now();
+                        self.pending_verified = Some(pending);
+                        let message = self.build_ws_clientstart_req(&format!("oplus-linux-{}-refresh", ticket.id()));
+                        self.preparing.spawn(async move { (ticket, Ok(message)) });
+                        info!("Refreshing retired OShare endpoint before file request");
+                    }
+                }
+                Err(TryRecvError::Closed) => self.verified_refresh = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if let Some(pending) = &self.pending_verified {
             if pending.started.elapsed() >= std::time::Duration::from_secs(15) {
                 pending.ticket.finish("timeout", None);
@@ -216,6 +242,7 @@ impl OShareRouter {
                 ),
                 ticket: ticket.clone(),
                 started: std::time::Instant::now(),
+                refreshed: false,
             });
             return Ok(Some(self.build_ws_clientstart_req(&session)));
         };
@@ -662,9 +689,21 @@ impl OShareRouter {
                     if method == "serverstart" && !ip.is_empty() && port > 0 {
                         if let Some(pending) = self.pending_verified.take() {
                             if self.management_ready() && self.usb.is_none() && pending.ticket.verify_adb() {
-                                crate::oshare_transfer::spawn_verified_file(
-                                    ip, port, pending.name, pending.frame, pending.ticket, self.transfers.clone(),
-                                );
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                self.verified_refresh = Some(rx);
+                                let book = self.transfers.clone();
+                                tokio::spawn(async move {
+                                    let retry = crate::oshare_transfer::download_verified_file(
+                                        &ip, port, &pending.name, &pending.frame, &pending.ticket, book,
+                                    ).await;
+                                    if retry && !pending.refreshed {
+                                        if let Err(file) = tx.send(pending) {
+                                            file.ticket.finish("interrupted", None);
+                                        }
+                                    } else if retry {
+                                        pending.ticket.finish("interrupted", None);
+                                    }
+                                });
                             } else {
                                 pending.ticket.finish("interrupted", None);
                             }
@@ -788,6 +827,39 @@ mod management_tests {
             router.handle_data(10, reply.to_string().as_bytes());
             router.handle_data(10, valid.to_string().as_bytes());
             assert!(!router.management_ready());
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_endpoint_refresh_keeps_confirmation_and_honors_cancellation() {
+        let mut router = channel();
+        router.management_check = ManagementCheck::Ready;
+        for cancelled in [true, false] {
+            let path = std::env::temp_dir().join(format!("oppo-ticket-{}", rand::random::<u64>()));
+            let ticket = crate::transfers::Ticket::verified("1234567890123456789", DEVICE, path.clone());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            router.verified_refresh = Some(rx);
+            assert!(tx.send(VerifiedFile {
+                name: "sample.bin".into(), frame: "original".into(), ticket: ticket.clone(),
+                started: Instant::now(), refreshed: false,
+            }).is_ok());
+            if cancelled { ticket.finish("cancelled", None); }
+            router.expire_requests();
+            router.expire_requests();
+            if cancelled {
+                assert!(router.preparing.is_empty() && router.pending_verified.is_none());
+            } else {
+                let pending = router.pending_verified.as_ref().unwrap();
+                assert!(pending.refreshed && pending.ticket.verify_adb());
+                assert_eq!(pending.frame, "original");
+                let (job, message) = router.preparing.join_next().await.unwrap().unwrap();
+                assert_eq!(job.id(), ticket.id());
+                let start: Value = serde_json::from_slice(&message.unwrap()).unwrap();
+                assert_eq!(start["body"]["method"], "clientstart");
+                assert!(router.preparing.is_empty());
+                ticket.finish("cancelled", None);
+            }
+            std::fs::remove_file(path).unwrap();
         }
     }
 
