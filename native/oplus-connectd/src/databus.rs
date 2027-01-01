@@ -454,28 +454,25 @@ impl DataBusMsg {
         "every"
     }
 
-    /// Read `(clipboard_enabled, notification_enabled)` from the project's `config.json`.
-    pub fn read_sync_switches() -> (bool, bool) {
+    /// Global clipboard, notification and MaterialFlow switches in config.json.
+    pub fn read_sync_switches() -> (bool, bool, bool) {
         let path = crate::paths::preferences_path();
         let Ok(raw) = std::fs::read_to_string(&path) else {
-            return (true, true);
+            return (true, true, true);
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return (true, true);
+            return (true, true, true);
         };
-        let mut clip_on = true;
-        let mut notif_on = true;
-        if let Some(map) = v.get("castScreenSettingMap").and_then(|x| x.as_object()) {
-            for (_dev, cfg) in map {
-                if let Some(b) = cfg.get("peerClipboardOn").and_then(|x| x.as_bool()) {
-                    clip_on = b;
-                }
-                if let Some(b) = cfg.get("peerNoticeOn").and_then(|x| x.as_bool()) {
-                    notif_on = b;
-                }
-            }
-        }
-        (clip_on, notif_on)
+        Self::sync_switches(&v)
+    }
+
+    fn sync_switches(v: &serde_json::Value) -> (bool, bool, bool) {
+        let settings = &v["castScreenSettingMap"];
+        let cfg = settings.get("linux")
+            .or_else(|| settings.as_object()?.values().next()).unwrap_or(&serde_json::Value::Null);
+        (cfg["peerClipboardOn"].as_bool().unwrap_or(true),
+         cfg["peerNoticeOn"].as_bool().unwrap_or(true),
+         v["Newfilereminder"].as_bool().unwrap_or(true))
     }
 
     /// Build a `pcAbility` message on `Oplus_MacConnect` matching official O+ Connect 17.100.15
@@ -487,7 +484,7 @@ impl DataBusMsg {
         seq: u64,
     ) -> Self {
         let unlock_mode = Self::read_cast_unlock_mode();
-        let (clip_on, notif_on) = Self::read_sync_switches();
+        let (clip_on, notif_on, file_on) = Self::read_sync_switches();
         let ability = serde_json::json!({
             "PCVersion": "17.100.15",
             "CastAbility": 1000,
@@ -497,7 +494,7 @@ impl DataBusMsg {
             "ScreenShareAbility": 1000,
             "Notice_ClipBoard": if clip_on { 0 } else { 1 },
             "Notice_CrossDevice": if notif_on { 0 } else { 1 },
-            "Notice_MaterialFlow": 0,
+            "Notice_MaterialFlow": if file_on { 0 } else { 1 },
             "ScreenShareArrange": 0,
             "Synergy_CastUnlock_Mode": unlock_mode,
             "OSType": "macos",
@@ -740,6 +737,14 @@ mod tests {
         assert!(!names("sub").contains(&subscriber));
         assert!(names("pub").contains(&"Oplus_MacConnect"));
         assert!(names("sub").contains(&"Oplus_MacConnect"));
+    }
+
+    #[test]
+    fn new_file_reminders_are_independent_of_clipboard_and_notification_settings() {
+        let config = serde_json::json!({"Newfilereminder": false,
+            "castScreenSettingMap":{"linux":{"peerClipboardOn":true,"peerNoticeOn":false}}});
+        assert_eq!(DataBusMsg::sync_switches(&config), (true,false,false));
+        assert_eq!(DataBusMsg::sync_switches(&serde_json::json!({})), (true,true,true));
     }
 
     #[test]

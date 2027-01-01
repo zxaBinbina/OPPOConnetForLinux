@@ -457,7 +457,7 @@ Item {
                     y: pane.grid ? 10 : 7
                     width: pane.grid ? 64 : 30; height: width
                     fillMode: Image.PreserveAspectFit
-                    source: thumbnail || (cell.file.typeLabel ? officialAssets + Theme.fileIcon(cell.file) : "")
+                    source: thumbnail || (cell.file.typeLabel ? Qt.resolvedUrl(officialAssets + Theme.fileIcon(cell.file)) : "")
                     autoTransform: true
                     asynchronous: !!thumbnail
                     cache: !thumbnail

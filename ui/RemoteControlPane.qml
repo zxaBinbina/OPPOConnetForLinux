@@ -168,6 +168,24 @@ Item {
                     }
                 }
             }
+            Rectangle {
+                visible: backend.remoteActive && !!backend.remoteIncoming
+                Layout.fillWidth: true; implicitHeight: 78
+                radius: 16; color: Theme.card
+                RowLayout {
+                    anchors.fill: parent; anchors.margins: 16
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        LabelText { text: "接收来自 " + backend.remotePeer + " 的文件"; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                        LabelText { text: backend.remoteIncoming; font.pixelSize: 12; color: Theme.muted; Layout.fillWidth: true }
+                    }
+                    OButton {
+                        objectName: "remoteReceive"
+                        text: backend.remoteReceiving ? "取消接收" : "打开接收目录"
+                        onClicked: backend.remoteReceiving ? backend.cancelRemoteReceive() : backend.openDownloads()
+                    }
+                }
+            }
             GridLayout {
                 Layout.fillWidth: true
                 columns: scroll.availableWidth < 580 ? 1 : 2

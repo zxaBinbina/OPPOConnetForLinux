@@ -20,7 +20,7 @@ class RemoteBridge(QObject):
         self.values = self.settings.load()
         self.state = {"status": "disabled", "message": "", "ready": False, "active": False,
                       "busy": False, "device_code": "", "peer_name": "", "history": [],
-                      "file_only": False, "files_ready": False, "transfer": {}, "session": ""}
+                      "file_only": False, "files_ready": False, "transfer": {}, "incoming": {}, "session": ""}
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         self.process.readyReadStandardOutput.connect(self._read)

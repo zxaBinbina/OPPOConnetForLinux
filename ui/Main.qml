@@ -34,14 +34,14 @@ ApplicationWindow {
     readonly property bool maximized: visibility === Window.Maximized
     property string toastMessage: ""
     Settings {
-        id: preferences
+        id: uiPreferences
         location: backend.uiSettingsUrl
         property int appearance: 1
         property bool minimizeToTray: true
     }
-    Binding { target: Theme; property: "mode"; value: preferences.appearance }
+    Binding { target: Theme; property: "mode"; value: uiPreferences.appearance }
     onClosing: close => {
-        if (keepInTray && preferences.minimizeToTray) {
+        if (keepInTray && uiPreferences.minimizeToTray) {
             close.accepted = false
             window.hide()
         } else if (backend.connected || backend.remoteActive) {
@@ -69,7 +69,7 @@ ApplicationWindow {
     function setSection(value) {
         if (value === "files") backend.openFiles()
         else if (value === "logs") backend.showLogs()
-        else if (value === "account") account.open()
+        else if (value === "account") accountPanel.open()
         else if (value !== "assistant") section = value
     }
     function openSettings(tab) {
@@ -101,7 +101,7 @@ ApplicationWindow {
         }
     }
     function openSearch() {
-        searchPanel.show(window.page === "search" && fileLoader.item ? fileLoader.item.searchTerm : "")
+        searchPanel.show(window.page === "search" && fileLoader.pane ? fileLoader.pane.searchTerm : "")
     }
     Shortcut {
         sequences: [StandardKey.Find]
@@ -113,12 +113,12 @@ ApplicationWindow {
         id: sidebar
         height: parent.height
         collapsed: window.collapsed
-        profileOpen: account.visible || login.visible
+        profileOpen: accountPanel.visible || login.visible
         page: window.page
         onNavigate: value => window.setSection(value)
         onToggle: window.collapsed = !window.collapsed
         onSettings: window.openSettings("general")
-        onAccount: account.open()
+        onAccount: accountPanel.open()
         onSearch: window.openSearch()
     }
     SearchPanel {
@@ -133,10 +133,10 @@ ApplicationWindow {
                 fileLoader.searchReturn = window.page
                 window.section = "search"
             }
-            if (fileLoader.item) fileLoader.item.searchTerm = term
+            if (fileLoader.pane) fileLoader.pane.searchTerm = term
         }
         onClosed: {
-            if (window.page === "search" && fileLoader.item) fileLoader.item.focusSearch()
+            if (window.page === "search" && fileLoader.pane) fileLoader.pane.focusSearch()
         }
         onClearRequested: clearHistory.open()
     }
@@ -212,7 +212,7 @@ ApplicationWindow {
             visible: window.page === "devices"
             onNavigate: value => window.setSection(value)
             onAddDevice: connectPanel.open()
-            onSync: sync.open()
+            onSync: syncDialog.open()
             onHelp: window.help()
             onSupport: window.support()
             onDeviceAction: (index, action, name) => {
@@ -229,10 +229,10 @@ ApplicationWindow {
             anchors.fill: parent
             active: ["files", "search"].includes(window.page)
             visible: active
-            source: "FilesPane.qml"
-            onLoaded: item.searching = Qt.binding(() => window.page === "search")
+            readonly property FilesPane pane: item as FilesPane
+            sourceComponent: FilesPane { searching: window.page === "search" }
             Connections {
-                target: fileLoader.item
+                target: fileLoader.pane
                 function onBack() { window.section = fileLoader.searchReturn }
                 function onSubmitted(term) { searchPanel.record(term) }
                 function onConnectDevice() { connectPanel.open() }
@@ -254,8 +254,7 @@ ApplicationWindow {
             anchors.margins: 16
             active: window.page === "mirror" || window.page === "extend"
             visible: active
-            source: "ScreenPane.qml"
-            onLoaded: item.sharing = Qt.binding(() => window.page === "extend")
+            sourceComponent: ScreenPane { sharing: window.page === "extend" }
         }
         Loader {
             anchors.fill: parent
@@ -271,8 +270,7 @@ ApplicationWindow {
             anchors.margins: 20
             active: ["notifications", "clipboard", "logs", "account"].includes(window.page)
             visible: active
-            source: "UtilityPane.qml"
-            onLoaded: item.page = Qt.binding(() => window.page)
+            sourceComponent: UtilityPane { page: window.page }
             Connections {
                 target: utilityLoader.item
                 function onBack() { window.section = "devices" }
@@ -284,7 +282,7 @@ ApplicationWindow {
             enabled: backend.fileReady && (window.page === "devices" || (window.page === "files" && backend.fileCategory !== 1001))
             onDropped: drop => {
                 if (drop.hasUrls) {
-                    backend.uploadTo(drop.urls, window.page === "files" ? fileLoader.item.importPath : "")
+                    backend.uploadTo(drop.urls, window.page === "files" ? fileLoader.pane.importPath : "")
                     drop.acceptProposedAction()
                 }
             }
@@ -303,7 +301,7 @@ ApplicationWindow {
     }
     SettingsPanel {
         id: settings
-        preferences: preferences
+        preferences: uiPreferences
         onClosed: if (window.section === "settings") window.section = window.previousSection
         onNavigate: value => window.setSection(value)
         onHelp: window.help()
@@ -312,12 +310,12 @@ ApplicationWindow {
             "\n\n界面参考 Windows 国内版 17.100.15。\n本项目是非官方 Linux 实现，与 OPPO 无隶属关系。\n\n图标、插画、字体和演示素材归各自权利人所有，不适用项目的 MITNC-1.1 许可证。")
     }
     SyncPanel {
-        id: sync
+        id: syncDialog
         onSettings: { close(); window.openSettings("connect") }
         onNavigate: value => { close(); window.setSection(value) }
     }
     Popup {
-        id: account
+        id: accountPanel
         width: 226; height: 132
         parent: Overlay.overlay
         x: 12; y: window.height - height - 48
@@ -347,13 +345,13 @@ ApplicationWindow {
                         OText { width: 134; text: backend.accountCountry || "OPPO 账号"; color: Theme.muted; font.pixelSize: 12 }
                     }
                 }
-                onClicked: { account.close(); window.section = "account" }
+                onClicked: { accountPanel.close(); window.section = "account" }
             }
             Rectangle { anchors.horizontalCenter: parent.horizontalCenter; width: parent.width - 32; height: 1; color: Theme.line }
             OButton {
                 width: parent.width; height: 48; quiet: true
                 text: "退出账号"; textColor: Theme.danger; font.pixelSize: 13
-                onClicked: { account.close(); logout.open() }
+                onClicked: { accountPanel.close(); logout.open() }
             }
         }
     }
@@ -464,7 +462,7 @@ ApplicationWindow {
         function onDeviceSwitched() {
             filePreview.close()
             searchPanel.close()
-            sync.close()
+            syncDialog.close()
             if (["files", "search", "mirror", "extend", "clipboard", "notifications"].includes(window.page))
                 window.section = "devices"
         }
@@ -473,7 +471,7 @@ ApplicationWindow {
                 connectPanel.close()
             if (!backend.connected && window.wasConnected) {
                 searchPanel.close()
-                sync.close()
+                syncDialog.close()
                 disconnectPanel.close()
                 if (["files", "search", "mirror", "extend", "clipboard", "notifications"].includes(window.page)) window.section = "devices"
             }

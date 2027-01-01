@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Controls
-import QtQuick.Layouts
 import QtQuick.Dialogs
 import "."
 
@@ -20,8 +19,12 @@ OPanel {
         title: "选择供远控设备浏览和下载的文件夹"
         onAccepted: backend.setRemoteShare(selectedFolder)
     }
-    onTabChanged: scroll.contentItem.contentY = 0
-    onAboutToShow: scroll.contentItem.contentY = 0
+    function resetScroll() {
+        const flickable = scroll.contentItem as Flickable
+        if (flickable) flickable.contentY = 0
+    }
+    onTabChanged: resetScroll()
+    onAboutToShow: resetScroll()
 
     component Group: Column {
         width: parent.width
@@ -224,7 +227,15 @@ OPanel {
                         onToggled: backend.setPreferences(backend.clipboardOn, backend.notificationsOn, checked)
                     }
                 }
-                Setting { label: "新增文件提醒"; reason: "Linux 连接服务暂未提供新增文件提醒"; OSwitch {} }
+                Setting {
+                    label: "新增文件提醒"
+                    info: "收到当前设备的新文件消息时提醒。开启剪贴板同步后可同步手机截图。"
+                    OSwitch {
+                        objectName: "fileReminderSwitch"; checked: backend.fileReminders
+                        Accessible.name: "新增文件提醒"
+                        onToggled: backend.setFileReminders(checked)
+                    }
+                }
                 Setting { label: "拖拽至悬浮窗发送文件"; reason: "Linux 版请将文件拖入设备管理或文件管理页面"; OSwitch {} }
             }
             Group {

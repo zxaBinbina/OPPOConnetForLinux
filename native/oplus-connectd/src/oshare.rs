@@ -44,6 +44,7 @@ pub struct OShareRouter {
     pub ws_client_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Queued `downloadRequest` frames waiting for phone `serverstart`
     pub pending_downloads: Vec<String>,
+    folder_lookups: HashMap<String, PendingFolder>,
     /// Local mTLS upload server (PC -> Phone)
     pub upload_server: Option<std::sync::Arc<crate::oshare_transfer::OShareUploadServer>>,
     /// Each OAF session owns its preparation jobs. Keep the control loop
@@ -51,6 +52,13 @@ pub struct OShareRouter {
     pub preparing: tokio::task::JoinSet<(crate::transfers::Ticket, anyhow::Result<Vec<u8>>)>,
     /// Last requested `ls` path (used to label the saved listing state)
     pub last_list_path: String,
+}
+
+struct PendingFolder {
+    root: String,
+    sender: String,
+    ticket: crate::transfers::Ticket,
+    started: std::time::Instant,
 }
 
 impl Drop for OShareRouter {
@@ -64,11 +72,31 @@ impl OShareRouter {
         let Some(ticket) = self.transfers.find(id) else { return; };
         if ticket.stopped() { return; }
         ticket.finish("cancelled", None);
+        self.folder_lookups.retain(|_, lookup| lookup.ticket.id() != id);
         if let Some(srv) = &self.upload_server { srv.cancel(id).await; }
         self.pending_downloads.retain(|p| !p.contains(&format!(r#""taskId":"{id}""#)));
         if let Some(tx) = &self.ws_client_tx {
             let _ = tx.send(crate::oshare_transfer::cancel_message(id));
         }
+    }
+
+    pub fn expire_folder_lookups(&mut self) {
+        self.folder_lookups.retain(|_, lookup| {
+            if lookup.started.elapsed() >= std::time::Duration::from_secs(15) {
+                lookup.ticket.finish("timeout", None);
+            }
+            !lookup.ticket.stopped()
+        });
+    }
+
+    fn send_download(&mut self, frame: String, session: &str) -> Option<Vec<u8>> {
+        if let Some(tx) = &self.ws_client_tx {
+            if tx.send(frame.clone()).is_ok() { return None; }
+            self.ws_client_tx = None;
+            self.active_ws_endpoint = None;
+        }
+        self.pending_downloads.push(frame);
+        Some(self.build_ws_clientstart_req(session))
     }
 
     pub async fn start_transfer(
@@ -82,14 +110,20 @@ impl OShareRouter {
         let info = self.init_info.as_ref().ok_or_else(|| anyhow::anyhow!("file service offline"))?;
         let session = format!("oplus-linux-{}", req.id);
         if req.op == "get" {
-            let frame = Self::build_download_request_ws_msg(std::slice::from_ref(&req.path), sender, Some(&req.id), req.folder && info.file_mgr_version >= 2000);
-            if let Some(tx) = &self.ws_client_tx {
-                if tx.send(frame.clone()).is_ok() { return Ok(None); }
-                self.ws_client_tx = None;
-                self.active_ws_endpoint = None;
+            if req.folder && info.file_mgr_version < 2000 {
+                let request = serde_json::json!({
+                    "api":"file.list.search", "deviceId":self.peer_device_id, "sessionId":session,
+                    "header":{"clientVersion":"1.0.0","apilevel":"1"},
+                    "body":{"deviceId":self.peer_device_id,"filePath":[req.path],"folder":false,"transfer":true}
+                });
+                self.folder_lookups.insert(session, PendingFolder {
+                    root:req.path.clone(), sender:sender.to_owned(), ticket:ticket.clone(),
+                    started:std::time::Instant::now(),
+                });
+                return Ok(Some(request.to_string().into_bytes()));
             }
-            self.pending_downloads.push(frame);
-            return Ok(Some(self.build_ws_clientstart_req(&session)));
+            let frame = Self::build_download_request_ws_msg(std::slice::from_ref(&req.path), sender, Some(&req.id), req.folder);
+            return Ok(self.send_download(frame, &session));
         }
         anyhow::ensure!(self.preparing.len() < 8, "too many pending uploads");
         if self.upload_server.is_none() {
@@ -249,6 +283,11 @@ impl OShareRouter {
     /// Build an OShare `downloadRequest` WebSocket frame matching `libOshareLib.dylib`'s
     /// `DownloadFileInfo` (`taskId`, `senderId`, `senderName`, `files: [{ filePath, fileId, fileUri }]`).
     pub fn build_download_request_ws_msg(phone_paths: &[String], sender_name: &str, id: Option<&str>, folder: bool) -> String {
+        let payload = Self::download_payload(phone_paths, sender_name, id, folder);
+        format!("action:1:downloadRequest?{payload}")
+    }
+
+    pub(crate) fn download_payload(phone_paths: &[String], sender_name: &str, id: Option<&str>, folder: bool) -> serde_json::Value {
         let now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -269,13 +308,12 @@ impl OShareRouter {
                 file
             })
             .collect();
-        let payload = serde_json::json!({
+        serde_json::json!({
             "taskId": id.map(str::to_owned).unwrap_or_else(|| now_ns.to_string()),
             "senderId": crate::paths::device_id(),
             "senderName": sender_name,
             "files": files
-        });
-        format!("action:1:downloadRequest?{payload}")
+        })
     }
 
     fn device_id_or_default(&self) -> &str {
@@ -329,6 +367,23 @@ impl OShareRouter {
     fn handle_oshare_api(&mut self, sid: u16, api: &str, val: &serde_json::Value) -> Vec<Vec<u8>> {
         let status = val.get("statusCode").and_then(|v| v.as_i64()).unwrap_or(-1);
         match api {
+            "file.list.search" if self.ctrl_sid == Some(sid) => {
+                let Some(session) = val["sessionId"].as_str() else { return Vec::new(); };
+                let Some(lookup) = self.folder_lookups.remove(session) else { return Vec::new(); };
+                if lookup.ticket.stopped() { return Vec::new(); }
+                match crate::oshare_transfer::legacy_folder::Plan::from_listing(
+                    &lookup.root, val, &lookup.sender, lookup.ticket.id(),
+                ) {
+                    Ok((plan, frame)) => {
+                        lookup.ticket.set_folder_plan(plan);
+                        return self.send_download(frame, session).into_iter().collect();
+                    }
+                    Err(error) => {
+                        warn!(%error, "Invalid folder listing");
+                        lookup.ticket.finish("failed", None);
+                    }
+                }
+            }
             "init.connected" => {
                 if let Some(res) = val.get("result") {
                     let info_obj = OShareInitInfo {

@@ -149,9 +149,18 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertEqual(self.win.property("section"), "devices")
             self.device()
             self.click("card-sync", wait=200)
-            self.assertFalse(self.item("sync-new").isEnabled())
-            self.click("syncSettings", wait=200)
+            self.click("sync-new", wait=200)
             self.assertTrue(self.item("clipboardSwitch").isEnabled())
+            self.assertTrue(self.ctrl.fileReminders)
+            self.click("fileReminderSwitch")
+            config = json.loads((self.paths.config / "config.json").read_text())
+            self.assertFalse(self.ctrl.fileReminders)
+            self.assertFalse(config["Newfilereminder"])
+            self.assertEqual(config["castScreenSettingMap"]["linux"]["peerClipboardOn"], not initial)
+            self.escape()
+            self.click("card-sync", wait=200)
+            self.click("syncSettings", wait=200)
+            self.assertFalse(self.item("fileReminderSwitch").property("checked"))
             self.escape()
             self.click("card-sync", wait=200)
             self.click("sync-notifications")
@@ -181,7 +190,9 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             bridge = self.ctrl._remote_bridge
             bridge.state.update(status="active", ready=True, active=True, peer_name="模拟手机",
                                 session="one", files_ready=True, file_only=True, message="", device_code="",
-                                transfer={"state": "sending", "busy": True, "size": 4096, "bytes": 1024})
+                                incoming={"state": "receiving", "busy": True, "size": 8192,
+                                          "bytes": 2048, "token": "current"},
+                                transfer={"state": "sending", "busy": True, "size": 4096, "bytes": 1024, "task": 42})
             self.ctrl._sync_remote_state()
             QTest.qWait(100)
             self.assertEqual(self.item("remoteSend").property("text"), "取消发送")
@@ -192,13 +203,18 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             url = QUrl.fromLocalFile(str(local))
             with patch.object(bridge, "send", return_value=True) as send:
                 self.click("remoteSend")
-                send.assert_called_once_with("cancel_send", session="one")
+                send.assert_called_once_with("cancel_send", session="one", task=42)
+                self.assertIn("接收中", self.ctrl.remoteIncoming)
+                self.click("remoteReceive")
+                send.assert_called_with("cancel_receive", session="one", token="current")
                 bridge.state["transfer"] = {}
+                bridge.state["incoming"] = {"state": "done"}
                 self.ctrl._sync_remote_state()
+                self.assertEqual(self.item("remoteReceive").property("text"), "打开接收目录")
                 self.ctrl.prepareRemoteSend()
                 bridge.state["session"] = "two"
                 self.ctrl.sendRemoteFiles([url])
-                self.assertEqual(send.call_count, 1)
+                self.assertEqual(send.call_count, 2)
                 self.ctrl.prepareRemoteSend()
                 self.ctrl.sendRemoteFiles([url])
                 send.assert_called_with("send_files", files=[str(local)], session="two")

@@ -59,7 +59,12 @@ OPanel {
                 anchors.fill: parent
                 active: pane.visible && (pane.kind === "video" || pane.kind === "audio")
                 source: "MediaPlayerPane.qml"
-                onLoaded: item.mediaUrl = Qt.binding(() => pane.source)
+                Binding {
+                    when: movie.status === Loader.Ready
+                    target: movie.item
+                    property: "mediaUrl"
+                    value: pane.source
+                }
             }
             OText {
                 anchors.centerIn: parent; color: Theme.muted

@@ -1,5 +1,6 @@
 """Receive phone-selected files on a bound SDK file-transfer business."""
 
+from collections import deque
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -52,6 +53,48 @@ class RemoteFileReceiver:
         self.dir_fd = None
         self.next_id = 1
         self.completed = 0
+        self.task = self.finished = self.committed = 0
+        self.progress = {}
+        self.cancel_notice = None
+        self.cancel_frames = deque()
+        self.cancelled = deque(maxlen=32)
+
+    def begin(self, task, count, size):
+        """Track Android's 3001 batch independently of our outgoing files."""
+        if self.progress.get("busy") and self.task == task:
+            return True
+        if any(item.file is not None for item in self.incoming.values()):
+            return False
+        self.task, self.finished, self.committed = task, 0, 0
+        self.cancel_notice = None
+        self.progress = dict(token=secrets.token_hex(12), state="receiving", busy=True,
+                             count=count, size=size, bytes=0)
+        return True
+
+    def status(self):
+        status = dict(self.progress)
+        if status.get("busy"):
+            files = [item for item in self.incoming.values() if item.file is not None]
+            status["bytes"] = self.committed + sum(item.received for item in files)
+            if any(item.rehash for item in files):
+                status["state"] = "checking"
+        return status
+
+    def cancel(self, token, *, notify=True, state="cancelled"):
+        if not token or not self.progress.get("busy") or token != self.progress["token"]:
+            return False
+        self.progress = dict(self.status(), state=state, busy=False)
+        if notify and self.task:
+            self.cancel_notice = self.task
+        for local_id, item in list(self.incoming.items()):
+            if notify:
+                self.cancel_frames.append(_wire(4, struct.pack("<IHH", item.sender_id, 1, 0)))
+            # Already queued chunks can arrive after the local cancel. Suppress
+            # only these exact pairs without tearing down either SDK business.
+            self.cancelled.append((local_id, item.sender_id))
+            del self.incoming[local_id]
+            self._discard(item)
+        return True
 
     def _open_directory(self):
         if self.dir_fd is None:
@@ -151,6 +194,10 @@ class RemoteFileReceiver:
                 continue
             self._discard(item)
             self.completed += 1
+            self.committed += item.size
+            self.finished += 1
+            if self.finished >= self.progress["count"]:
+                self.progress.update(state="done", bytes=self.committed, size=self.committed, busy=False)
             return
         raise OSError('no free name for received file')
 
@@ -160,6 +207,8 @@ class RemoteFileReceiver:
         sender_id, version, mode = struct.unpack_from('<IHH', body, 4)
         size, = struct.unpack_from('<Q', body, 16)
         if (not self.allowed() or version != 1 or mode not in (0, 1) or not sender_id
+                or len(self.cancel_frames) >= 32
+                or self.task and self.progress.get("state") in ("cancelled", "failed", "interrupted")
                 or size > (MAX_FILE_SIZE if mode else MAX_THUMBNAIL)
                 or len(self.incoming) >= 8 or any(item.sender_id == sender_id for item in self.incoming.values())):
             return _response(sender_id)
@@ -170,11 +219,20 @@ class RemoteFileReceiver:
         if (not name or name in ('.', '..') or name.startswith('.oppo-') or len(name.encode()) > 240
                 or any(ord(char) < 32 or ord(char) == 127 for char in name)):
             return _response(sender_id)
+        if mode:
+            if not self.progress.get("busy"):
+                # Older desktop sessions may offer a file without DataTrans.
+                self.begin(0, 1, size)
+            elif not self.task:
+                self.progress["count"] += 1
+                self.progress["size"] += size
         try:
             # Android sends the preview in mode 0 before offering the selected
             # files in mode 1. Acknowledge preview bytes without publishing them.
             item = self._create_file(sender_id, name, size, body[24:56]) if mode else IncomingFile(sender_id, name, size)
         except OSError:
+            if mode:
+                self.cancel(self.progress["token"], notify=False, state="failed")
             return _response(sender_id)
         local_id = self.next_id
         self.next_id += 1
@@ -203,10 +261,14 @@ class RemoteFileReceiver:
         except OSError:
             self.incoming.pop(local_id, None)
             self._discard(item)
+            if item.temporary:
+                self.cancel(self.progress["token"], notify=False, state="failed")
             return _response(item.sender_id)
         return _response(item.sender_id, local_id, accepted=True, offset=item.received)
 
     def resume_pending(self):
+        if self.cancel_frames:
+            return self.cancel_frames.popleft()
         for local_id, item in self.incoming.items():
             if item.rehash:
                 return self._accept(local_id, item)
@@ -216,6 +278,8 @@ class RemoteFileReceiver:
         if not 16 < len(body) <= 16 + MAX_CHUNK:
             raise ProtocolError('invalid file-transfer chunk size')
         local_id, sender_id = struct.unpack_from('<II', body, 4)
+        if (local_id, sender_id) in self.cancelled:
+            return None
         item = self.incoming.get(local_id)
         if item is None or item.rehash or item.sender_id != sender_id:
             raise ProtocolError('file data does not match an accepted transfer')
@@ -234,6 +298,8 @@ class RemoteFileReceiver:
         except OSError as error:
             self.incoming.pop(local_id, None)
             self._discard(item)
+            if item.temporary:
+                self.cancel(self.progress["token"], notify=False, state="failed")
             raise ProtocolError('could not save remote file') from error
         return _wire(3, struct.pack('<IHHIQ', sender_id, 1, 0, 0, item.received))
 
@@ -246,13 +312,19 @@ class RemoteFileReceiver:
                 if response is not None:
                     yield response
             elif message.kind == 2:
-                yield self._data(message.body)
+                response = self._data(message.body)
+                if response is not None:
+                    yield response
             elif self.sender and message.kind in (1, 3):
                 self.sender.receive(message.kind, message.body)
             elif message.kind == 4 and len(message.body) == 12:
-                item = self.incoming.pop(int.from_bytes(message.body[4:8], 'little'), None)
+                local_id = int.from_bytes(message.body[4:8], 'little')
+                item = self.incoming.pop(local_id, None)
                 if item is not None:
+                    self.cancelled.append((local_id, item.sender_id))
                     self._discard(item)
+                    if item.temporary and not any(i.file is not None for i in self.incoming.values()):
+                        self.progress.update(state="cancelled", busy=False)
                 elif self.sender:
                     self.sender.receive(4, message.body)
             else:
@@ -277,3 +349,8 @@ class RemoteFileReceiver:
                 self.dir_fd = None
         self.stream = DesktopStream()
         self.incoming.clear()
+        self.cancel_frames.clear()
+        self.cancelled.clear()
+        self.cancel_notice = None
+        self.progress.clear()
+        self.task = 0

@@ -108,7 +108,7 @@ Item {
                 color: Theme.card
                 radius: page.multi ? 20 : 16
                 Item {
-                    id: left
+                    id: phoneArtwork
                     width: page.multi ? card.width : Math.min(500, card.width * 0.4)
                     height: page.multi ? (card.height - 98) * 0.67 : card.height
                     PhoneVisual {
@@ -120,9 +120,9 @@ Item {
                     }
                 }
                 Column {
-                    x: page.multi ? 20 : left.width + (page.wide ? 64 : 40)
+                    x: page.multi ? 20 : phoneArtwork.width + (page.wide ? 64 : 40)
                     width: card.width - x - (page.multi ? 20 : 64)
-                    y: page.multi ? left.height + (card.height - left.height - 98 - height) / 2 :
+                    y: page.multi ? phoneArtwork.height + (card.height - phoneArtwork.height - 98 - height) / 2 :
                         (card.height - (card.online ? 98 : 0) - height) / 2
                     spacing: 8
                     OText {
@@ -198,7 +198,7 @@ Item {
                 }
                 Row {
                     visible: card.selected
-                    x: page.multi ? 12 : left.width + 16
+                    x: page.multi ? 12 : phoneArtwork.width + 16
                     width: card.width - x - 16
                     height: 98
                     anchors.bottom: parent.bottom
@@ -225,7 +225,7 @@ Item {
                                     Image {
                                         anchors.centerIn: parent
                                         width: page.wide ? 24 : 20; height: width
-                                        source: officialAssets + Theme.icon(shortcut.modelData.icon)
+                                        source: Qt.resolvedUrl(officialAssets + Theme.icon(shortcut.modelData.icon))
                                         sourceSize: Qt.size(48, 48)
                                     }
                                 }

@@ -61,7 +61,7 @@ class RemoteSender:
         return bool(self.files)
 
     def status(self):
-        return {"state": self.state, "count": self.count, "size": self.total,
+        return {"state": self.state, "task": self.task, "count": self.count, "size": self.total,
                 "bytes": self.done + self.ack, "busy": self.busy}
 
     def offer(self, paths, *, library=None):

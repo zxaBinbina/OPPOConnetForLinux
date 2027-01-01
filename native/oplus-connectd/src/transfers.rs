@@ -1,5 +1,6 @@
 //! OShare task bookkeeping. Task IDs originate in the desktop and are also
 //! used on the wire. Each authenticated peer owns a separate book.
+use crate::oshare_transfer::legacy_folder::Plan;
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -76,6 +77,7 @@ struct Progress {
     per_file: HashMap<String, u64>,
     last: Instant,
     saved: Option<String>,
+    folder_plan: Option<Plan>,
 }
 
 impl Ticket {
@@ -91,6 +93,7 @@ impl Ticket {
                 per_file: HashMap::new(),
                 last: Instant::now(),
                 saved: None,
+                folder_plan: None,
             }),
             stopped: watch::channel(false).0,
         }));
@@ -120,6 +123,17 @@ impl Ticket {
 
     pub fn stopped(&self) -> bool {
         *self.0.stopped.borrow()
+    }
+
+    pub fn set_folder_plan(&self, plan: Plan) {
+        let mut state = self.0.state.lock().unwrap();
+        if !self.stopped() {
+            state.folder_plan = Some(plan);
+        }
+    }
+
+    pub fn take_folder_plan(&self) -> Option<Plan> {
+        self.0.state.lock().unwrap().folder_plan.take()
     }
 
     pub async fn terminated(&self) {
@@ -167,6 +181,7 @@ impl Ticket {
         }
         p.phase = phase;
         p.saved = saved;
+        p.folder_plan = None;
         if phase == "done" {
             p.total = p.total.max(p.bytes);
             p.bytes = p.total;

@@ -366,7 +366,7 @@ class FileExchangeTests(unittest.TestCase):
         self.respond(1003)
         self.assertTrue(list(self.sender.pump(1)))
         self.sender.close()
-        self.assertEqual(self.sender.status(), dict(state="idle", count=0, size=0, bytes=0, busy=False))
+        self.assertEqual(self.sender.status(), dict(state="idle", task=0, count=0, size=0, bytes=0, busy=False))
 
 
 if __name__ == "__main__":

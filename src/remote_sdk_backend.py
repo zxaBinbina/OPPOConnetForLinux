@@ -117,11 +117,33 @@ class SdkReceiverBackend:
             raise ValueError("请等待手机建立文件连接")
         self.sender.events.append(self.sender.offer(paths))
 
+    def _receiver(self):
+        if self.file_receiver_factory is None or not self.can_transfer():
+            return None
+        return self._business(7).file_receiver
+
+    def incoming_status(self):
+        receiver = self._receiver()
+        return receiver.status() if receiver else {}
+
+    def cancel_receive(self, token):
+        receiver = self._receiver()
+        return bool(receiver and receiver.cancel(token))
+
     def _drain_data(self):
-        if self.sender.events and self.can_transfer():
-            host = self._business(4)
-            if len(host.pending) < host.max_pending - 2:
-                host.send_data(self.sender.events.popleft())
+        receiver = self._receiver()
+        if not receiver:
+            return
+        host = self._business(4)
+        if len(host.pending) >= host.max_pending - 2:
+            return
+        if receiver.cancel_notice is not None:
+            host.send_data(json.dumps({"dateTransEvent": "2001", "dateTransType": "fileNeg",
+                                       "dateTransMsgBody": {"action": "cancelReceive",
+                                                            "taskId": receiver.cancel_notice}}).encode())
+            receiver.cancel_notice = None
+        elif self.sender.events:
+            host.send_data(self.sender.events.popleft())
 
     def _data_reply(self, data):
         if len(data) <= 65536 and self.can_transfer():
@@ -135,6 +157,23 @@ class SdkReceiverBackend:
                     return None
                 if event.get("dateTransEvent") == "2002":
                     self.sender.decision(body)
+                    return None
+                if event.get("dateTransEvent") == "3001":
+                    receiver = self._receiver()
+                    if not receiver:
+                        return None
+                    action = body.get("action")
+                    if isinstance(action, str):
+                        terminal = {"androidSendCancel": "cancelled", "androidSendStop": "interrupted",
+                                    "androidSendFail": "failed"}.get(action)
+                        if (terminal and type(body.get("taskId")) is int
+                                and receiver.task and body["taskId"] == receiver.task):
+                            receiver.cancel(receiver.progress.get("token"), notify=False, state=terminal)
+                        if terminal:
+                            return None
+                    reply = desktop_status_reply(data, allow_files=True)
+                    if reply and receiver.begin(body["taskId"], body["totalFiles"], body["totalSize"]):
+                        return reply
                     return None
                 if event.get("dateTransEvent") == "5001" and self.library:
                     try:

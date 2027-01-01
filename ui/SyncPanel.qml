@@ -23,10 +23,9 @@ OPanel {
                 required property var modelData
                 objectName: "sync-" + modelData.route
                 width: parent.width; height: 74
-                reason: modelData.route === "new" ? "Linux 连接服务暂未提供新增文件提醒" : ""
                 quiet: true
                 text: modelData.label
-                hint: modelData.route === "clipboard" ? "打开剪贴板" : "查看手机通知"
+                hint: modelData.route === "new" ? "设置新增文件提醒" : modelData.route === "clipboard" ? "打开剪贴板" : "查看手机通知"
                 contentItem: RowLayout {
                     opacity: row.enabled ? 1 : 0.4
                     spacing: 12
@@ -38,12 +37,14 @@ OPanel {
                         OText { text: row.modelData.info; color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.Wrap }
                     }
                     OText {
-                        text: row.enabled ? ((row.modelData.route === "clipboard" ? backend.clipboardOn : backend.notificationsOn) ? "已开启" : "电脑端未开启") : "未开启"
+                        text: (row.modelData.route === "new" ? backend.fileReminders :
+                               row.modelData.route === "clipboard" ? backend.clipboardOn : backend.notificationsOn)
+                               ? "已开启" : "电脑端未开启"
                         font.pixelSize: 12; color: Theme.muted
                     }
-                    Image { source: officialAssets + Theme.icon("arrow-right"); Layout.preferredWidth: 14; Layout.preferredHeight: 14; Layout.rightMargin: 8 }
+                    Image { source: Qt.resolvedUrl(officialAssets + Theme.icon("arrow-right")); Layout.preferredWidth: 14; Layout.preferredHeight: 14; Layout.rightMargin: 8 }
                 }
-                onClicked: panel.navigate(modelData.route)
+                onClicked: modelData.route === "new" ? panel.settings() : panel.navigate(modelData.route)
             }
         }
         OButton {

@@ -69,6 +69,7 @@ class Worker:
                  "active": self.sdk.active, "peer_name": self.receiver.peer_name,
                  "files_ready": self.sdk.active and self.sdk.can_transfer(), "file_only": self.sdk.file_only,
                  "session": self.session if self.sdk.active else "", "transfer": self.sdk.sender.status(),
+                 "incoming": self.sdk.incoming_status(),
                  "device_code": self.registration.get("device_code", ""),
                  "history": self.receiver.history(),
                  "connection_stage": self.stage, "last_connection_failure": self.last_failure,
@@ -84,7 +85,7 @@ class Worker:
                 request = json.loads(line)
                 if request.get("action") in ("reload", "shutdown", "disconnect", "clear_history"):
                     self.actions.put(request["action"], timeout=1)
-                elif request.get("action") in ("send_files", "cancel_send"):
+                elif request.get("action") in ("send_files", "cancel_send", "cancel_receive"):
                     self.actions.put(request, timeout=1)
             except (ValueError, AttributeError, queue.Full):
                 continue
@@ -103,7 +104,10 @@ class Worker:
                 print(compact_json({"event": "message", "message": "远控会话已更换，请重新选择文件"}), flush=True)
                 return ""
             if action.get("action") == "cancel_send":
-                self.sdk.sender.cancel()
+                if action.get("task") == self.sdk.sender.task:
+                    self.sdk.sender.cancel()
+            elif action.get("action") == "cancel_receive":
+                self.sdk.cancel_receive(action.get("token"))
             else:
                 try:
                     self.sdk.offer_files(action.get("files"))
@@ -212,7 +216,7 @@ class Worker:
                 for reply in self.browse_replies():
                     encrypted, _ = client.crypto.envelope(reply, key=key, include_realkey=True)
                     connection.send(compact_json(encrypted))
-                transfer = self.sdk.sender.status()
+                transfer = (self.sdk.sender.status(), self.sdk.incoming_status())
                 progress = transfer != self.last_transfer and time.monotonic() - self.last_progress >= .25
                 if action or progress or was_active != self.sdk.active or events_before != self.sdk.events.total():
                     self.last_progress = time.monotonic()
@@ -317,21 +321,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="仅离线读取配置并检查协议边界")
     args = parser.parse_args()
-    paths = NativePaths.default()
-    paths.prepare()
     if args.check:
         CloudConfig.from_official_package(Path(__file__).resolve().parents[1])
         print(compact_json({"configuration": True, "receiver_ready": False,
-                            "pending_live_validation": ["sustained desktop video and input", "transport fallback"],
-                            "missing": ["full desktop codec negotiation", "ORTC business signaling"],
+                            "pending_live_validation": ["sustained desktop video and input", "transport fallback",
+                                                       "file browsing and transfer", "text clipboard",
+                                                       "screen lock status and prompt"],
+                            "missing": ["full desktop codec negotiation", "ORTC business signaling",
+                                        "privacy screen", "one-key unlock"],
                             "available_protocols": ["oray-v3", "oray-v3-handshake", "oray-legacy-reliable",
                                                     "private-kcp-20", "sdk-business-20", "sdk-udp-registration",
                                                     "sdk-register-and-route", "sdk-desktop-plugin-handshake",
                                                     "sdk-tls-relay",
                                                     "desktop-h264-legacy", "desktop-vpx-h264",
-                                                    "desktop-frame-feedback"],
+                                                    "desktop-frame-feedback", "remote-files-4001-4004",
+                                                    "sdk-file-transfer", "clipboard-text-v1-v2",
+                                                    "screen-lock-status"],
                             "network_requests": 0}))
         return
+    paths = NativePaths.default()
+    paths.prepare()
     Worker(paths).run()
 
 

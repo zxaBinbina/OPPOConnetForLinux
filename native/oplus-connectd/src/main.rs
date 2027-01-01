@@ -866,6 +866,7 @@ async fn serve_datatrans(
                         }
                     }
                     _ = account_tick.tick() => {
+                        oshare_router.expire_folder_lookups();
                         if connection.is_some() {
                             let selected = peers.selected(&oshare_router.peer_device_id);
                             if selected != foreground {
@@ -2655,28 +2656,31 @@ async fn serve_datatrans(
                                                                             } else if let Some(ev) = notifications::parse_notification_event(&msg.payload_text()) {
                                                                                 notif_mgr.handle_event(ev).await;
                                                                             } else if msg.payload_text().contains("MaterialFlow") {
-                                                                                let owner = oshare_router.peer_device_id.clone();
-                                                                                let mut queued = false;
-                                                                                if let (Some(req), Some(epoch), Some(generation), Some(sid)) = (
-                                                                                    material_flow::request(&msg.payload_text(), &owner), peers.selected(&owner),
-                                                                                    clipboard::local_generation(), oshare_router.ctrl_sid
-                                                                                ) {
-                                                                                    if let Ok(ticket) = oshare_router.transfers.register(&req, &owner) {
-                                                                                        let local = stream.local_addr().map(|a| a.ip().to_string()).unwrap_or_default();
-                                                                                        queued = match oshare_router.start_transfer(&req, &ticket, &friendly_name, peer.ip(), &local).await {
-                                                                                            Ok(None) => true,
-                                                                                            Ok(Some(json)) => match cipher.encrypt_frame_compact(&json) {
-                                                                                                Ok(enc) => stream.write_all(&oaf::frame_tl_data(sid, &enc)).await.is_ok(),
+                                                                                let (clip_on, _, file_on) = databus::DataBusMsg::read_sync_switches();
+                                                                                if material_flow::new_file(&msg.payload_text(), file_on) {
+                                                                                    let owner = oshare_router.peer_device_id.clone();
+                                                                                    let mut queued = false;
+                                                                                    if let (Some(req), Some(epoch), Some(generation), Some(sid)) = (
+                                                                                        material_flow::request(&msg.payload_text(), &owner), peers.selected(&owner),
+                                                                                        clip_on.then(clipboard::local_generation).flatten(), oshare_router.ctrl_sid
+                                                                                    ) {
+                                                                                        if let Ok(ticket) = oshare_router.transfers.register(&req, &owner) {
+                                                                                            let local = stream.local_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+                                                                                            queued = match oshare_router.start_transfer(&req, &ticket, &friendly_name, peer.ip(), &local).await {
+                                                                                                Ok(None) => true,
+                                                                                                Ok(Some(json)) => match cipher.encrypt_frame_compact(&json) {
+                                                                                                    Ok(enc) => stream.write_all(&oaf::frame_tl_data(sid, &enc)).await.is_ok(),
+                                                                                                    Err(_) => false,
+                                                                                                },
                                                                                                 Err(_) => false,
-                                                                                            },
-                                                                                            Err(_) => false,
-                                                                                        };
-                                                                                        if !queued { ticket.finish("failed", None); }
-                                                                                        tokio::spawn(material_flow::on_receipt(ticket, owner, epoch, generation, peers.clone(), clip_bridge.clone()));
+                                                                                            };
+                                                                                            if !queued { ticket.finish("failed", None); }
+                                                                                            tokio::spawn(material_flow::on_receipt(ticket, owner, epoch, generation, peers.clone(), clip_bridge.clone()));
+                                                                                        }
                                                                                     }
-                                                                                }
-                                                                                if !queued {
-                                                                                    clipboard::notify_desktop("OPPO 互联", "手机有新的照片或截图，可在最近文件中查看").await;
+                                                                                    if !queued {
+                                                                                        clipboard::notify_desktop("OPPO 互联", "手机有新增文件，可在最近文件中查看").await;
+                                                                                    }
                                                                                 }
                                                                             } else if msg.payload_text().contains("Oplus_HeySynergy_ApplicationRelay_00") {
                                                                                 let pt_txt = msg.payload_text();
@@ -3914,8 +3918,16 @@ async fn main() -> anyhow::Result<()> {
     info!("SCP LAN TCP listener bound on 0.0.0.0:{}", args.scp_port);
     info!("Scan the QR code above with ColorOS 17 O+ Connect (or Camera / Quick Connect)...");
 
+    // QProcess.terminate() and systemd both send SIGTERM. Give adb cleanup a
+    // bounded opportunity to finish before the GUI's 2.5 s shutdown deadline.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = tokio::select! {
+            result = listener.accept() => result?,
+            _ = terminate.recv() => break,
+            _ = interrupt.recv() => break,
+        };
         let mut lease = match seamless_policy.try_manual("", &peer.ip().to_string(), seamless::Direction::Inbound) {
             Ok(lease) => lease,
             Err(reason) => {
@@ -3934,4 +3946,8 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    if tokio::time::timeout(std::time::Duration::from_secs(2), peers.usb.shutdown()).await.is_err() {
+        warn!("Timed out releasing USB port mappings on shutdown");
+    }
+    Ok(())
 }

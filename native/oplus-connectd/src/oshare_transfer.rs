@@ -27,6 +27,9 @@ use crate::transfers::{Book, CountedWriter, Ticket};
 #[path = "folder_stream.rs"]
 mod folder_stream;
 
+#[path = "legacy_folder.rs"]
+pub(crate) mod legacy_folder;
+
 const IO_BUF_SIZE: usize = 256 * 1024;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
@@ -941,7 +944,8 @@ async fn run_ws_client(
                                     if !valid_query_id(&id) || active.contains_key(&id) || active.len() >= 16 {
                                         continue;
                                     }
-                                    if kind == "ack" && !requested.remove(&id) { continue; }
+                                    let ours = requested.remove(&id);
+                                    if !ours && (kind == "ack" || book.find(&id).is_some()) { continue; }
                                     let (seq, body) = (seq.to_owned(), json_str.to_owned());
                                     let mut ports = vec![ws_port];
                                     if init_info.port > 0 && init_info.port != ws_port { ports.push(init_info.port); }
@@ -1037,6 +1041,12 @@ async fn handle_send_request_task(
     }
 }
 
+fn file_identifier(file: &serde_json::Value) -> String {
+    file.get("fileId").or_else(||file.get("id"))
+        .and_then(|v|v.as_str().map(str::to_owned).or_else(||v.as_i64().map(|n|n.to_string())))
+        .unwrap_or_default()
+}
+
 async fn receive_files(
     ticket: Option<Ticket>,
     seq: String,
@@ -1100,6 +1110,16 @@ async fn receive_files(
     };
 
     if files.is_empty() || files.len() > 10000 { return; }
+    let assembly = match ticket.as_ref().and_then(Ticket::take_folder_plan) {
+        Some(plan) => match plan.assemble(&files, &download_dir()) {
+            Ok(assembly) => Some(assembly),
+            Err(error) => {
+                warn!(%error, "Refused inconsistent legacy folder manifest");
+                return;
+            }
+        },
+        None => None,
+    };
     if send_accept_ack && !task_id.is_empty() {
         let ack = format!(r#"ack:{seq}:sendRequest?{{"taskId":"{task_id}","type":1}}"#);
         let _ = ws_tx.send(ack);
@@ -1108,21 +1128,18 @@ async fn receive_files(
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
     let expected_count = files.len();
     if let Some(t) = &ticket {
-        t.set_total(files.iter().map(|f| f.get("size").or_else(|| f.get("fileSize"))
-            .and_then(|v| v.as_u64()).unwrap_or(0)).fold(0u64, u64::saturating_add));
+        let sizes = files.iter().enumerate().map(|(i, f)| {
+            assembly.as_ref().and_then(|a| a.targets[i].expected)
+                .or_else(|| f.get("size").or_else(|| f.get("fileSize"))
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())))
+                .unwrap_or(0)
+        });
+        t.set_total(sizes.fold(0u64, u64::saturating_add));
     }
     let mut handles = tokio::task::JoinSet::new();
 
-    for f in files {
-        let file_id = f
-            .get("fileId")
-            .or_else(|| f.get("id"))
-            .and_then(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-            })
-            .unwrap_or_default();
+    for (index, f) in files.into_iter().enumerate() {
+        let file_id = file_identifier(&f);
         let raw_name = f
             .get("fileName")
             .or_else(|| f.get("name"))
@@ -1139,6 +1156,11 @@ async fn receive_files(
             .get("isFolder").or_else(|| f.get("isfolder"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+
+        let (safe_name, advertised, directory) = if let Some(a) = &assembly {
+            let target = &a.targets[index];
+            (target.name.clone(), target.expected, Some(target.directory.clone()))
+        } else { (safe_name, advertised, None) };
 
         if !valid_query_id(&task_id) || !valid_query_id(&file_id) {
             warn!("  OShare WS file entry missing taskId/fileId: {f}");
@@ -1158,7 +1180,7 @@ async fn receive_files(
             for &port in &ports_c {
                 let start = Instant::now();
                 info!("  OShare HTTPS GET https://{ip_c}:{port}{path} -> {safe_name:?} (nd_zip={is_folder})");
-                match https_download_file(tls_c.clone(), &ip_c, port, &path, &safe_name, is_folder, advertised, progress.clone()).await {
+                match https_download_file(tls_c.clone(), &ip_c, port, &path, &safe_name, is_folder, advertised, progress.clone(), directory.as_deref()).await {
                     Ok((dest, bytes)) => {
                         let secs = start.elapsed().as_secs_f64().max(0.001);
                         let mb_s = (bytes as f64 / (1024.0 * 1024.0)) / secs;
@@ -1186,8 +1208,13 @@ async fn receive_files(
     }
 
     if !task_id.is_empty() && expected_count > 0 && ok_files.len() == expected_count {
+        if let (Some(assembly), Some(t)) = (assembly, ticket.as_ref()) {
+            let bytes = ok_files.iter().map(|(_,bytes)| *bytes).fold(0u64, u64::saturating_add);
+            let Ok(saved) = assembly.publish(&download_dir(), bytes, t) else { return; };
+            ok_files = vec![(saved, bytes)];
+        }
         if let Some(t) = &ticket {
-            t.finish("done", (expected_count == 1).then(|| ok_files[0].0.clone()));
+            t.finish("done", (ok_files.len() == 1).then(|| ok_files[0].0.clone()));
         }
         let finish = format!(r#"action:0:status?{{"taskId":"{task_id}","type":1}}"#);
         let _ = ws_tx.send(finish);
@@ -1306,6 +1333,7 @@ pub async fn https_download_file(
     need_zip: bool,
     expected_size: Option<u64>,
     ticker: Option<(Ticket, String)>,
+    directory: Option<&std::path::Path>,
 ) -> Result<(PathBuf, u64)> {
     let connector = TlsConnector::from(tls_cfg);
     let tcp = TcpStream::connect((ip, port)).await?;
@@ -1353,12 +1381,13 @@ pub async fn https_download_file(
         lower.strip_prefix("nd_zip:").map(|v| v.trim().to_string())
     });
 
-    let dl_dir = download_dir();
-    fs::create_dir_all(&dl_dir)?;
+    let dl_dir = directory.map(|path| path.to_path_buf()).unwrap_or_else(download_dir);
+    if directory.is_none() { fs::create_dir_all(&dl_dir)?; }
     let stage = DownloadStage::new(&dl_dir)?;
     let tmp_path = stage.0.join("payload");
     if headers_str.lines().any(|line| line.split_once(':').is_some_and(|(key, value)|
             key.trim().eq_ignore_ascii_case("Oshare-Transfer-Type") && value.trim().eq_ignore_ascii_case("folder-stream"))) {
+        anyhow::ensure!(directory.is_none(), "unexpected folder inside legacy download");
         let mut writer = folder_stream::Decoder::new(tmp_path, ticker.clone())?;
         let initial = &header_buf[header_end + 4..];
         if is_chunked {
@@ -1369,7 +1398,7 @@ pub async fn https_download_file(
         let size = writer.finish()?;
         return stage.publish(&dl_dir, file_name, false, true, size, ticker.as_ref().map(|(t,_)|t));
     }
-    let file = File::create_new(&tmp_path)?;
+    let file = stage.create_payload()?;
     let mut writer = CountedWriter {
         writer: BufWriter::with_capacity(IO_BUF_SIZE, file),
         ticker: ticker.clone(), bytes: 0,

@@ -32,7 +32,7 @@ OPanel {
                 required property var modelData
                 required property int index
                 width: history.width - 12; height: 74; spacing: 12
-                Image { source: officialAssets + Theme.fileIcon(row.modelData); Layout.preferredWidth: 34; Layout.preferredHeight: 34; fillMode: Image.PreserveAspectFit }
+                Image { source: Qt.resolvedUrl(officialAssets + Theme.fileIcon(row.modelData)); Layout.preferredWidth: 34; Layout.preferredHeight: 34; fillMode: Image.PreserveAspectFit }
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 4
                     OText { Layout.fillWidth: true; text: row.modelData.name; font.weight: Font.Medium; elide: Text.ElideMiddle }
@@ -42,7 +42,7 @@ OPanel {
                         color: row.modelData.state === "done" ? Theme.blue : row.modelData.retry ? Theme.danger : Theme.muted
                     }
                     Rectangle {
-                        Layout.fillWidth: true; height: 4; radius: 2; color: Theme.faint
+                        Layout.fillWidth: true; Layout.preferredHeight: 4; radius: 2; color: Theme.faint
                         visible: row.modelData.cancel && row.modelData.progress >= 0
                         Rectangle { width: parent.width * Math.max(0, row.modelData.progress); height: 4; radius: 2; color: Theme.blue }
                     }

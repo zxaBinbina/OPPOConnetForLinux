@@ -4,9 +4,11 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from remote_protocol import DesktopMessage, ProtocolError
+from remote_sdk_backend import SdkReceiverBackend
 from remote_sdk_binding import SdkBusinessRegistry
 from remote_sdk_data import desktop_status_reply
 from remote_sdk_files import RemoteFileReceiver
@@ -106,6 +108,68 @@ class FileTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from('<Q', DesktopMessage.decode(reply).body, 16)[0], 3)
         self.assertFalse(self.downloads.exists())
         self.assertEqual(self.receiver.completed, 0)
+
+    def test_receive_batch_tracks_only_committed_files_and_pending_bytes(self):
+        receiver = self.receiver
+        self.assertTrue(receiver.begin(77, 2, 5))
+        list(receiver.feed(offer(6, "preview.jpg", 3, 0) + chunk(1, 6, b"abc")))
+        self.assertEqual(receiver.status()["bytes"], 0)
+        list(receiver.feed(offer(7, "first", 2) + offer(8, "second", 3)))
+        list(receiver.feed(chunk(2, 7, b"ab") + chunk(3, 8, b"c")))
+        self.assertTrue(receiver.status()["busy"])
+        self.assertEqual(receiver.status()["bytes"], 3)
+        self.assertFalse(receiver.begin(78, 1, 4))
+        list(receiver.feed(chunk(3, 8, b"de")))
+        self.assertEqual(receiver.status()["state"], "done")
+        self.assertEqual(receiver.status()["bytes"], 5)
+        self.assertFalse(receiver.cancel(receiver.status()["token"]))
+        self.assertEqual((self.downloads / "second").read_bytes(), b"cde")
+
+    def test_cancel_one_direction_and_ignore_late_chunks_and_stale_task(self):
+        backend = SdkReceiverBackend(Capture, downloads=self.downloads)
+        receiver = self.receiver
+        data_channel = Mock(pending={}, max_pending=128)
+        channels = {4: data_channel, 7: Mock(file_receiver=receiver)}
+        backend._business = channels.get
+        backend.request_pending = True
+        backend.direct = Mock(active=True)
+        def announce(task, **options):
+            body = {"taskId": task, **options}
+            return backend._data_reply(json.dumps({"dateTransEvent": "3001", "dateTransType": "fileNeg",
+                                                  "dateTransMsgBody": body}).encode())
+        self.assertIsNone(announce(111, totalFiles=2, totalSize=4, isSend=True))
+        self.assertFalse(backend.incoming_status())
+        ack = announce(111, totalFiles=2, totalSize=4, isSend=0)
+        self.assertEqual(json.loads(ack)["isSend"], 1000)
+        list(receiver.feed(offer(7, "one", 2) + offer(8, "two", 2)))
+        list(receiver.feed(chunk(1, 7, b"a")))
+        outbound = Path(self.directory.name) / "out.txt"
+        outbound.write_text("sent independently")
+        backend.offer_files([str(outbound)])
+        self.addCleanup(backend.sender.close)
+        token = backend.incoming_status()["token"]
+        self.assertFalse(backend.cancel_receive("expired"))
+        self.assertTrue(backend.cancel_receive(token))
+        self.assertEqual(backend.incoming_status()["bytes"], 1)
+        self.assertTrue(backend.sender.busy)
+        self.assertEqual(list(self.downloads.iterdir()), [])
+        self.assertEqual(list(receiver.feed(chunk(1, 7, b"b"))), [])
+        backend._drain_data()
+        notice = json.loads(data_channel.send_data.call_args.args[0])
+        self.assertEqual(notice["dateTransEvent"], "2001")
+        self.assertEqual(notice["dateTransMsgBody"], {"action": "cancelReceive", "taskId": 111})
+        for sender in (7, 8):
+            self.assertEqual(receiver.resume_pending(), packet(4, struct.pack("<IHH", sender, 1, 0)))
+        self.assertIsNone(receiver.resume_pending())
+        self.assertTrue(announce(112, totalFiles=1, totalSize=4, isSend=0))
+        list(receiver.feed(offer(9, "new", 4)))
+        self.assertFalse(backend.cancel_receive(token))
+        announce(111, action="androidSendCancel")
+        self.assertTrue(backend.incoming_status()["busy"])
+        announce(112, action="androidSendFail")
+        self.assertEqual(backend.incoming_status()["state"], "failed")
+        self.assertFalse(receiver.incoming)
+        self.assertEqual(list(self.downloads.iterdir()), [])
 
 
 if __name__ == '__main__':

@@ -124,11 +124,27 @@ struct Mappings {
     reverse: Vec<u16>,
 }
 
-pub struct Link {
+/// The slot retains a cleanup handle while setup or an asynchronous drop is
+/// running. Closing and creating mappings are serialized on the same lock.
+struct PortLease {
     program: PathBuf,
+    serial: String,
+    mappings: Mutex<Option<Mappings>>,
+}
+
+impl PortLease {
+    async fn release(&self) {
+        let mut mappings = self.mappings.lock().await;
+        if let Some(owned) = mappings.take() {
+            cleanup(&self.program, &self.serial, owned).await;
+        }
+    }
+}
+
+pub struct Link {
+    lease: Arc<PortLease>,
     pub serial: String,
     owner: OnceLock<String>,
-    mappings: Mutex<Mappings>,
     tunnel: Option<crate::usb_tun::UsbTunHandle>,
     pub ip: String,
     pub port: u16,
@@ -137,10 +153,13 @@ pub struct Link {
 impl Link {
     fn new(program: PathBuf, serial: String) -> Self {
         Self {
-            program,
+            lease: Arc::new(PortLease {
+                program,
+                serial: serial.clone(),
+                mappings: Mutex::new(Some(Mappings::default())),
+            }),
             serial,
             owner: OnceLock::new(),
-            mappings: Mutex::default(),
             tunnel: None,
             ip: "127.0.0.1".into(),
             port: 0,
@@ -161,12 +180,15 @@ impl Link {
 
     pub async fn forward(&self, phone_port: u16) -> Result<u16> {
         ensure!(phone_port != 0, "missing phone port");
-        let mut mappings = self.mappings.lock().await;
+        let mut guard = self.lease.mappings.lock().await;
+        let mappings = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("USB transport closed"))?;
         if let Some(&port) = mappings.forward.get(&phone_port) {
             return Ok(port);
         }
         let port = adb(
-            &self.program,
+            &self.lease.program,
             Some(&self.serial),
             &["forward", "tcp:0", &format!("tcp:{phone_port}")],
         )
@@ -182,11 +204,14 @@ impl Link {
             return Ok(());
         }
         ensure!(port != 0, "missing PC port");
-        let mut mappings = self.mappings.lock().await;
+        let mut guard = self.lease.mappings.lock().await;
+        let mappings = guard
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("USB transport closed"))?;
         if !mappings.reverse.contains(&port) {
             let spec = format!("tcp:{port}");
             adb(
-                &self.program,
+                &self.lease.program,
                 Some(&self.serial),
                 &["reverse", "--no-rebind", &spec, &spec],
             )
@@ -205,20 +230,16 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         drop(self.tunnel.take());
-        let mappings = std::mem::take(self.mappings.get_mut());
-        if mappings.forward.is_empty() && mappings.reverse.is_empty() {
-            return;
-        }
-        let program = self.program.clone();
-        let serial = self.serial.clone();
-        // Only mappings this instance created. Never remove unrelated forwards.
+        let lease = self.lease.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(cleanup(program, serial, mappings));
+            runtime.spawn(async move {
+                lease.release().await;
+            });
         }
     }
 }
 
-async fn cleanup(program: PathBuf, serial: String, mappings: Mappings) {
+async fn cleanup(program: &Path, serial: &str, mappings: Mappings) {
     for (verb, ports) in [
         (
             "reverse",
@@ -240,7 +261,7 @@ async fn cleanup(program: PathBuf, serial: String, mappings: Mappings) {
         if ports.is_empty() {
             continue;
         }
-        let Ok(list) = adb(&program, Some(&serial), &[verb, "--list"]).await else {
+        let Ok(list) = adb(program, Some(serial), &[verb, "--list"]).await else {
             continue;
         };
         for (from, to) in ports {
@@ -253,19 +274,50 @@ async fn cleanup(program: PathBuf, serial: String, mappings: Mappings) {
                     && parts[1] == src
                     && parts[2] == dst
             }) {
-                let _ = adb(&program, Some(&serial), &[verb, "--remove", &src]).await;
+                let _ = adb(program, Some(serial), &[verb, "--remove", &src]).await;
             }
         }
     }
 }
 
 #[derive(Default)]
+struct Cleanup {
+    latest: Option<Arc<PortLease>>,
+    closing: bool,
+}
+
+#[derive(Default)]
 pub struct Slot {
     connecting: Mutex<()>,
     active: Mutex<Weak<Link>>,
+    cleanup: Mutex<Cleanup>,
 }
 
 impl Slot {
+    async fn track(&self, link: &Link) -> Result<(), Error> {
+        let mut state = self.cleanup.lock().await;
+        if state.closing {
+            return Err(Error::Busy);
+        }
+        // A quick reconnect should wait for the previous --remove calls.
+        if let Some(previous) = &state.latest {
+            previous.release().await;
+        }
+        state.latest = Some(link.lease.clone());
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        let latest = {
+            let mut state = self.cleanup.lock().await;
+            state.closing = true;
+            state.latest.clone()
+        };
+        if let Some(lease) = latest {
+            lease.release().await;
+        }
+    }
+
     pub async fn connect(&self, requested: &str, scp_port: u16) -> Result<Arc<Link>, Error> {
         // ADB enumeration or a user confirmation may take seconds. Never
         // hold the lookup lock needed by unrelated LAN peers during setup.
@@ -276,6 +328,7 @@ impl Slot {
         let program = PathBuf::from("adb");
         let device = select(&program, requested).await?;
         let mut link = Link::new(program, device.serial);
+        self.track(&link).await?;
         match crate::usb_tun::start_usb_tun(&link).await {
             Ok(tunnel) => {
                 link.ip = tunnel.phone_ip.to_string();
@@ -377,7 +430,9 @@ esac
         let chosen = select(&script, "wired1").await.unwrap();
         assert_eq!(chosen.model, "Phone A");
         assert_eq!(select(&script, "stale").await, Err(Error::Missing));
-        let mut link = Link::new(script, chosen.serial);
+        let slot = Slot::default();
+        let mut link = Link::new(script.clone(), chosen.serial.clone());
+        slot.track(&link).await.unwrap();
         link.setup_loopback(10152).await.unwrap();
         assert_eq!(link.ip, "127.0.0.1");
         assert_eq!(link.port, 50152);
@@ -385,18 +440,27 @@ esac
         link.reverse(46890).await.unwrap();
         assert!(link.reverse(5555).await.is_err());
         drop(link);
-        for _ in 0..100 {
-            let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
-            if calls.contains("forward --remove tcp:50152") {
-                assert!(calls.contains("reverse --remove tcp:46890"));
-                assert_eq!(calls.matches("forward tcp:0").count(), 1);
-                assert_eq!(calls.matches("reverse --no-rebind tcp:46890").count(), 1);
-                assert!(!calls.contains("--remove tcp:5555"));
-                std::fs::remove_dir_all(dir).unwrap();
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("ADB mappings were not released");
+        // A second setup must wait for the dropped link's cleanup.
+        let mut second = Link::new(script, chosen.serial);
+        slot.track(&second).await.unwrap();
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.matches("forward --remove tcp:50152").count(), 1);
+        assert_eq!(calls.matches("reverse --remove tcp:46890").count(), 1);
+        assert_eq!(calls.matches("forward tcp:0").count(), 1);
+        assert_eq!(calls.matches("reverse --no-rebind tcp:46890").count(), 1);
+        assert!(!calls.contains("--remove tcp:5555"));
+        second.setup_loopback(10152).await.unwrap();
+        // On SIGTERM the active OAF session may still hold the Link.
+        slot.shutdown().await;
+        slot.shutdown().await;
+        assert!(second.forward(10152).await.is_err());
+        assert!(second.reverse(46890).await.is_err());
+        assert_eq!(slot.track(&second).await, Err(Error::Busy));
+        drop(second);
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+        assert_eq!(calls.matches("forward --remove tcp:50152").count(), 2);
+        assert_eq!(calls.matches("reverse --remove tcp:46890").count(), 2);
+        assert!(!calls.contains("--remove tcp:5555"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

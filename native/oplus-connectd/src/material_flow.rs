@@ -55,6 +55,28 @@ pub fn request(text: &str, device: &str) -> Option<transfers::Request> {
     Some(request)
 }
 
+/// Only actual file events qualify. Topic advertisements and pcAbility also
+/// contain "MaterialFlow", and must never trigger a reminder or a download.
+pub fn new_file(text: &str, enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    if msg["dbs_msg_topic"]["dbs_topic_name"] != "MaterialFlowTopic" {
+        return false;
+    }
+    object(&msg["dbs_msg_payload"])
+        .and_then(|inner| object(&inner["value"]))
+        .is_some_and(|file| {
+            file["filename"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+                || file["fileuri"].as_str().is_some_and(|uri| !uri.is_empty())
+        })
+}
+
 async fn read_image(path: &Path) -> io::Result<Vec<u8>> {
     let file = tokio::fs::OpenOptions::new()
         .read(true)
@@ -153,7 +175,9 @@ pub async fn on_receipt(
         return;
     }
     let current = || {
-        peers.selected(&device) == Some(epoch) && clipboard::local_generation() == Some(generation)
+        peers.selected(&device) == Some(epoch)
+            && clipboard::local_generation() == Some(generation)
+            && crate::databus::DataBusMsg::read_sync_switches().2
     };
     if !current() {
         return;
@@ -173,6 +197,25 @@ pub async fn on_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn material_flow_ignores_ability_reports_and_honors_new_file_switch() {
+        let event = |topic: &str| {
+            serde_json::json!({
+                "dbs_msg_topic":{"dbs_topic_name":topic},
+                "dbs_msg_payload":{"value":{"filename":"test.pdf"}}
+            })
+            .to_string()
+        };
+        assert!(new_file(&event("MaterialFlowTopic"), true));
+        assert!(!new_file(&event("MaterialFlowTopic"), false));
+        assert!(!new_file(&event("Oplus_MacConnect"), true));
+        assert!(!new_file(
+            r#"{"dbs_msg_payload":{"value":{"Notice_MaterialFlow":0}}}"#,
+            true
+        ));
+        assert!(!new_file("bad", true));
+    }
+
     #[test]
     fn accepts_only_matching_shared_image_paths() {
         let msg = |name: &str, path: &str| {

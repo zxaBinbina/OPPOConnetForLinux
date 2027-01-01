@@ -165,7 +165,7 @@ impl Peers {
     pub fn scoped(&self, line: &str) -> String {
         match line.split_whitespace().next().unwrap_or_default() {
             "account" | "discovery" | "connect" | "senseless" | "forget" | "peer" | "transfer"
-            | "cancel_transfer" | "oshare_raw" => line.to_owned(),
+            | "cancel_transfer" | "oshare_raw" | "push_ability" => line.to_owned(),
             _ => {
                 let state = self.lock();
                 let target = state
@@ -181,7 +181,7 @@ impl Peers {
     pub fn command<'a>(&self, id: &str, line: &'a str) -> Option<&'a str> {
         let (verb, arg) = line.split_once(' ').unwrap_or((line, ""));
         match verb {
-            "account" | "cancel_transfer" => Some(line),
+            "account" | "cancel_transfer" | "push_ability" => Some(line),
             "transfer" | "oshare_raw" => {
                 let body: Value = serde_json::from_str(arg).ok()?;
                 let target = body[if verb == "transfer" {
@@ -273,6 +273,9 @@ mod tests {
         let transfer = format!("transfer {}", json!({"device":b.to_ascii_lowercase()}));
         assert_eq!(peers.command(b, &transfer), Some(transfer.as_str()));
         assert_eq!(peers.command(a, &transfer), None);
+        let settings = peers.scoped("push_ability");
+        assert_eq!(peers.command(a, &settings), Some("push_ability"));
+        assert_eq!(peers.command(b, &settings), Some("push_ability"));
         let raw = format!("oshare_raw {}", json!({"deviceId":b}));
         assert_eq!(peers.command(b, &raw), None);
         assert!(peers.select(b));

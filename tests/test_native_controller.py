@@ -266,6 +266,19 @@ class StartupReconnectTests(unittest.TestCase):
         with self.listener.accept()[0] as connection:
             self.assertEqual(connection.recv(1024), b"push_ability\n")
 
+    def test_file_reminder_toggle_updates_all_connections_without_clobbering_other_settings(self):
+        self.controller.data.update(connected=True, multiDevice=True)
+        path = self.paths.config / "config.json"
+        path.write_text(json.dumps({"unrelated": {"value": 7}, "castScreenSettingMap": {"linux": {"mode": 1}}}))
+        self.controller.setFileReminders(False)
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"push_ability\n")
+        self.paths.save_preferences(clipboard=True, notifications=False)
+        data = json.loads(path.read_text())
+        self.assertFalse(data["Newfilereminder"])
+        self.assertEqual(data["unrelated"], {"value": 7})
+        self.assertEqual(data["castScreenSettingMap"]["linux"]["mode"], 1)
+
     def test_screen_expand_and_audio_quality_send_control_commands(self):
         self.controller.data.update(connected=True)
         self.controller.startExpand(1)

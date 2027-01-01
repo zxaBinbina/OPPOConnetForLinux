@@ -9,6 +9,7 @@ import os
 import shlex
 import socket
 import subprocess
+import tempfile
 import uuid
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -154,19 +155,30 @@ class NativePaths:
             return False
 
     def save_preferences(self, *, clipboard: bool, notifications: bool, hide_details: bool = False,
-                         auto_connect: bool | None = None) -> None:
+                         auto_connect: bool | None = None, file_reminders: bool | None = None) -> None:
         path = self.config / "config.json"
-        if auto_connect is None:
-            try:
-                auto_connect = bool(json.loads(path.read_text()).get("Automaticdeviceconnection", True))
-            except (OSError, ValueError):
-                auto_connect = True
-        data = {"Automaticdeviceconnection": auto_connect, "castScreenSettingMap": {"linux": {
-            "peerClipboardOn": clipboard, "peerNoticeOn": notifications, "isHideNotifications": hide_details}}}
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(data, ensure_ascii=False))
-        temporary.chmod(0o600)
-        temporary.replace(path)
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        for key, setting in (("Automaticdeviceconnection", auto_connect), ("Newfilereminder", file_reminders)):
+            data[key] = setting if setting is not None else data.get(key) is not False
+        if not isinstance(data.get("castScreenSettingMap"), dict):
+            data["castScreenSettingMap"] = {}
+        devices = data["castScreenSettingMap"]
+        if not isinstance(devices.get("linux"), dict):
+            devices["linux"] = {}
+        devices["linux"].update(peerClipboardOn=clipboard, peerNoticeOn=notifications,
+                                isHideNotifications=hide_details)
+        fd, temporary = tempfile.mkstemp(prefix="config.", dir=self.config)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(data, stream, ensure_ascii=False)
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
 
 
 def validate_line(value: str) -> str:

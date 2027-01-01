@@ -110,6 +110,7 @@ class NativeController(QObject):
     notifications = value_property("notifications", "QVariantList", notificationsChanged)
     clipboardOn = value_property("clipboardOn", bool, preferencesChanged)
     notificationsOn = value_property("notificationsOn", bool, preferencesChanged)
+    fileReminders = value_property("fileReminders", bool, preferencesChanged)
     hideDetails = value_property("hideDetails", bool, preferencesChanged)
     autoConnect = value_property("autoConnect", bool, preferencesChanged)
     autoConnectHint = value_property("autoConnectHint", str, preferencesChanged)
@@ -148,6 +149,8 @@ class NativeController(QObject):
     remoteFileOnly = value_property("remoteFileOnly", bool, remoteChanged)
     remoteSending = value_property("remoteSending", bool, remoteChanged)
     remoteTransfer = value_property("remoteTransfer", str, remoteChanged)
+    remoteReceiving = value_property("remoteReceiving", bool, remoteChanged)
+    remoteIncoming = value_property("remoteIncoming", str, remoteChanged)
     remotePeer = value_property("remotePeer", str, remoteChanged)
     remoteHistory = value_property("remoteHistory", "QVariantList", remoteChanged)
     logs = value_property("logs", str, logsChanged)
@@ -184,7 +187,7 @@ class NativeController(QObject):
                          remoteEnabled=False, remoteBusy=False, remoteReady=False, remoteActive=False,
                          remoteStatus="disabled", remoteMessage="", remoteDeviceCode="", remotePassword="",
                          remoteAllowPassword=True, remoteLockAfterEnd=True, remotePeer="", remoteHistory=[],
-                         notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True,
+                         notifications=[], clipboardOn=True, notificationsOn=True, fileReminders=True, hideDetails=False, autoConnect=True,
                          autoConnectHint="自动发现并连接同账号设备", logs="")
         self._remote_bridge = RemoteBridge(paths, attach=attach, parent=self)
         self._remote_send_session = ""
@@ -195,6 +198,7 @@ class NativeController(QObject):
             config = json.loads((paths.config / "config.json").read_text())
             preferences = config.get("castScreenSettingMap", {}).get("linux", {})
             self.data.update(clipboardOn=preferences.get("peerClipboardOn", True), notificationsOn=preferences.get("peerNoticeOn", True),
+                             fileReminders=config.get("Newfilereminder") is not False,
                              hideDetails=preferences.get("isHideNotifications", False), autoConnect=config.get("Automaticdeviceconnection", True))
         except (OSError, ValueError):
             pass
@@ -676,7 +680,7 @@ class NativeController(QObject):
         try:
             verb = text.partition(" ")[0]
             if self.multiDevice and verb not in {"account", "senseless", "connect", "discovery", "peer",
-                                                 "transfer", "cancel_transfer", "forget"}:
+                                                 "transfer", "cancel_transfer", "forget", "push_ability"}:
                 if not self._active_device:
                     raise ValueError("请先选择已连接的设备")
                 text = f"peer {self._active_device} {text}"
@@ -1179,7 +1183,15 @@ class NativeController(QObject):
 
     def save_preferences(self):
         self.paths.save_preferences(clipboard=self.data["clipboardOn"], notifications=self.data["notificationsOn"],
+                                    file_reminders=self.data["fileReminders"],
                                     hide_details=self.data["hideDetails"], auto_connect=self.data["autoConnect"])
+
+    @Slot(bool)
+    def setFileReminders(self, enabled):
+        self.update(self.preferencesChanged, fileReminders=enabled)
+        self.save_preferences()
+        if self.connected:
+            self.command("push_ability")
 
     @Slot(bool)
     def setAutoConnect(self, enabled):
@@ -1324,6 +1336,12 @@ class NativeController(QObject):
                  "interrupted": "传输已中断"}.get(transfer.get("state"), "")
         if label and transfer.get("size"):
             label += f"   {self.format_size(transfer.get('bytes', 0))} / {self.format_size(transfer['size'])}"
+        incoming = state.get("incoming") or {}
+        received = {"checking": "正在校验续传文件", "receiving": "接收中", "cancelled": "已取消接收",
+                    "done": "已保存到接收目录", "failed": "接收失败", "interrupted": "接收中断"}.get(
+                        incoming.get("state"), "")
+        if received and incoming.get("size"):
+            received += f"   {self.format_size(incoming.get('bytes', 0))} / {self.format_size(incoming['size'])}"
         self.update(self.remoteChanged, remoteEnabled=settings["enabled"], remoteBusy=bool(state["busy"]),
                     remoteReady=bool(state["ready"]), remoteActive=bool(state["active"]),
                     remoteStatus=state["status"], remoteMessage=state["message"],
@@ -1334,6 +1352,7 @@ class NativeController(QObject):
                     remoteFilesReady=bool(state["active"] and state.get("files_ready")),
                     remoteFileOnly=bool(state["active"] and state.get("file_only")),
                     remoteTransfer=label, remoteSending=bool(state["active"] and transfer.get("busy")),
+                    remoteIncoming=received, remoteReceiving=bool(state["active"] and incoming.get("busy")),
                     remotePeer=state["peer_name"], remoteHistory=state["history"])
 
     @Slot(QUrl)
@@ -1372,7 +1391,15 @@ class NativeController(QObject):
 
     @Slot()
     def cancelRemoteSend(self):
-        self._remote_bridge.send("cancel_send", session=self._remote_bridge.state["session"])
+        state = self._remote_bridge.state
+        if self.remoteSending:
+            self._remote_bridge.send("cancel_send", session=state["session"], task=state["transfer"].get("task"))
+
+    @Slot()
+    def cancelRemoteReceive(self):
+        state = self._remote_bridge.state
+        if self.remoteReceiving:
+            self._remote_bridge.send("cancel_receive", session=state["session"], token=state["incoming"].get("token"))
 
     @Slot(bool)
     def setRemoteEnabled(self, enabled):

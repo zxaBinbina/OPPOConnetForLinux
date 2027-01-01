@@ -66,9 +66,9 @@ Popup {
         }
         RowLayout {
             Layout.fillWidth: true
-            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
+            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.line }
             OText { text: "输入筛选本页，回车搜索整台手机"; font.pixelSize: 11; color: Theme.muted }
-            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
+            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.line }
         }
         RowLayout {
             Layout.fillWidth: true
@@ -95,7 +95,7 @@ Popup {
                 quiet: true; text: modelData
                 contentItem: RowLayout {
                     spacing: 8
-                    LineIcon { Layout.leftMargin: 6; Layout.preferredWidth: 16; Layout.preferredHeight: 16; source: officialAssets + Theme.icon("history") }
+                    LineIcon { Layout.leftMargin: 6; Layout.preferredWidth: 16; Layout.preferredHeight: 16; source: Qt.resolvedUrl(officialAssets + Theme.icon("history")) }
                     OText { text: row.text; Layout.fillWidth: true }
                     OButton {
                         hint: "删除此条记录"; artwork: Theme.icon("close-line")
