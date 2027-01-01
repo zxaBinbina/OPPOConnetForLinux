@@ -10,7 +10,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QCoreApplication
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from native_backend import NativePaths, PHONE_ROOT, file_list_request
+from native_backend import NativePaths, PHONE_ROOT, file_list_request, normalize_file_response
 from native_controller import NativeController
 from phone_files import file_operation_request, operation_succeeded, storage_path
 
@@ -19,6 +19,20 @@ DEVICE = "112233445566"
 
 
 class FileOperations(unittest.TestCase):
+    def test_recycle_ids_are_specific_to_the_trash_and_preserve_explicit_ids(self):
+        path = PHONE_ROOT + "/.FileManagerRecycler/123_报告_副本.txt_temp"
+        item = dict(filePath=path, fileName="报告_副本", fileId=422, fileType="txt")
+        listing = {"result": {"code": 200, "data": {"result": [item]}}}
+        ordinary, = normalize_file_response(listing, PHONE_ROOT)
+        self.assertIsNone(ordinary["recycleId"])
+        self.assertEqual(ordinary["name"], "123_报告_副本.txt_temp")
+        for fields, expected in (({}, 422), ({"id": "old"}, "old"), ({"recycleId": 33}, 33)):
+            item.update(fields)
+            entry, = normalize_file_response(listing, PHONE_ROOT, recycle_bin=True)
+            self.assertEqual(entry["name"], "报告_副本.txt")
+            purge = file_operation_request(DEVICE, "purge", [entry])
+            self.assertEqual(purge["body"]["sourceFileInfo"], [{"data": path, "recycleId": expected}])
+
     def test_windows_operation_fields(self):
         target = PHONE_ROOT + "/Documents"
         for op, code in [("rename", 1), ("new", 2), ("copy", 3), ("move", 4),
@@ -120,6 +134,21 @@ class WorkspaceLoopback(unittest.TestCase):
         self.assertFalse(c.fileAction("delete", [0], "", 0))
         self.state.write_text('{"connected":true,"device_id":"other"}')
         self.assertFalse(c.fileAction("delete", [0], "", c.fileRevision))
+
+    def test_coloros_trash_list_to_restore_round_trip(self):
+        c = self.c
+        c.selectCategory(1001)
+        request = self.read()
+        self.assertEqual(request["body"]["categoryId"], 1001)
+        path = PHONE_ROOT + "/.FileManagerRecycler/-2032266280_中文.txt_temp"
+        self.send(request, {"code": 200, "data": {"result": [
+            {"fileName": "中文", "filePath": path, "fileId": 422, "fileSize": 31, "fileType": "txt"}]}})
+        self.assertEqual(c.files[0]["name"], "中文.txt")
+        self.assertTrue(c.fileAction("restore", [0], "", c.fileRevision))
+        restore = self.read()
+        self.assertEqual(restore["body"]["sourceFileInfo"], [{"recycleId": 422}])
+        self.send(restore, {"code": 200, "data": ""})
+        self.assertEqual(self.read()["body"]["categoryId"], 1001)
 
     def test_clipboard_and_success_refresh(self):
         c = self.c

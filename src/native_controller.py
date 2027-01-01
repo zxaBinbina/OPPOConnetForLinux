@@ -588,7 +588,7 @@ class NativeController(QObject):
                 continue
             path, page = request
             try:
-                items = normalize_file_response(message, path)
+                items = normalize_file_response(message, path, recycle_bin=self.fileCategory == 1001)
                 if self.fileSort == 0:
                     items.sort(key=lambda item: (not item["is_dir"], item["name"].casefold()))
                 self.describe_files(items)

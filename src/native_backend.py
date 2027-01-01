@@ -243,7 +243,7 @@ def file_list_request(device_id: str, path: str, page: int = 1, page_size: int =
             "sessionId": f"linux-{uuid.uuid4().hex}"}
 
 
-def normalize_file_response(message: dict, path: str) -> list[dict]:
+def normalize_file_response(message: dict, path: str, *, recycle_bin: bool = False) -> list[dict]:
     status = message.get("statusCode", message.get("status", 0))
     if str(status) not in ("0", "200"):
         raise ValueError(f"手机文件接口返回 {status}：{message.get('message', message.get('msg', '请求失败'))}")
@@ -273,7 +273,19 @@ def normalize_file_response(message: dict, path: str) -> list[dict]:
             modified = datetime.fromtimestamp(timestamp).strftime("%Y/%m/%d %H:%M")
         is_dir = bool(item.get("isDir", item.get("isFolder", item.get("folder", False))))
         is_dir |= str(item.get("fileType", "")).lower() in ("files", "folder", "dir", "directory")
-        if not is_dir:
+        recycle_id = item.get("recycleId", item.get("id"))
+        if recycle_bin:
+            # OShare 17.20 uses the original numeric fileId as recycleId.
+            # Keep the opaque on-disk recycler path for purge, never for display.
+            if recycle_id is None:
+                recycle_id = item.get("fileId")
+            stored = PurePosixPath(remote).name
+            prefix, _, original = stored.removesuffix("_temp").partition("_")
+            if prefix.removeprefix("-").isdecimal() and original and stored.endswith("_temp"):
+                name = original
+            else:
+                name = PurePosixPath(name).name or stored
+        elif not is_dir:
             name = PurePosixPath(remote).name or name
         try:
             size = int(item.get("fileSize", item.get("size", 0)) or 0)
@@ -283,7 +295,7 @@ def normalize_file_response(message: dict, path: str) -> list[dict]:
             raise ValueError("手机文件路径或大小无效。")
         normalized.append({"name": album or name or PurePosixPath(remote).name, "path": remote,
                            "file_id": str(item.get("fileId") or "thum"),
-                           "recycleId": item.get("recycleId", item.get("id")),
+                           "recycleId": recycle_id,
                            "bucket": str(item.get("key") or item.get("bucketId") or album) if album else "",
                            "modified": modified,
                            "is_dir": is_dir or bool(album), "size": size})
