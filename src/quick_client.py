@@ -26,7 +26,7 @@ from app_metadata import APP_ID, APP_NAME, APP_NAME_EN, APP_VERSION
 ASSETS = PROJECT_ROOT / "ui/assets"
 
 
-def load_main_window(engine, controller, keep_in_tray=False):
+def load_main_window(engine, controller, keep_in_tray=False, *, autostart=False):
     """Use the same fonts and QML context in the desktop app and offline UI checks."""
     app = QApplication.instance()
     font_name = "Noto Sans CJK SC"
@@ -43,6 +43,7 @@ def load_main_window(engine, controller, keep_in_tray=False):
     engine.rootContext().setContextProperty("productNameEn", APP_NAME_EN)
     engine.rootContext().setContextProperty("productVersion", APP_VERSION)
     engine.rootContext().setContextProperty("keepInTray", keep_in_tray)
+    engine.rootContext().setContextProperty("startHidden", keep_in_tray and autostart)
     engine.load(QUrl.fromLocalFile(str(PROJECT_ROOT / "ui/Main.qml")))
     if not engine.rootObjects():
         raise SystemExit("界面加载失败，请查看 QML 错误日志。")
@@ -103,6 +104,7 @@ def enqueue_selections(controller, request):
 def main():
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--send", nargs="+", metavar="FILE")
+    parser.add_argument("--autostart", action="store_true", help="桌面登录时在系统托盘启动")
     parser.add_argument("--attach", action="store_true", help="预览界面，使用现有服务")
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--screenshot", type=Path)
@@ -131,6 +133,8 @@ def main():
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if args.autostart:
+                return
             try:
                 activate_existing(paths)
             except OSError:
@@ -150,7 +154,7 @@ def main():
     controller = NativeController(paths, attach=args.attach)
     engine = QQmlApplicationEngine()
     keep_in_tray = QSystemTrayIcon.isSystemTrayAvailable() and not args.smoke_test and not args.attach
-    window = load_main_window(engine, controller, keep_in_tray)
+    window = load_main_window(engine, controller, keep_in_tray, autostart=args.autostart)
 
     def select_section(section):
         if section == "files":

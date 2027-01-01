@@ -10,7 +10,7 @@ ApplicationWindow {
     height: 688
     minimumWidth: 880
     minimumHeight: 620
-    visible: true
+    visible: !startHidden
     title: productName
     color: Theme.surface
     flags: Qt.Window | Qt.FramelessWindowHint
@@ -38,6 +38,8 @@ ApplicationWindow {
         location: backend.uiSettingsUrl
         property int appearance: 1
         property bool minimizeToTray: true
+        property bool connectionSound: false
+        property bool dropWindow: false
     }
     Binding { target: Theme; property: "mode"; value: uiPreferences.appearance }
     onClosing: close => {
@@ -91,6 +93,7 @@ ApplicationWindow {
     }
     function zoom() { maximized ? showNormal() : showMaximized() }
     FilePreview { id: filePreview }
+    DropWindow { preferences: uiPreferences }
     TrayWindow {
         id: tray
         onOpenMain: route => {
@@ -286,15 +289,9 @@ ApplicationWindow {
                 function onLogout() { logout.open() }
             }
         }
-        DropArea {
-            anchors.fill: parent
+        FileDropArea {
             enabled: backend.fileReady && (window.page === "devices" || (window.page === "files" && backend.fileCategory !== 1001))
-            onDropped: drop => {
-                if (drop.hasUrls) {
-                    backend.uploadTo(drop.urls, window.page === "files" ? fileLoader.pane.importPath : "")
-                    drop.acceptProposedAction()
-                }
-            }
+            folder: window.page === "files" && fileLoader.pane ? fileLoader.pane.importPath : ""
             Rectangle {
                 anchors.fill: parent; anchors.margins: 14
                 visible: parent.containsDrag
@@ -467,6 +464,9 @@ ApplicationWindow {
         target: backend
         function onPreviewReady(kind, name, url, text) { filePreview.display(kind, name, url, text) }
         function onToast(message) { window.toastMessage = message; toastTimer.restart() }
+        function onConnectionAdded() {
+            if (uiPreferences.connectionSound) backend.playConnectionSound()
+        }
         function onNavigate(value) { window.section = value }
         function onDeviceSwitched() {
             filePreview.close()

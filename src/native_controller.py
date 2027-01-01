@@ -41,6 +41,7 @@ from phone_thumbnails import PhoneThumbnails
 from transfer_queue import TransferQueue
 from device_search import SearchController
 from notes_search import NotesSearch
+import desktop_integration
 
 
 def value_property(name, kind, signal):
@@ -49,6 +50,8 @@ def value_property(name, kind, signal):
 
 class NativeController(QObject):
     connectionChanged = Signal()
+    connectionAdded = Signal()
+    autostartChanged = Signal()
     deviceSwitched = Signal()
     filesChanged = Signal()
     fileActionsChanged = Signal()
@@ -72,6 +75,8 @@ class NativeController(QObject):
     accountLoginFinished = Signal()
 
     connected = value_property("connected", bool, connectionChanged)
+    autostart = Property(bool, lambda self: self._autostart[0], notify=autostartChanged)
+    autostartConflict = Property(bool, lambda self: self._autostart[1], notify=autostartChanged)
     search = Property(QObject, lambda self: self._search, constant=True)
     noteSearch = Property(QObject, lambda self: self._note_search, constant=True)
     multiDevice = value_property("multiDevice", bool, connectionChanged)
@@ -166,6 +171,9 @@ class NativeController(QObject):
         super().__init__(parent)
         self.paths = paths
         self.attach = attach
+        self._autostart = desktop_integration.autostart_state()
+        self._online_ids = None
+        self._drag_target = None
         self.account_store = AccountSessionStore(paths.config)
         self._notes_bridge = AccountBridge(self.account_store, self._sync_account_state, self)
         self._notes_bridge.statusMessage.connect(self.toast.emit)
@@ -357,6 +365,7 @@ class NativeController(QObject):
 
     def _clear_files(self):
         self._search.disconnect_device()
+        self._drag_target = None
         self._upload_target = None
         self.requests.clear()
         self.thumbnails.clear()
@@ -421,6 +430,11 @@ class NativeController(QObject):
                     status="已连接" if connected else "等待手机连接" if running else "连接服务未运行")
         if switched:
             self.deviceSwitched.emit()
+        ids = set(online) or ({device_id} if connected else set())
+        added = self._online_ids is not None and bool(ids - self._online_ids)
+        self._online_ids = ids
+        if added and not self.attach:
+            self.connectionAdded.emit()
         self.transfer_queue.tick()
         self.thumbnails.tick()
         for peer in {j["device"] for j in self.transfer_queue.jobs} - self._ready_peers - verified_downloads:
@@ -1014,16 +1028,29 @@ class NativeController(QObject):
             return
         self.uploadTo(urls, target[2])
 
-    @Slot("QVariantList", str)
+    @Slot(result=bool)
+    def beginDrop(self):
+        self._drag_target = (self._active_device, self._selection) if self.fileReady else None
+        return self._drag_target is not None
+
+    @Slot("QVariantList", str, result=bool)
+    def finishDrop(self, urls, folder):
+        target, self._drag_target = self._drag_target, None
+        if not target or not self.fileReady or target != (self._active_device, self._selection):
+            self.toast.emit("设备已切换，请重新拖入文件")
+            return False
+        return self.uploadTo(urls, folder)
+
+    @Slot("QVariantList", str, result=bool)
     def uploadTo(self, urls, folder):
         if not self.fileReady:
             self.toast.emit("手机文件传输服务尚未就绪" if self.managementReady else "请先连接手机并授予文件访问权限")
-            return
+            return False
         try:
             filenames = []
             for url in urls:
                 parsed = QUrl(url) if not isinstance(url, QUrl) else url
-                if not parsed.isLocalFile() or not parsed.toLocalFile():
+                if not parsed.isLocalFile() or parsed.host() not in ("", "localhost") or not parsed.toLocalFile():
                     raise ValueError("请选择电脑上的本地文件")
                 filename = Path(parsed.toLocalFile())
                 if filename.is_symlink():
@@ -1033,11 +1060,32 @@ class NativeController(QObject):
             if self._tracked:
                 if self.transfer_queue.add("导入", filenames, folder):
                     self.toast.emit("已加入发送队列")
+                    return True
             elif filenames and self.command(file_command("put", filenames)):
                 self._record_transfer("导入", filenames)
                 self.toast.emit("发送请求已提交，请等待手机完成接收")
+                return True
         except (OSError, ValueError) as error:
             self.toast.emit(str(error))
+        return False
+
+    @Slot(bool)
+    def setAutostart(self, enabled):
+        try:
+            desktop_integration.set_autostart(enabled)
+        except (OSError, ValueError) as error:
+            self.toast.emit(f"无法更改自动启动：{error}")
+        self._autostart = desktop_integration.autostart_state()
+        self.autostartChanged.emit()
+
+    @Slot()
+    def playConnectionSound(self):
+        if self.attach:
+            return
+        command = desktop_integration.sound_command()
+        if not command or not QProcess.startDetached(*command)[0]:
+            from PySide6.QtWidgets import QApplication
+            QApplication.beep()
 
     @Slot()
     def openDownloads(self):

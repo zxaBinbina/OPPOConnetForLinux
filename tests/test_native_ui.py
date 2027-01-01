@@ -47,6 +47,7 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             folder = tempfile.TemporaryDirectory(prefix="oppo-ui-")
             self.addCleanup(folder.cleanup)
             root = Path(folder.name)
+            self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=str(root / "xdg")))
             self.paths = NativePaths(root / "config", root / "run", root / "downloads", root / "binary", root / "log")
             self.paths.prepare()
             with patch("native_controller.detect_interfaces", return_value=[]):
@@ -87,6 +88,20 @@ if __name__ == "__main__" and "--qt" in sys.argv:
         def click(self, name, modifiers=Qt.NoModifier, button=Qt.LeftButton, wait=65):
             QTest.mouseClick(self.win, button, modifiers, self.center(name))
             QTest.qWait(wait)
+
+        def scroll_to(self, name):
+            item = self.item(name)
+            ancestor = item.parentItem()
+            while ancestor:
+                if ancestor.property("contentY") is not None:
+                    height = ancestor.height()
+                    center = item.mapToItem(ancestor, item.boundingRect().center()).y()
+                    offset = ancestor.property("contentY") + center - height / 2
+                    ancestor.setProperty("contentY", max(0, min(ancestor.property("contentHeight") - height, offset)))
+                    QTest.qWait(65)
+                    return
+                ancestor = ancestor.parentItem()
+            self.fail(f"No scrolling parent for {name}")
 
         def screenshot(self, name):
             folder = os.environ.get("OPPO_TEST_SCREENSHOTS")
@@ -174,6 +189,66 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("card-sync", wait=200)
             self.click("sync-notifications")
             self.assertEqual(self.win.property("section"), "notifications")
+
+        def test_desktop_login_sound_and_copy_only_drop_while_hidden(self):
+            from PySide6.QtCore import QMimeData, QPointF
+            from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
+            from desktop_integration import autostart_path
+            with patch.object(self.ctrl, "playConnectionSound") as sound:
+                self.ctrl.connectionAdded.emit()
+                sound.assert_not_called()
+                self.click("settings", wait=200)
+                self.click("autostartSwitch")
+                self.assertTrue(self.ctrl.autostart)
+                self.assertTrue(autostart_path().is_file())
+                self.click("autostartSwitch")
+                self.assertFalse(autostart_path().exists())
+                self.click("connectionSoundSwitch")
+                self.ctrl.connectionAdded.emit()
+                sound.assert_called_once()
+            self.click("settings-connect")
+            self.scroll_to("dropWindowSwitch")
+            self.screenshot("drop-settings")
+            self.click("dropWindowSwitch")
+            self.assertTrue(self.item("dropWindowSwitch").property("checked"))
+            self.escape()
+            self.win.hide()
+            self.device()
+            main = self.win
+            self.win = next(win for win in self.app.topLevelWindows() if win.objectName() == "dropWindow" and win.isVisible())
+            try:
+                self.screenshot("drop-window")
+                path = self.paths.runtime / "测试 文件.txt"
+                path.write_text("copy only")
+                data = QMimeData()
+                data.setUrls([QUrl.fromLocalFile(str(path))])
+                def drag_event(kind, actions):
+                    event = kind(QPointF(90, 35), actions, data, Qt.LeftButton, Qt.NoModifier)
+                    self.app.sendEvent(self.item("floatingTarget"), event)
+                    return event
+                self.assertFalse(drag_event(QDragEnterEvent, Qt.MoveAction).isAccepted())
+                actions = Qt.CopyAction | Qt.MoveAction
+                self.assertTrue(drag_event(QDragEnterEvent, actions).isAccepted())
+                drag_event(QDragMoveEvent, actions)
+                dropped = drag_event(QDropEvent, actions)
+                self.assertTrue(dropped.isAccepted())
+                self.assertEqual(dropped.dropAction(), Qt.CopyAction)
+                self.command.assert_called_once_with(file_command("put", [str(path)]))
+                self.click("closeDropWindow")
+                self.assertFalse(self.win.isVisible())
+            finally:
+                self.win = main
+            self.assertFalse(main.isVisible())
+
+        def test_autostart_without_tray_always_has_visible_window(self):
+            for tray in (False, True):
+                engine = QQmlApplicationEngine()
+                window = load_main_window(engine, self.ctrl, keep_in_tray=tray, autostart=True)
+                self.assertEqual(window.isVisible(), not tray)
+                self.ctrl.showWindow.emit()
+                self.assertTrue(window.isVisible())
+                engine.deleteLater()
+                QTest.qWait(40)
 
         def test_remote_privacy_settings_off_and_inactive_during_session(self):
             self.win.resize(880, 620)

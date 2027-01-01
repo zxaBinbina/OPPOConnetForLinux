@@ -4,6 +4,8 @@ data_directory="${XDG_DATA_HOME:-$HOME/.local/share}"
 if [[ "${1:-}" == --compat ]]; then
     rm -f -- "$data_directory/applications/oppo-connect-wine.desktop"
 elif [[ $# == 0 ]]; then
+    project_root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+    python3 "$project_root/src/desktop_integration.py" --remove-autostart
     rm -f -- "$data_directory/applications/oppo-connect-linux.desktop"
     rm -f -- "$data_directory/kio/servicemenus/oppo-connect-send.desktop"
 else

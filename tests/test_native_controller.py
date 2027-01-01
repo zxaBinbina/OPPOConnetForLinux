@@ -59,6 +59,41 @@ class StartupReconnectTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.listener.accept()
 
+    def test_drop_rechecks_identity_and_rejects_nonlocal_urls(self):
+        c = self.controller
+        c.data.update(connected=True, fileReady=True)
+        c._active_device = "a"
+        c._selection = 1
+        self.assertTrue(c.beginDrop())
+        c._selection += 1
+        with patch.object(c, "command") as command:
+            self.assertFalse(c.finishDrop([QUrl.fromLocalFile(str(self.paths.runtime))], ""))
+            for url in ("https://example.org", "file://remote/tmp"):
+                self.assertTrue(c.beginDrop())
+                self.assertFalse(c.finishDrop([QUrl(url)], ""))
+            command.assert_not_called()
+
+    def test_connection_signal_only_when_new_peer_joins(self):
+        c = self.controller
+        calls = []
+        c.connectionAdded.connect(lambda: calls.append(c.onlineCount))
+        self.enterContext(patch.object(c, "refreshRemoteStatus"))
+        self.enterContext(patch.object(c, "_sync_account_state"))
+        self.enterContext(patch.object(c.process, "state", return_value=c.process.ProcessState.Running))
+        def publish(*devices):
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(
+                dict(connected=bool(devices), device_id=devices[0] if devices else "", multi_device=True,
+                     devices=[dict(device_id=k) for k in devices])))
+            c.poll()
+        publish("aa")
+        publish("aa", "bb")
+        publish("bb", "aa")
+        publish("bb")
+        publish("aa")
+        publish()
+        publish("aa")
+        self.assertEqual(calls, [2, 1, 1])
+
     def test_clipboard_settings_preserve_disabled_auto_connect(self):
         self.controller.setAutoConnect(False)
         self.paths.save_preferences(clipboard=False, notifications=True)

@@ -143,8 +143,14 @@ OPanel {
                 Setting { label: "本机名称"; info: backend.computerName }
                 Setting {
                     label: "开机自动启动"
-                    reason: "Linux 版暂不管理桌面会话的自启动项"
-                    OSwitch {}
+                    reason: backend.autostartConflict ? "自启动目录已有同名外部条目" : ""
+                    info: reason || "登录桌面后启动，有系统托盘时在后台运行"
+                    OSwitch {
+                        objectName: "autostartSwitch"
+                        checked: backend.autostart
+                        Accessible.name: "开机自动启动"
+                        onToggled: backend.setAutostart(checked)
+                    }
                 }
                 Setting {
                     label: "外观显示"
@@ -164,7 +170,15 @@ OPanel {
                         onChoose: index => panel.preferences.minimizeToTray = index === 0
                     }
                 }
-                Setting { label: "连接提示音"; reason: "Linux 版暂不支持连接提示音"; OSwitch {} }
+                Setting {
+                    label: "连接提示音"
+                    OSwitch {
+                        objectName: "connectionSoundSwitch"
+                        checked: panel.preferences.connectionSound
+                        Accessible.name: "连接提示音"
+                        onToggled: panel.preferences.connectionSound = checked
+                    }
+                }
             }
             Group {
                 visible: panel.tab === "general"
@@ -236,7 +250,16 @@ OPanel {
                         onToggled: backend.setFileReminders(checked)
                     }
                 }
-                Setting { label: "拖拽至悬浮窗发送文件"; reason: "Linux 版请将文件拖入设备管理或文件管理页面"; OSwitch {} }
+                Setting {
+                    label: "拖拽至悬浮窗发送文件"
+                    info: "当前设备可收发文件时显示，拖动悬浮窗可调整位置"
+                    OSwitch {
+                        objectName: "dropWindowSwitch"
+                        checked: panel.preferences.dropWindow
+                        Accessible.name: "拖拽至悬浮窗发送文件"
+                        onToggled: panel.preferences.dropWindow = checked
+                    }
+                }
             }
             Group {
                 visible: panel.tab === "remote"

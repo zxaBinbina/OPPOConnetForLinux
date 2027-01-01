@@ -190,12 +190,7 @@ Window {
             horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true
         }
     }
-    DropArea {
-        anchors.fill: parent
-        enabled: backend.fileReady
-        onDropped: drop => {
-            if (drop.hasUrls) { backend.upload(drop.urls); drop.acceptProposedAction() }
-        }
+    FileDropArea {
         Rectangle {
             anchors.fill: parent; anchors.margins: 8
             radius: 12; color: Theme.card; border.color: Theme.blue; border.width: 2
