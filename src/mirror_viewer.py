@@ -7,13 +7,14 @@ import argparse
 import fcntl
 import json
 import signal
+import socket
 import os
 import tempfile
 import sys
 import threading
 import time
 
-from PySide6.QtCore import Qt, QTimer, Signal, QRectF, QBuffer, QIODevice
+from PySide6.QtCore import Qt, QTimer, Signal, QRectF, QBuffer, QIODevice, QEvent
 from PySide6.QtGui import QIcon, QImage, QPainter, QKeySequence, QShortcut, QTransform
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtWidgets import (
@@ -28,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from native_backend import NativePaths, PROJECT_ROOT, send_control
+from native_backend import NativePaths, PROJECT_ROOT, save_private_json, send_control
 from cast_controller import INSTANCE, viewer_socket
 from cast_decoder import Gst, H264SocketDecoder, HARDWARE
 from cast_preferences import load_preferences, CONFIG
@@ -315,6 +316,7 @@ class MirrorWindow(QMainWindow):
             self.setWindowIcon(QIcon(str(icon_path)))
 
         self.canvas = MirrorCanvas(paths, cid, self, instance=instance)
+        self._state_path = paths.runtime / f"view-state-{instance}.json" if INSTANCE.fullmatch(instance) else None
         self._notify_close = True
         self._drop_owner = self._drop_review = None
         self.setAcceptDrops(bool(instance))
@@ -476,7 +478,7 @@ class MirrorWindow(QMainWindow):
         prefs = load_preferences(self.paths)
         self.decoder.set_hardware(prefs["hardware"])
         actions = {
-            "toggle": self.showMinimized,
+            "toggle": self._toggle_all,
             "zoomIn": lambda: self._zoom(1.15),
             "zoomOut": lambda: self._zoom(1 / 1.15),
             "screenshot": self._screenshot,
@@ -488,6 +490,75 @@ class MirrorWindow(QMainWindow):
                 shortcut.setAutoRepeat(name in ("zoomIn", "zoomOut"))
                 shortcut.activated.connect(actions[name])
             self._shortcuts[name].setKey(QKeySequence.fromString(key))
+
+    def _toggle_all(self):
+        if self.canvas.instance:
+            try:
+                with socket.socket(socket.AF_UNIX) as conn:
+                    conn.settimeout(.2)
+                    conn.connect(str(self.paths.runtime / "ui.sock"))
+                    request = dict(action="toggle-cast", instance=self.canvas.instance)
+                    conn.sendall((json.dumps(request) + "\n").encode())
+                return
+            except OSError:
+                pass
+        self.showMinimized()
+
+    def _record_visibility(self):
+        if getattr(self, "_state_path", None) is not None:
+            try:
+                save_private_json(self._state_path, self.isVisible() and not self.isMinimized())
+            except OSError:
+                pass
+
+    def clear_visibility(self):
+        path, self._state_path = self._state_path, None
+        if path:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._record_visibility()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._record_visibility()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._record_visibility()
+
+    def accept_command(self, conn):
+        # Each instance has its own private socket. Never infer a command from
+        # a connection (an incomplete write or a probe is not an activation).
+        conn.setReadBufferSize(16)
+        timer = QTimer(conn)
+        timer.setSingleShot(True)
+        timer.timeout.connect(conn.abort)
+        timer.start(1000)
+
+        def receive():
+            if not conn.canReadLine():
+                return
+            command = bytes(conn.readLine())
+            conn.disconnectFromServer()
+            if not self._state_path or not owned_window(self.paths, self.cid, self.canvas.instance):
+                return
+            if command == b"hide\n":
+                self.showMinimized()
+            elif command == b"show\n":
+                self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+                self.show()
+                self.raise_()
+                self.activateWindow()
+
+        conn.disconnected.connect(conn.deleteLater)
+        conn.readyRead.connect(receive)
+        receive()
 
     def _tick(self):
         self._load_options()
@@ -547,6 +618,7 @@ class MirrorWindow(QMainWindow):
             self.status_label.setText(f"发送指令失败：{error}")
 
     def closeEvent(self, event):
+        self.clear_visibility()
         self.decoder.stop()
         try:
             if self._notify_close:
@@ -559,7 +631,9 @@ class MirrorWindow(QMainWindow):
 
 def owned_window(paths, cid, instance):
     screen = paths.read_json("oplus-connectd-screen.json", {})
-    return next((w for w in screen.get("windows", []) if w.get("cid") == cid
+    if not isinstance(screen, dict) or not isinstance(screen.get("windows"), list):
+        return None
+    return next((w for w in screen["windows"] if isinstance(w, dict) and w.get("cid") == cid
                  and w.get("instance") == instance), None)
 
 
@@ -593,17 +667,10 @@ def main():
         server = QLocalServer(window)
         address = str(viewer_socket(paths, args.instance))
         QLocalServer.removeServer(address)
-        def activate():
-            conn = server.nextPendingConnection()
-            conn.disconnectFromServer()
-            conn.deleteLater()
-            if window.isMinimized():
-                window.showNormal()
-            window.raise_()
-            window.activateWindow()
-        server.newConnection.connect(activate)
+        server.newConnection.connect(lambda: window.accept_command(server.nextPendingConnection()))
         server.listen(address)
         app.aboutToQuit.connect(server.close)
+        app.aboutToQuit.connect(window.clear_visibility)
     window.show()
     app.aboutToQuit.connect(window.decoder.stop)
     signal.signal(signal.SIGTERM, lambda *_: app.quit())

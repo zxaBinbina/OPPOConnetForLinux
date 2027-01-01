@@ -116,7 +116,7 @@ ApplicationWindow {
         sequence: backend.cast.options.keys.toggle
         enabled: backend.cast.windows.length > 0 && window.active
         autoRepeat: false
-        onActivated: backend.cast.showFirst()
+        onActivated: backend.cast.toggleAll()
     }
     Shortcut {
         sequences: [StandardKey.Find]

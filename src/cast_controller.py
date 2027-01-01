@@ -19,6 +19,7 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 from native_backend import PROJECT_ROOT
 from cast_preferences import CastPreferences
 from cast_drop import DropBridge
+from cast_shortcuts import CastShortcuts
 from phone_thumbnails import safe_image
 
 CATALOG_LIMIT = 16 * 1024 * 1024
@@ -124,10 +125,12 @@ class CastController(QObject):
         self._waiting = {}
         self._unlock = self._unlock_request = None
         self._hint = ""
+        self._shortcuts = CastShortcuts(self)
         self._received.connect(self._finish)
 
     apps = Property("QVariantList", lambda self: self._rows, notify=changed)
     options = Property(QObject, lambda self: self._options, constant=True)
+    shortcuts = Property(QObject, lambda self: self._shortcuts, constant=True)
     hint = Property(str, lambda self: self._hint, notify=changed)
     busy = Property(bool, lambda self: self._job is not None, notify=changed)
     pending = Property(bool, lambda self: bool(self._waiting), notify=changed)
@@ -141,6 +144,7 @@ class CastController(QObject):
     audioHint = Property(str, lambda self: self._audio_status, notify=changed)
 
     def clear(self):
+        self._shortcuts.stop()
         self._drops.sync([])
         self._owner = self._endpoint = self._job = self._catalog = None
         self._recent, self._rows, self._windows = [], [], []
@@ -201,6 +205,7 @@ class CastController(QObject):
         windows.sort(key=lambda w: w["cid"])
         dirty = windows != self._windows
         self._windows = windows
+        self._shortcuts.sync()
         self._drops.sync(windows if state.get("file_ready") and state.get("transfer_api") == 1 else [])
         status = screen.get("adb_audio") if windows else None
         hint = AUDIO_STATUS.get(status, "") if isinstance(status, str) else ""
@@ -308,22 +313,37 @@ class CastController(QObject):
             self._hint = f"可投屏应用 {len(items)} 个"
         self._order()
 
-    def _open(self, window):
+    def _open(self, window, *, minimize=False):
         token = window["instance"]
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
                 conn.settimeout(.2)
                 conn.connect(str(viewer_socket(self.ui.paths, token)))
-                conn.sendall(b"show\n")
+                conn.sendall(b"hide\n" if minimize else b"show\n")
             return
         except OSError:
-            pass
+            if minimize:
+                return
         try:
             subprocess.Popen([sys.executable, str(PROJECT_ROOT / "src/mirror_viewer.py"),
                               "--cid", str(window["cid"]), "--instance", token],
                              env=self.ui.paths.environment(), start_new_session=True)
         except OSError:
             self.ui.toast.emit("投屏查看窗口启动失败，可从投屏页重试")
+
+    @Slot()
+    def toggleAll(self):
+        if not self._current() or not self._windows:
+            return
+        active = self.ui.paths.read_json("oplus-connectd-screen.json", {})
+        if not isinstance(active, dict) or not isinstance(active.get("windows"), list):
+            return
+        live = {w["instance"] for w in active["windows"] if valid_window(w, self._owner[1])}
+        current = [w for w in self._windows if w["instance"] in live]
+        hide = any(self.ui.paths.read_json("view-state-" + w["instance"] + ".json", None) is True
+                   for w in current)
+        for window in current:
+            self._open(window, minimize=hide)
 
     @Slot(str)
     def show(self, token):

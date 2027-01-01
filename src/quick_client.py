@@ -214,6 +214,9 @@ def main():
                         enqueue_selections(controller, request)
                     except (OSError, ValueError) as error:
                         response = {"ok": False, "error": str(error)}
+                elif action == "toggle-cast":
+                    if any(w["instance"] == request.get("instance") for w in controller.cast.windows):
+                        controller.cast.toggleAll()
                 elif action == "section":
                     select_section(request["value"])
                 elif action == "screenshot":

@@ -8,7 +8,8 @@ OPanel {
     title: "手机投屏设置"
     width: 514
     height: 494
-    property bool shortcuts: false
+    property int page: 0
+    readonly property bool shortcuts: page === 1
     property string editing: ""
     property string problem: ""
     readonly property var options: backend.cast.options
@@ -25,17 +26,22 @@ OPanel {
             spacing: 8
             OButton {
                 objectName: "castSettingsBasic"
-                text: "设置"; active: !panel.shortcuts; quiet: true
-                onClicked: panel.shortcuts = false
+                text: "设置"; active: panel.page === 0; quiet: true
+                onClicked: panel.page = 0
             }
             OButton {
                 objectName: "castSettingsKeys"
                 text: "快捷键"; active: panel.shortcuts; quiet: true
-                onClicked: panel.shortcuts = true
+                onClicked: panel.page = 1
+            }
+            OButton {
+                objectName: "castSettingsWindow"
+                text: "窗口"; active: panel.page === 2; quiet: true
+                onClicked: panel.page = 2
             }
         }
         Column {
-            width: parent.width; visible: !panel.shortcuts; spacing: 14
+            width: parent.width; visible: panel.page === 0; spacing: 14
             Row {
                 spacing: 6
                 OText { width: 88; height: 36; text: "画质" }
@@ -128,12 +134,12 @@ OPanel {
         Column {
             visible: panel.shortcuts; width: parent.width; spacing: 9
             OText {
-                text: "投屏窗口内生效。最小化后，可在互联主窗口按相同的键恢复。"
+                text: "可在互联主窗口或投屏窗口按键恢复投屏。全局显隐可在「窗口」里开启。"
                 font.pixelSize: 12; color: Theme.muted
             }
             Repeater {
                 model: [
-                    {name: "最小化或恢复投屏", key: "toggle"},
+                    {name: "最小化或恢复所有投屏", key: "toggle"},
                     {name: "放大窗口", key: "zoomIn"},
                     {name: "缩小窗口", key: "zoomOut"},
                     {name: "截屏并保存到接收目录", key: "screenshot"},
@@ -183,6 +189,37 @@ OPanel {
                 objectName: "castResetKeys"
                 text: "恢复默认快捷键"
                 onClicked: { panel.resetEdit(); panel.options.resetKeys() }
+            }
+        }
+        Column {
+            visible: panel.page === 2; width: parent.width; spacing: 16
+            RowLayout {
+                width: parent.width
+                OText {
+                    Layout.fillWidth: true
+                    text: "全局快捷键显隐投屏窗口（仅本次）"
+                }
+                OSwitch {
+                    objectName: "castGlobalToggle"
+                    checked: backend.cast.shortcuts.active
+                    enabled: backend.cast.windows.length > 0
+                    onClicked: backend.cast.shortcuts.setEnabled(checked)
+                }
+            }
+            OText {
+                width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.4
+                textFormat: Text.PlainText; font.pixelSize: 12; color: Theme.muted
+                text: backend.cast.shortcuts.active
+                    ? (backend.cast.shortcuts.label
+                        ? "系统已分配 " + backend.cast.shortcuts.label + "，在其他应用中也可显隐投屏。"
+                        : "正在请求桌面授权，可关闭开关取消。")
+                    : (backend.cast.windows.length ? "开启后会向桌面申请 " + panel.options.keys.toggle
+                        + "，实际按键由系统决定。" : "开始投屏后可申请桌面全局快捷键。")
+            }
+            OText {
+                width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.4
+                text: "结束所有投屏、切换设备或修改显隐快捷键后，互联将停止使用全局快捷键。"
+                font.pixelSize: 12; color: Theme.muted
             }
         }
     }

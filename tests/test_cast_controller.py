@@ -181,6 +181,50 @@ class CastWindowTest(unittest.TestCase):
         self.cast.stop(one["instance"])
         self.command.assert_not_called()
 
+    def test_toggle_all_requires_current_windows_and_epoch(self):
+        one = self.launch("org.test.reader")
+        two = self.launch(screen=[one])
+        path = self.paths.runtime / "oplus-connectd-screen.json"
+        save_private_json(path, dict(windows=[one, two]))
+        with patch.object(self.cast, "_open") as call:
+            self.cast.toggleAll()
+            self.assertEqual([c.kwargs["minimize"] for c in call.call_args_list], [False, False])
+            call.reset_mock()
+            save_private_json(self.paths.runtime / f"view-state-{one['instance']}.json", True)
+            self.cast.toggleAll()
+            self.assertEqual([c.kwargs["minimize"] for c in call.call_args_list], [True, True])
+            call.reset_mock()
+            save_private_json(path, dict(windows=[one | {"instance": "a" * 16}, two]))
+            self.cast.toggleAll()
+            call.assert_called_once_with(self.cast.windows[0], minimize=False)
+            call.reset_mock()
+            save_private_json(self.paths.runtime / "oplus-connectd-state.json", self.state | {"selection": 5})
+            self.cast.toggleAll()
+            call.assert_not_called()
+
+    def test_desktop_shortcut_ends_on_rebinding_device_change_or_last_window(self):
+        # Stub the start method to avoid requesting real desktop permission.
+        keys = self.cast.shortcuts
+        with patch("cast_shortcuts.QProcess.start") as start:
+            keys.setEnabled(True)
+            start.assert_not_called()
+            one = self.launch()
+            keys.setEnabled(True)
+            self.assertTrue(keys.active and keys.timeout.isActive())
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args[1][-1], "Alt+W")
+            self.cast.options.setKey("toggle", Qt.Key_Z, Qt.AltModifier.value)
+            self.assertFalse(keys.active or keys.timeout.isActive())
+            keys.setEnabled(True)
+            self.update({})
+            self.assertFalse(keys.active)
+            self.update({"windows": [one]})
+            keys.setEnabled(True)
+            self.assertTrue(keys.active)
+            self.state.update(selection=4)
+            self.update({"windows": [one]})
+            self.assertFalse(keys.active)
+
     def test_device_change_drops_late_catalog_and_screen(self):
         self.cast._job = job = object()
         self.cast.start("org.test.reader", False)
@@ -389,11 +433,33 @@ class RealViewerTest(unittest.TestCase):
                 while time.monotonic() < deadline and proc.poll() is None and not address.is_socket():
                     time.sleep(.05)
                 self.assertTrue(address.is_socket(), proc.stderr.read() if proc.poll() is not None else "")
-                with socket.socket(socket.AF_UNIX) as ctrl:
-                    ctrl.connect(str(address))
-                    ctrl.sendall(b"show\n")
+                state = f"view-state-{token}.json"
+
+                def visible(expected):
+                    deadline = time.monotonic() + 3
+                    while time.monotonic() < deadline and paths.read_json(state) is not expected:
+                        time.sleep(.02)
+                    self.assertIs(paths.read_json(state), expected)
+                    self.assertEqual((paths.runtime / state).stat().st_mode & 0o777, 0o600)
+
+                def send(*parts):
+                    with socket.socket(socket.AF_UNIX) as ctrl:
+                        ctrl.connect(str(address))
+                        for part in parts:
+                            ctrl.sendall(part)
+                            time.sleep(.02)
+
+                visible(True)
+                send(b"hi", b"de\n")
+                visible(False)
+                send(b"invalid\n")
+                send(b"sho")
+                visible(False)
+                send(b"show\n")
+                visible(True)
                 save_private_json(path, {"windows": [window | {"instance": "a" * 16}]})
                 self.assertEqual(proc.wait(timeout=5), 0)
+                self.assertFalse((paths.runtime / state).exists())
                 while True:
                     try:
                         with fake.accept()[0] as conn:
