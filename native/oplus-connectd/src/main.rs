@@ -1,6 +1,7 @@
 mod paths;
 mod peers;
 mod thumbnails;
+mod phone_video;
 mod material_flow;
 mod handoff;
 #[cfg(test)]
@@ -835,6 +836,7 @@ async fn serve_datatrans(
             let mut oshare_provider_agent_id: Option<u16> = None;
             let mut oshare_router = oshare::OShareRouter::default();
             let mut thumbnails = thumbnails::Thumbnails::default();
+            let mut phone_video = phone_video::Preview::default();
             let mut new_files = material_flow::Inbox::default();
             let mut handoffs = handoff::Inbox::default();
             let mut cast_drop = oshare_transfer::cast_drop::Slot::default();
@@ -894,6 +896,7 @@ async fn serve_datatrans(
                     }
                     _ = account_tick.tick() => {
                         oshare_router.expire_requests();
+                        phone_video.sync(&oshare_router, &peers);
                         cast_drop.sync(&oshare_router, cast_servers.get(&0).map(|s| &s.launch),
                             peers.selected(&oshare_router.peer_device_id)).await;
                         if let Some(s) = expand_session.as_mut() {
@@ -1471,6 +1474,15 @@ async fn serve_datatrans(
                                 }
                             }
                             "thumbnail" => thumbnails.request(arg, &oshare_router, &peers, peer.ip()),
+                            "video_preview" => {
+                                if let Some(cipher) = app_cipher.as_mut() {
+                                    if let Some((sid, request)) = phone_video.start(arg, &oshare_router, &peers, peer.ip()).await {
+                                        if let Ok(enc) = cipher.encrypt_frame_compact(&request) {
+                                            if stream.write_all(&oaf::frame_tl_data(sid, &enc)).await.is_err() { return; }
+                                        }
+                                    }
+                                }
+                            }
                             "cast_drop" => {
                                 if arg.len() > 32768 { continue; }
                                 let Ok(req) = serde_json::from_str::<oshare_transfer::cast_drop::Request>(arg) else { continue; };
@@ -2600,6 +2612,9 @@ async fn serve_datatrans(
                                                                 continue;
                                                             }
                                                             let payload_for_router = decrypted.as_deref().unwrap_or(&full_msg);
+                                                            if decrypted.is_some() && oshare_router.ctrl_sid == Some(sid) {
+                                                                phone_video.receive(payload_for_router, &oshare_router, &peers);
+                                                            }
                                                             let ready = oshare_router.init_info.is_some();
                                                             let management_ready = oshare_router.management_ready();
                                                             oshare_router.foreground = peers.selected(&oshare_router.peer_device_id).is_some();
@@ -2614,6 +2629,7 @@ async fn serve_datatrans(
                                                                 None => oshare_router.handle_data(sid, payload_for_router),
                                                             };
                                                             if management_ready && !oshare_router.management_ready() {
+                                                                phone_video.sync(&oshare_router, &peers);
                                                                 pending_oshare_raw.clear();
                                                                 peers.files_unavailable(&oshare_router.peer_device_id);
                                                             } else if !ready {

@@ -203,6 +203,7 @@ impl Peers {
         if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
             entry["management_ready"] = json!(true);
             entry["verified_download_api"] = json!(2);
+            entry["video_preview_api"] = json!(1);
             self.publish(&mut state, false);
         }
     }
@@ -217,6 +218,7 @@ impl Peers {
                 for key in [
                     "transfer_api",
                     "thumbnail_api",
+                    "video_preview_api",
                     "verified_download_api",
                     "default_path",
                     "permissions",
@@ -242,6 +244,7 @@ impl Peers {
             entry["management_ready"] = json!(true);
             entry["transfer_api"] = json!(1);
             entry["thumbnail_api"] = json!(1);
+            entry["video_preview_api"] = json!(1);
             entry["default_path"] = json!(info.default_path);
             entry["permissions"] = json!(info.permissions);
             entry["version"] = json!(info.file_mgr_version);
@@ -301,6 +304,7 @@ pub fn oshare_event(id: &str, plain: &[u8]) -> Option<String> {
     // Bootstrap credentials belong only to the authenticated transport.
     if (body["api"] == "websocket.request" && body["body"]["method"] == "downloadFile")
         || body["api"] == "init.connected"
+        || body["api"] == "video.request"
         || body.get("result").is_some_and(|result| {
             ["clientPriKey", "clientCert", "caCert"]
                 .iter()

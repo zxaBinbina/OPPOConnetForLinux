@@ -1908,6 +1908,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "html-escape",
+ "httparse",
  "libc",
  "p256",
  "prost",
