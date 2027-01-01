@@ -150,13 +150,16 @@ Window {
                 }
             }
             OText {
-                visible: !backend.recentFiles.length
+                objectName: "miniRecentHint"
+                visible: !backend.fileReady || !backend.recentFiles.length
                 Layout.fillWidth: true; Layout.preferredHeight: 44
                 horizontalAlignment: Text.AlignHCenter; color: Theme.muted; font.pixelSize: 12
-                text: backend.fileReady ? backend.recentHint : "请在手机上允许文件访问"
+                text: backend.fileReady ? backend.recentHint
+                      : backend.managementReady ? "文件传输尚未就绪，可打开文件管理"
+                      : "请在手机上允许文件访问"
             }
             Repeater {
-                model: backend.recentFiles
+                model: backend.fileReady ? backend.recentFiles : []
                 delegate: OButton {
                     id: file
                     required property int index

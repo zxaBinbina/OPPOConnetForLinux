@@ -100,6 +100,15 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             QTest.keyClick(self.win, Qt.Key_Escape)
             QTest.qWait(60)
 
+        def assert_image_rendered(self, name):
+            # Qt decodes images asynchronously, including local PNGs on the
+            # software backend. Keep processing events until a frame is ready.
+            for _ in range(80):
+                QTest.qWait(25)
+                if self.item(name).property("paintedWidth") > 0:
+                    return
+            self.fail(f"{name} did not render within 2 seconds")
+
         def device(self, connected=True):
             self.ctrl.update(self.ctrl.connectionChanged, running=True, hasPaired=True,
                              connected=connected, deviceName="测试设备", fileReady=connected,
@@ -270,6 +279,14 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.assertFalse(self.item("miniMode-2").isEnabled())
                 self.click("miniFile-1")
                 self.command.assert_called_once_with("get /b.pdf")
+                self.ctrl.update(self.ctrl.connectionChanged, fileReady=False, managementReady=True)
+                QTest.qWait(60)
+                self.assertIn("文件传输尚未就绪", self.item("miniRecentHint").property("text"))
+                self.assertFalse(any(item.objectName().startswith("miniFile-")
+                                     for item in self.items(self.win.contentItem())))
+                self.ctrl.update(self.ctrl.connectionChanged, managementReady=False)
+                self.assertIn("允许文件访问", self.item("miniRecentHint").property("text"))
+                self.ctrl.update(self.ctrl.connectionChanged, managementReady=True)
                 self.click("miniFiles")
             finally:
                 self.win = main
@@ -346,7 +363,7 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.ctrl.previewReady.emit("image", path.name, QUrl.fromLocalFile(str(path)).toString(), "")
             QTest.qWait(260)
             self.assertEqual(self.item("previewImage").property("source").toLocalFile(), str(path))
-            self.assertGreater(self.item("previewImage").property("paintedWidth"), 0)
+            self.assert_image_rendered("previewImage")
             self.click("rotatePreview")
             pic, box = self.item("previewImage"), self.item("previewViewport")
             self.assertEqual(pic.rotation(), 90)
@@ -363,7 +380,7 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                                                       image=base64.b64encode(path.read_bytes()).decode()))
             QTest.qWait(150)
             self.assertEqual(self.item("file-icon-0").property("source").scheme(), "data")
-            self.assertGreater(self.item("file-icon-0").property("paintedWidth"), 0)
+            self.assert_image_rendered("file-icon-0")
             self.ctrl._tracked = True
             self.ctrl._ready_peers.add("aa")
             self.ctrl.transfer_queue.add("导入", [path])
