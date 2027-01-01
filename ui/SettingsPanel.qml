@@ -264,6 +264,15 @@ OPanel {
                     }
                 }
                 Setting {
+                    label: "保留文字格式"; info: "同步粗体、列表和表格等基本格式。接收富文本需要 Wayland 支持。"
+                    reason: backend.clipboardOn ? "" : "请先开启剪贴板同步"
+                    OSwitch {
+                        objectName: "richClipboardSwitch"; checked: backend.richClipboard
+                        Accessible.name: "保留文字格式"
+                        onToggled: backend.setRichClipboard(checked)
+                    }
+                }
+                Setting {
                     label: "通知同步"; info: "实时接收来自手机的通知"
                     OSwitch {
                         objectName: "notificationsSwitch"; checked: backend.notificationsOn

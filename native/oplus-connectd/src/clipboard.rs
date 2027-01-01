@@ -1,20 +1,21 @@
+use crate::clipboard_html::{self, valid_text, MAX_HTML, MAX_TEXT};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::Stdio;
-use std::time::SystemTime;
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex};
+use tokio::time::timeout;
 use tracing::{info, warn};
 
-/// Maximum image size to sync over DataBus clipboard (4 MiB).
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
 pub enum ClipboardItem {
     Text(String),
+    Rich(String, String),
     Image {
         png_bytes: Vec<u8>,
         width: u32,
@@ -22,12 +23,45 @@ pub enum ClipboardItem {
     },
 }
 
-/// Bidirectional Linux clipboard bridge supporting both Wayland (`wl-copy`/`wl-paste`)
-/// and X11 (`xclip`/`xsel`) for text and PNG images.
+fn digest(text: &str, html: Option<&str>) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"text\0");
+    hash.update(text.as_bytes());
+    hash.update([0u8]);
+    if let Some(value) = html {
+        hash.update(value.as_bytes());
+    }
+    hash.finalize().into()
+}
+
+impl ClipboardItem {
+    fn fingerprint(&self) -> [u8; 32] {
+        match self {
+            Self::Text(t) => digest(t, None),
+            Self::Rich(t, h) => digest(t, Some(h)),
+            Self::Image { png_bytes, .. } => Sha256::digest(png_bytes).into(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Seen {
+    last: Option<[u8; 32]>,
+    revision: u64,
+}
+
+impl Seen {
+    fn record(&mut self, hash: [u8; 32]) -> bool {
+        let changed = self.last != Some(hash);
+        self.last = Some(hash);
+        self.revision = self.revision.wrapping_add(1);
+        changed
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ClipboardBridge {
-    last_text: Arc<RwLock<String>>,
-    last_img_hash: Arc<RwLock<[u8; 32]>>,
+    seen: Arc<Mutex<Seen>>,
 }
 
 fn is_wayland() -> bool {
@@ -38,9 +72,14 @@ fn is_wayland() -> bool {
 // clipboard sharing. Its mtime also invalidates changes queued across a
 // short remote session entirely between two watcher polls.
 fn local_guard() -> Option<File> {
-    let file = OpenOptions::new().read(true).write(true).create(true)
-        .mode(0o600).custom_flags(libc::O_NOFOLLOW)
-        .open(crate::paths::runtime_file("remote-clipboard.lock")).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(crate::paths::runtime_file("remote-clipboard.lock"))
+        .ok()?;
     file.try_lock_shared().ok()?;
     Some(file)
 }
@@ -51,88 +90,125 @@ pub fn local_generation() -> Option<SystemTime> {
 
 pub type Change = (u64, SystemTime, ClipboardItem);
 
-/// Read the user's "Sync clipboards" toggle live from Electron's persisted `config.json`.
-fn is_clipboard_sync_enabled() -> bool {
-    let _home = match std::env::var("HOME") {
-        Ok(h) => h,
-        Err(_) => return true,
-    };
-    let path = crate::paths::preferences_path();
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(_) => return true,
-    };
-    let v: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(j) => j,
-        Err(_) => return true,
-    };
-    if let Some(map) = v.get("castScreenSettingMap").and_then(|x| x.as_object()) {
-        for (_dev, cfg) in map {
-            if let Some(b) = cfg.get("peerClipboardOn").and_then(|x| x.as_bool()) {
-                return b;
-            }
-            if let Some(n) = cfg.get("clipboardSyncAbility").and_then(|x| x.as_i64()) {
-                return n != 0;
-            }
-        }
-    }
-    true
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Preferences {
+    enabled: bool,
+    rich: bool,
 }
 
-async fn write_clipboard_bytes(mime: Option<&str>, bytes: &[u8]) -> Result<(), String> {
+fn prefs(settings: &serde_json::Value) -> Preferences {
+    let map = &settings["castScreenSettingMap"];
+    let cfg = map
+        .get("linux")
+        .or_else(|| map.as_object()?.values().next())
+        .unwrap_or(&serde_json::Value::Null);
+    let enabled = cfg["peerClipboardOn"]
+        .as_bool()
+        .unwrap_or_else(|| cfg["clipboardSyncAbility"].as_i64() != Some(0));
+    Preferences {
+        enabled,
+        rich: enabled && cfg["richClipboard"].as_bool() == Some(true),
+    }
+}
+
+fn preferences() -> Preferences {
+    let off = Preferences {
+        enabled: false,
+        rich: false,
+    };
+    match std::fs::read(crate::paths::preferences_path()) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map(|v| prefs(&v))
+            .unwrap_or(off),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => prefs(&serde_json::Value::Null),
+        Err(_) => off,
+    }
+}
+
+pub fn enabled() -> bool {
+    preferences().enabled
+}
+pub fn rich_enabled() -> bool {
+    preferences().rich
+}
+
+async fn read(command: &mut Command, limit: usize) -> Option<Vec<u8>> {
+    timeout(Duration::from_millis(900), async {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut result = vec![];
+        child
+            .stdout
+            .take()?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut result)
+            .await
+            .ok()?;
+        if result.len() > limit || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        Some(result)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn write(command: &mut Command, bytes: &[u8]) -> bool {
+    timeout(Duration::from_secs(2), async {
+        let Ok(mut child) = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            return false;
+        };
+        let Some(mut stream) = child.stdin.take() else {
+            return false;
+        };
+        if stream.write_all(bytes).await.is_err() {
+            return false;
+        }
+        drop(stream);
+        child.wait().await.is_ok_and(|v| v.success())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn write_clipboard_bytes(mime: Option<&str>, bytes: &[u8], sensitive: bool) -> bool {
     if is_wayland() {
-        let mut cmd = Command::new("wl-copy");
-        if let Some(m) = mime {
-            cmd.args(["--type", m]);
+        let mut writer = Command::new("wl-copy");
+        if sensitive {
+            writer.arg("--sensitive");
         }
-        if let Ok(mut child) = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(bytes).await;
-            }
-            let _ = child.wait().await;
-            return Ok(());
-        }
+        return write(
+            writer.args(["--type", mime.unwrap_or("text/plain;charset=utf-8")]),
+            bytes,
+        )
+        .await;
     }
-    // X11 fallback: `xclip -selection clipboard` (supports both text and image/png)
-    let mut xclip = Command::new("xclip");
-    xclip.args(["-selection", "clipboard", "-i"]);
-    if let Some(m) = mime {
-        xclip.args(["-t", m]);
+    let mut writer = Command::new("xclip");
+    writer.args(["-selection", "clipboard", "-i"]);
+    if sensitive {
+        writer.args(["-loops", "1"]);
     }
-    if let Ok(mut child) = xclip
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(bytes).await;
-        }
-        let _ = child.wait().await;
-        return Ok(());
+    if let Some(format) = mime {
+        writer.args(["-t", format]);
     }
-    // Secondary X11 fallback for text: `xsel --clipboard --input`
-    if mime.is_none() {
-        if let Ok(mut child) = Command::new("xsel")
-            .args(["--clipboard", "--input"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(bytes).await;
-            }
-            let _ = child.wait().await;
-            return Ok(());
-        }
+    if write(&mut writer, bytes).await {
+        return true;
     }
-    Err("no clipboard tool available (install wl-clipboard for Wayland or xclip/xsel for X11)".into())
+    mime.is_none()
+        && !sensitive
+        && write(Command::new("xsel").args(["--clipboard", "--input"]), bytes).await
 }
 
 impl ClipboardBridge {
@@ -140,99 +216,108 @@ impl ClipboardBridge {
         Self::default()
     }
 
-    /// An explicit local action. Keep the code out of argv, logs and the
-    /// outgoing sync queue, including when clipboard sharing is disabled.
     pub async fn copy_code(&self, code: &str) -> bool {
-        let Some(_guard) = local_guard() else { return false; };
-        let mut cmd = if is_wayland() {
-            let mut cmd = Command::new("wl-copy");
-            cmd.args(["--sensitive", "--type", "text/plain;charset=utf-8"]);
-            cmd
-        } else {
-            let mut cmd = Command::new("xclip");
-            cmd.args(["-selection", "clipboard", "-i", "-loops", "1"]);
-            cmd
+        let Some(_guard) = local_guard() else {
+            return false;
         };
-        let mut last = self.last_text.write().await;
-        let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
-            .kill_on_drop(true).spawn() else {return false;};
-        let Some(mut input) = child.stdin.take() else {return false;};
-        if input.write_all(code.as_bytes()).await.is_err() {return false;}
-        drop(input);
-        if !child.wait().await.is_ok_and(|status| status.success()) {return false;}
-        *last = code.to_owned();
+        let mut seen = self.seen.lock().await;
+        if !write_clipboard_bytes(None, code.as_bytes(), true).await {
+            return false;
+        }
+        seen.record(digest(code, None));
         true
     }
 
-    /// Write text received from the phone into the Linux clipboard without echo-looping.
     pub async fn set_text_from_phone(&self, text: &str) {
-        let Some(_guard) = local_guard() else { return; };
-        if text.is_empty() || !is_clipboard_sync_enabled() {
-            return;
-        }
-        {
-            let mut last = self.last_text.write().await;
-            if *last == text {
-                return;
-            }
-            *last = text.to_string();
-        }
-        match write_clipboard_bytes(None, text.as_bytes()).await {
-            Ok(()) => {
-                info!("Clipboard <- Phone text ({} bytes)", text.len());
-                notify_desktop("O+ Connect • Clipboard", "Text copied from phone").await;
-            }
-            Err(e) => warn!("clipboard write (text) failed: {e}"),
-        }
+        self.put_text(text, None).await;
     }
 
-    /// Write a PNG image received from the phone into the Linux clipboard without echo-looping.
-    pub async fn set_image_from_phone(&self, png_bytes: &[u8]) {
-        let Some(_guard) = local_guard() else { return; };
-        if png_bytes.is_empty() || png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES || !is_clipboard_sync_enabled() {
-            return;
-        }
-        let hash: [u8; 32] = Sha256::digest(png_bytes).into();
-        {
-            let mut last = self.last_img_hash.write().await;
-            if *last == hash {
-                return;
-            }
-            *last = hash;
-        }
-        match write_clipboard_bytes(Some("image/png"), png_bytes).await {
-            Ok(()) => {
-                let (w, h) = parse_png_dimensions(png_bytes).unwrap_or((0, 0));
-                info!(
-                    "Clipboard <- Phone image ({} bytes, {}x{})",
-                    png_bytes.len(),
-                    w,
-                    h
-                );
-                notify_desktop(
-                    "O+ Connect • Clipboard",
-                    &format!("Copied image from phone ({w}x{h})"),
-                )
-                .await;
-            }
-            Err(e) => warn!("clipboard write (image/png) failed: {e}"),
-        }
+    pub async fn set_rich_from_phone(&self, text: &str, html: &str) {
+        self.put_text(text, Some(html)).await;
     }
 
-    /// Spawn a background watcher that emits Linux clipboard changes (text or PNG image) to `tx`.
-    pub fn spawn_watcher(&self, tx: mpsc::UnboundedSender<Change>,
-        peers: crate::SharedPeers, device: String) {
-        let last_text = self.last_text.clone();
-        let last_img_hash = self.last_img_hash.clone();
+    async fn put_text(&self, text: &str, html: Option<&str>) {
+        let Some(_guard) = local_guard() else {
+            return;
+        };
+        let settings = preferences();
+        if !settings.enabled || !valid_text(text) {
+            return;
+        }
+        let mut seen = self.seen.lock().await;
+        let html = html.filter(|_| settings.rich && is_wayland());
+        if seen.last == Some(digest(text, html)) {
+            return;
+        }
+        let formatted = if let Some(html) = html {
+            let (t, h) = (text.to_owned(), html.to_owned());
+            tokio::task::spawn_blocking(move || clipboard_html::copy_multi(t, h))
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !formatted && !write_clipboard_bytes(None, text.as_bytes(), false).await {
+            warn!("Unable to set local clipboard text");
+            return;
+        }
+        seen.record(digest(text, html.filter(|_| formatted)));
+        drop(seen);
+        info!(
+            "Clipboard from mobile device ({} bytes, formatted={formatted})",
+            text.len()
+        );
+        notify_desktop(
+            "OPPO 互联",
+            if formatted {
+                "已同步设备上的富文本"
+            } else {
+                "已同步设备上的文字"
+            },
+        )
+        .await;
+    }
+
+    pub async fn set_image_from_phone(&self, png: &[u8]) {
+        let Some(_guard) = local_guard() else {
+            return;
+        };
+        if !enabled() || !valid_image(png) {
+            return;
+        }
+        let hash = Sha256::digest(png).into();
+        let mut seen = self.seen.lock().await;
+        if seen.last == Some(hash) {
+            return;
+        }
+        if !write_clipboard_bytes(Some("image/png"), png, false).await {
+            warn!("Unable to set local clipboard image");
+            return;
+        }
+        seen.record(hash);
+        drop(seen);
+        info!("Clipboard from mobile device ({} bytes, PNG)", png.len());
+        notify_desktop("OPPO 互联", "已同步设备上的图片").await;
+    }
+
+    pub fn spawn_watcher(
+        &self,
+        tx: mpsc::UnboundedSender<Change>,
+        peers: crate::SharedPeers,
+        device: String,
+    ) {
+        let state = self.seen.clone();
         tokio::spawn(async move {
             let mut previous = None;
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(700));
+            let mut tick = tokio::time::interval(Duration::from_millis(700));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                interval.tick().await;
+                tick.tick().await;
                 if tx.is_closed() {
                     break;
                 }
-                let Some(epoch) = peers.selected(&device).filter(|_| is_clipboard_sync_enabled()) else {
+                let settings = preferences();
+                let Some(epoch) = peers.selected(&device).filter(|_| settings.enabled) else {
                     previous = None;
                     continue;
                 };
@@ -240,66 +325,110 @@ impl ClipboardBridge {
                     previous = None;
                     continue;
                 };
-                let Some(types) = list_wayland_clipboard_types().await else {
+                let revision = state.lock().await.revision;
+                let Some(item) = read_current(settings.rich).await else {
                     continue;
                 };
-                if types.lines().any(|t| t.trim().eq_ignore_ascii_case("x-kde-passwordManagerHint")) {
+                let mut seen = state.lock().await;
+                if revision != seen.revision
+                    || peers.selected(&device) != Some(epoch)
+                    || settings != preferences()
+                    || local_generation() != Some(generation)
+                {
                     continue;
                 }
-
-                // On each selection, seed from the current clipboard without sending it.
-                // The previous phone may be the source of that content.
-                let seed = previous != Some((epoch, generation));
-                if is_image_only_clipboard(&types) {
-                    if let Some(png) = read_wayland_clipboard_png().await {
-                        if png.is_empty() || png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-                            continue;
-                        }
-                        let hash: [u8; 32] = Sha256::digest(&png).into();
-                        let mut last = last_img_hash.write().await;
-                        previous = Some((epoch, generation));
-                        if seed { *last = hash; continue; }
-                        if *last != hash {
-                            *last = hash;
-                            drop(last);
-                            let (width, height) = parse_png_dimensions(&png).unwrap_or((0, 0));
-                            if tx
-                                .send((epoch, generation, ClipboardItem::Image {
-                                    png_bytes: png,
-                                    width,
-                                    height,
-                                }))
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                } else if let Some(current) = read_wayland_clipboard_text().await {
-                    if current.is_empty() {
-                        continue;
-                    }
-                    let mut last = last_text.write().await;
-                    previous = Some((epoch, generation));
-                    if seed { *last = current; continue; }
-                    if *last != current {
-                        *last = current.clone();
-                        drop(last);
-                        if tx.send((epoch, generation, ClipboardItem::Text(current))).is_err() {
-                            break;
-                        }
-                    }
+                let stamp = (epoch, generation, settings.rich);
+                let seed = previous != Some(stamp);
+                previous = Some(stamp);
+                if !seen.record(item.fingerprint()) || seed {
+                    continue;
+                }
+                if tx.send((epoch, generation, item)).is_err() {
+                    break;
                 }
             }
         });
     }
 }
 
+fn sensitive(types: &str) -> bool {
+    types.lines().any(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "x-kde-passwordmanagerhint"
+                | "application/x-kde-cutselection"
+                | "text/uri-list"
+                | "x-special/gnome-copied-files"
+                | "application/x-keepassxc"
+                | "application/x-kde-passwordmanagerhint"
+        )
+    })
+}
+
+pub fn valid_image(png: &[u8]) -> bool {
+    png.len() <= MAX_CLIPBOARD_IMAGE_BYTES
+        && parse_png_dimensions(png)
+            .is_some_and(|(w, h)| w != 0 && h != 0 && w as u64 * h as u64 <= 24_000_000)
+}
+
+async fn read_current(rich: bool) -> Option<ClipboardItem> {
+    let types = list_types().await?;
+    if sensitive(&types) {
+        return None;
+    }
+    let item = if is_image_only_clipboard(&types) {
+        let png = read_mime("image/png", MAX_CLIPBOARD_IMAGE_BYTES).await?;
+        if !valid_image(&png) {
+            return None;
+        }
+        let (width, height) = parse_png_dimensions(&png)?;
+        ClipboardItem::Image {
+            png_bytes: png,
+            width,
+            height,
+        }
+    } else {
+        let text = read_text().await?;
+        if !valid_text(&text) {
+            return None;
+        }
+        let html = if rich
+            && types
+                .lines()
+                .any(|s| s.trim().split(';').next() == Some("text/html"))
+        {
+            let value = read_mime("text/html", MAX_HTML)
+                .await
+                .and_then(|v| String::from_utf8(v).ok());
+            // Two reads can straddle a clipboard change. Send neither item in that case.
+            if read_text().await.as_deref() != Some(&text) {
+                return None;
+            }
+            value
+                .as_deref()
+                .and_then(clipboard_html::clean)
+                .filter(|(_, t)| clipboard_html::same(&text, t))
+                .map(|(h, _)| h)
+        } else {
+            None
+        };
+        match html {
+            Some(h) => ClipboardItem::Rich(text, h),
+            None => ClipboardItem::Text(text),
+        }
+    };
+    let current = list_types().await?;
+    (current == types && !sensitive(&current)).then_some(item)
+}
+
 fn is_image_only_clipboard(types: &str) -> bool {
     let has_png = types.lines().any(|l| l.trim() == "image/png");
-    let has_text = types
-        .lines()
-        .any(|l| matches!(l.trim(), "text/plain" | "text/plain;charset=utf-8" | "UTF8_STRING"));
+    let has_text = types.lines().any(|l| {
+        matches!(
+            l.trim(),
+            "text/plain" | "text/plain;charset=utf-8" | "UTF8_STRING"
+        )
+    });
     has_png && !has_text
 }
 
@@ -313,106 +442,56 @@ pub fn parse_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-async fn list_wayland_clipboard_types() -> Option<String> {
-    if is_wayland() {
-        if let Ok(out) = Command::new("wl-paste")
-            .arg("--list-types")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .await
-        {
-            if out.status.success() {
-                return String::from_utf8(out.stdout).ok();
-            }
-        }
-    }
-    if let Ok(out) = Command::new("xclip")
-        .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
+async fn list_types() -> Option<String> {
+    let bytes = if is_wayland() {
+        read(Command::new("wl-paste").arg("--list-types"), 16384).await?
+    } else if let Some(bytes) = read(
+        Command::new("xclip").args(["-selection", "clipboard", "-t", "TARGETS", "-o"]),
+        16384,
+    )
+    .await
     {
-        if out.status.success() {
-            return String::from_utf8(out.stdout).ok();
-        }
-    }
-    // If only xsel is available on X11, assume plain text
-    if !is_wayland() {
-        return Some("text/plain".to_string());
-    }
-    None
+        bytes
+    } else {
+        return Some("text/plain".into());
+    };
+    String::from_utf8(bytes).ok()
 }
 
-async fn read_wayland_clipboard_text() -> Option<String> {
+async fn read_mime(mime: &str, limit: usize) -> Option<Vec<u8>> {
     if is_wayland() {
-        if let Ok(out) = Command::new("wl-paste")
-            .arg("--no-newline")
-            .arg("--type")
-            .arg("text/plain")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .await
-        {
-            if out.status.success() {
-                return String::from_utf8(out.stdout).ok();
-            }
-        }
-    }
-    if let Ok(out) = Command::new("xclip")
-        .args(["-selection", "clipboard", "-o"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
+        read(
+            Command::new("wl-paste").args(["--no-newline", "--type", mime]),
+            limit,
+        )
         .await
-    {
-        if out.status.success() {
-            return String::from_utf8(out.stdout).ok();
-        }
-    }
-    if let Ok(out) = Command::new("xsel")
-        .args(["--clipboard", "--output"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
+    } else {
+        read(
+            Command::new("xclip").args(["-selection", "clipboard", "-o", "-t", mime]),
+            limit,
+        )
         .await
-    {
-        if out.status.success() {
-            return String::from_utf8(out.stdout).ok();
-        }
     }
-    None
 }
 
-async fn read_wayland_clipboard_png() -> Option<Vec<u8>> {
-    if is_wayland() {
-        if let Ok(out) = Command::new("wl-paste")
-            .arg("--type")
-            .arg("image/png")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .await
-        {
-            if out.status.success() {
-                return Some(out.stdout);
-            }
-        }
-    }
-    if let Ok(out) = Command::new("xclip")
-        .args(["-selection", "clipboard", "-t", "image/png", "-o"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
+async fn read_text() -> Option<String> {
+    let bytes = if is_wayland() {
+        read_mime("text/plain", MAX_TEXT).await?
+    } else if let Some(bytes) = read(
+        Command::new("xclip").args(["-selection", "clipboard", "-o"]),
+        MAX_TEXT,
+    )
+    .await
     {
-        if out.status.success() {
-            return Some(out.stdout);
-        }
-    }
-    None
+        bytes
+    } else {
+        read(
+            Command::new("xsel").args(["--clipboard", "--output"]),
+            MAX_TEXT,
+        )
+        .await?
+    };
+    String::from_utf8(bytes).ok()
 }
 
 pub async fn notify_desktop(summary: &str, body: &str) {
@@ -425,4 +504,71 @@ pub async fn notify_desktop(summary: &str, body: &str) {
         .stderr(Stdio::null())
         .status()
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn no_sensitive_or_file_lists_and_rich_requires_opt_in() {
+        for kind in [
+            "x-kde-passwordManagerHint",
+            "x-special/gnome-copied-files",
+            "text/uri-list",
+        ] {
+            assert!(sensitive(&format!("text/plain\n{kind}\ntext/html")));
+        }
+        assert!(!sensitive("text/plain\ntext/html\nUTF8_STRING\n"));
+        let mut state = json!({"castScreenSettingMap":{"linux":{"peerClipboardOn":true}}});
+        assert!(!prefs(&state).rich);
+        state["castScreenSettingMap"]["linux"]["richClipboard"] = json!(true);
+        assert!(prefs(&state).rich);
+        state["castScreenSettingMap"]["linux"]["peerClipboardOn"] = json!(false);
+        assert!(!prefs(&state).enabled && !prefs(&state).rich);
+    }
+
+    #[test]
+    fn clipboard_hash_tracks_format_changes_and_suppresses_echoes() {
+        let mut state = Seen::default();
+        let a = digest("one", None);
+        let b = digest("one", Some("<b>one</b>"));
+        assert!(state.record(a));
+        assert!(!state.record(a));
+        assert!(state.record(b));
+        assert!(!state.record(b));
+        assert!(state.record(a));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated KWin session and synthetic clipboard"]
+    async fn wayland_rich_clipboard_fixture() {
+        assert_eq!(
+            std::env::var("OPPO_TEST_PRIVATE_WAYLAND").as_deref(),
+            Ok("yes")
+        );
+        assert_eq!(
+            std::env::var("WAYLAND_DISPLAY").as_deref(),
+            Ok("test-wayland")
+        );
+        assert!(std::env::var("XDG_RUNTIME_DIR")
+            .unwrap()
+            .contains("/fixture."));
+        let plain = "第一行\n样本 & 第二行";
+        let rich = "<p>第一行</p><b>样本 &amp; 第二行</b>";
+        assert!(clipboard_html::copy_multi(
+            plain.to_string(),
+            rich.to_string()
+        ));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let ClipboardItem::Rich(t, h) = read_current(true).await.expect("Wayland read") else {
+            panic!("HTML missing");
+        };
+        assert_eq!((t.as_str(), h.as_str()), (plain, rich));
+        assert!(matches!(read_current(false).await,Some(ClipboardItem::Text(s)) if s==plain));
+        assert!(write_clipboard_bytes(None, b"synthetic", true).await);
+        assert!(sensitive(&list_types().await.unwrap()));
+        assert!(read_current(true).await.is_none());
+    }
 }

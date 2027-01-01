@@ -32,6 +32,7 @@ mod scrcpy;
 mod usb_tun;
 mod usb;
 mod clipboard;
+mod clipboard_html;
 mod databus;
 mod notifications;
 mod oaf;
@@ -1706,7 +1707,7 @@ async fn serve_datatrans(
                         }
                     }
                     Some((epoch, generation, new_clip)) = clip_rx.recv() => {
-                        if clipboard::local_generation() != Some(generation) { continue; }
+                        if clipboard::local_generation() != Some(generation) || !clipboard::enabled() { continue; }
                         if connection.is_none() || peers.selected(&oshare_router.peer_device_id) != Some(epoch) { continue; }
                         if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
                             let now_ms = std::time::SystemTime::now()
@@ -1714,6 +1715,11 @@ async fn serve_datatrans(
                                 .map(|d| d.as_millis() as u64)
                                 .unwrap_or(1);
                             let (clip_msg, summary) = match new_clip {
+                                clipboard::ClipboardItem::Rich(text,html) => (
+                                    databus::DataBusMsg::build_clipboard_content(paths::device_id_bytes(), peer_id, &text,
+                                        clipboard::rich_enabled().then_some(html.as_str()), now_ms),
+                                    format!("formatted text ({} bytes)",text.len())
+                                ),
                                 clipboard::ClipboardItem::Text(text) => {
                                     (
                                         databus::DataBusMsg::build_clipboard_text(
@@ -2447,9 +2453,11 @@ async fn serve_datatrans(
                                                                                         }
                                                                                     }
                                                                                 }
-                                                                            } else if let Some(phone_clip) = databus::extract_phone_clipboard(&msg.payload_text()) {
+                                                                            } else if let Some(phone_clip) = databus::extract_phone_clipboard(&payload_str)
+                                                                                .filter(|_| Some(msg.local_src)==peer_dev_id) {
                                                                                 match phone_clip {
                                                                                     databus::PhoneClipboard::Text(t) => clip_bridge.set_text_from_phone(&t).await,
+                                                                                    databus::PhoneClipboard::Rich(t,html) => clip_bridge.set_rich_from_phone(&t,&html).await,
                                                                                     databus::PhoneClipboard::Image(png) => clip_bridge.set_image_from_phone(&png).await,
                                                                                 }
                                                                             } else if msg.payload_text().contains("MaterialFlow") {

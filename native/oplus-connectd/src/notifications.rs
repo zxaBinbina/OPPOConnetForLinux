@@ -99,6 +99,8 @@ pub fn private_topic(payload: &str) -> bool {
         "VerificationCode",
         "incallui_info",
         "incallui_reply",
+        "clipboard_data",
+        "MaterialFlow",
     ]
     .iter()
     .any(|key| payload.contains(key))

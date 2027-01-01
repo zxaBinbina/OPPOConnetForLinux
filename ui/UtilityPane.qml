@@ -35,12 +35,24 @@ Item {
             Layout.fillWidth: true; Layout.fillHeight: true
             visible: pane.page === "notifications"
         }
-        OText { text: "复制后即可在手机上粘贴"; visible: pane.page === "clipboard"; color: Theme.muted }
+        RowLayout {
+            Layout.fillWidth: true; visible: pane.page === "clipboard"
+            OText {
+                text: backend.clipboardOn ? "复制后即可在设备上粘贴" : "剪贴板同步已关闭，仅复制到本机"
+                Layout.fillWidth: true; color: Theme.muted
+            }
+            OText { text: "保留文字格式" }
+            OSwitch {
+                checked: backend.richClipboard; enabled: backend.clipboardOn
+                Accessible.name: "保留文字格式"; onClicked: backend.setRichClipboard(checked)
+            }
+        }
         ScrollView {
             visible: pane.page === "clipboard"
             Layout.fillHeight: true; Layout.fillWidth: true
             TextArea {
                 id: clipboardInput
+                textFormat: TextEdit.PlainText
                 placeholderText: "输入要复制的文字"; wrapMode: TextArea.Wrap; padding: 20
                 background: Rectangle { color: Theme.card; radius: 14 }
             }

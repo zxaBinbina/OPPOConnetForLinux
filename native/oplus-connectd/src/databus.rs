@@ -517,17 +517,15 @@ impl DataBusMsg {
         text: &str,
         seq: u64,
     ) -> Self {
-        let bean = serde_json::json!({
-            "crossdeviceClipboardVersion": "1200",
-            "source": "macos",
-            "data": {
-                "text": {
-                    "content": text,
-                    "encoding": "UTF-8"
-                }
-            }
-        })
-        .to_string();
+        Self::build_clipboard_content(local_dev_id,peer_dev_id,text,None,seq)
+    }
+
+    pub fn build_clipboard_content(local_dev_id:[u8;6],peer_dev_id:[u8;6],text:&str,html:Option<&str>,seq:u64)->Self {
+        let mut data=serde_json::json!({"text":{"content":text,"encoding":"UTF-8"}});
+        if let Some(value)=html {
+            data["htmlData"]=serde_json::json!({"content":value,"charset":"UTF-8","htmlVersion":"HTML5"});
+        }
+        let bean=serde_json::json!({"crossdeviceClipboardVersion":"1200","source":"macos","data":data}).to_string();
         Self::build_mac_topic_data(local_dev_id, peer_dev_id, "clipboard_data", &bean, seq)
     }
 
@@ -560,17 +558,22 @@ impl DataBusMsg {
     }
 }
 
-/// Incoming phone clipboard payload (plain text or PNG image).
+/// Incoming phone clipboard payload. Rich text includes a plain fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PhoneClipboard {
     Text(String),
+    Rich(String,String),
     Image(Vec<u8>),
 }
 
-/// Extract plain text or PNG image from an incoming `DbsMessage` JSON if it is a phone `clipboard_data` message.
+/// Extract supported clipboard formats from an authenticated phone or tablet.
 pub fn extract_phone_clipboard(dbs_json: &str) -> Option<PhoneClipboard> {
     use base64::Engine;
+    use crate::clipboard_html::{clean,same,valid_text};
+    if dbs_json.len()>7*1024*1024 || !dbs_json.contains("clipboard_data") {return None;}
     let root: serde_json::Value = serde_json::from_str(dbs_json).ok()?;
+    if root.pointer("/dbs_msg_topic/dbs_topic_name").and_then(|v|v.as_str())
+        .is_some_and(|topic| !matches!(topic,"Oplus_MacConnect"|"Oplus_PcConnect")) {return None;}
     if root.get("dbs_msg_type").and_then(|v| v.as_str()) != Some("msg_normal_topic_data") {
         return None;
     }
@@ -587,22 +590,26 @@ pub fn extract_phone_clipboard(dbs_json: &str) -> Option<PhoneClipboard> {
         serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
         obj => obj.clone(),
     };
-    if bean.get("source").and_then(|v| v.as_str()) == Some("macos") {
-        return None; // Ignore our own echo
-    }
+    if !matches!(bean["source"].as_str()?, "phone" | "pad") { return None; }
     let data = bean.get("data")?;
     if let Some(b64) = data.pointer("/image/base64").and_then(|v| v.as_str()) {
         let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&cleaned) {
-            if !bytes.is_empty() {
+            if crate::clipboard::valid_image(&bytes) {
                 return Some(PhoneClipboard::Image(bytes));
             }
         }
     }
-    data.get("text")?
-        .get("content")?
-        .as_str()
-        .map(|s| PhoneClipboard::Text(s.to_string()))
+    let text=data.pointer("/text/content").and_then(|v|v.as_str()).filter(|s|valid_text(s));
+    if matches!(bean["crossdeviceClipboardVersion"].as_str(),Some("1200")) ||
+        bean["crossdeviceClipboardVersion"].as_u64()==Some(1200) {
+        if let Some((html,plain))=data.pointer("/htmlData/content").and_then(|v|v.as_str()).and_then(clean) {
+            if text.is_none_or(|t|same(t,&plain)) {
+                return Some(PhoneClipboard::Rich(text.unwrap_or(&plain).to_owned(),html));
+            }
+        }
+    }
+    text.map(|s|PhoneClipboard::Text(s.to_owned()))
 }
 
 /// Parsed phone notification received over DataBus (`Oplus_HeySynergy_PcConnect_SyncNotification_Publisher` or `Oplus_MacConnect`).
@@ -799,6 +806,26 @@ mod tests {
         assert_eq!(msg.version, 7);
         assert_eq!(msg.des_list.len(), 1);
         assert!(msg.payload_text().contains("04810748FDFF"));
+    }
+
+    #[test]
+    fn phone_and_tablet_html_v1200_keep_matching_text_only() {
+        let pc=[1;6];let phone=[2;6];
+        let packet=DataBusMsg::build_clipboard_content(pc,phone,"test",Some("<b>test</b>"),12).payload_text();
+        assert!(packet.contains("HTML5"));
+        assert_eq!(extract_phone_clipboard(&packet),None);
+        for source in ["phone","pad"] {
+            let data=packet.replace("macos",source);
+            assert_eq!(extract_phone_clipboard(&data),Some(PhoneClipboard::Rich("test".into(),"<b>test</b>".into())));
+            let other=data.replace("<b>test</b>","<i>other</i>");
+            assert_eq!(extract_phone_clipboard(&other),Some(PhoneClipboard::Text("test".into())));
+            assert_eq!(extract_phone_clipboard(&data.replace("1200","1000")),Some(PhoneClipboard::Text("test".into())));
+        }
+        let html_only=serde_json::json!({"dbs_msg_type":"msg_normal_topic_data","dbs_msg_payload":{
+            "key":"clipboard_data","value":{"source":"phone","crossdeviceClipboardVersion":"1200",
+            "data":{"htmlData":{"content":"<b>Hello</b><img src='x'>"}}}}});
+        assert_eq!(extract_phone_clipboard(&html_only.to_string()),
+                   Some(PhoneClipboard::Rich("Hello".into(),"<b>Hello</b>".into())));
     }
 
     #[test]
