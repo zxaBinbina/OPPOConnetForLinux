@@ -21,6 +21,7 @@ mod cast_audio;
 mod cast_unlock;
 mod cast_webrtc;
 mod expand_cast;
+mod expand_control;
 mod expand_layout;
 mod key_mouse;
 mod remote_media;
@@ -888,6 +889,30 @@ async fn serve_datatrans(
                     }
                     _ = account_tick.tick() => {
                         oshare_router.expire_requests();
+                        if let Some(s) = expand_session.as_mut() {
+                            if peers.selected(&oshare_router.peer_device_id) != Some(s.launch.selection) {
+                                s.stop();
+                                expand_session = None;
+                            } else if s.changed() || s.finished() {
+                                let status = s.update();
+                                let done = s.finished();
+                                if let (Some(cipher), Some(id)) = (app_cipher.as_mut(), peer_dev_id) {
+                                    let seq = expand_control::sequence();
+                                    if done {
+                                        if expand_control::send(&mut stream, cipher, expand_control::close(id, seq)).await.is_err() {
+                                            return;
+                                        }
+                                    } else if status.phase == "streaming" {
+                                        let audio = expand_control::audio_mode(id, status.audio == "on", seq);
+                                        if expand_control::send(&mut stream, cipher, [audio]).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
+                                if done { expand_session = None; }
+                            }
+                        }
                         if audio_route.changed() || usb_casts.values().any(|s| s.finished()) {
                             usb_casts.retain(|_, s| !s.finished());
                             write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
@@ -958,7 +983,7 @@ async fn serve_datatrans(
                                 for (_, usrv) in usb_casts.drain() {
                                     usrv.stop();
                                 }
-                                if let Some(mut exp) = expand_session.take() {
+                                if let Some(exp) = expand_session.take() {
                                     exp.stop();
                                 }
                                 let _ = stream.shutdown().await;
@@ -1125,192 +1150,55 @@ async fn serve_datatrans(
                                 }
                             }
                             "expand" => {
-                                let mut toks = arg.split_whitespace();
-                                let sub = toks.next().unwrap_or("status");
+                                let (sub, body) = arg.split_once(' ').unwrap_or((arg, ""));
+                                let (Some(cipher), Some(peer_id), Ok(local)) =
+                                    (app_cipher.as_mut(), peer_dev_id, stream.local_addr()) else { continue; };
+                                let epoch = peers.selected(&oshare_router.peer_device_id);
+                                let seq = expand_control::sequence();
                                 match sub {
                                     "start" => {
-                                        if !cast_servers.is_empty() || !usb_casts.is_empty() || keyboard.as_ref().is_some_and(|s| s.running()) {
-                                            warn!("End phone casts before starting desktop sharing"); continue;
+                                        if !cast_servers.is_empty() || !usb_casts.is_empty() || expand_session.is_some()
+                                            || keyboard.as_ref().is_some_and(|s| s.running()) || oshare_router.usb.is_some() {
+                                            warn!("End existing casts and use a LAN connection for desktop sharing");
+                                            continue;
                                         }
-                                        let mode = toks
-                                            .next()
-                                            .and_then(|s| s.parse::<u8>().ok())
-                                            .filter(|m| *m == 1 || *m == 2)
-                                            .unwrap_or(2);
-                                        if let (Some(cipher), Some(peer_id)) =
-                                            (app_cipher.as_mut(), peer_dev_id)
-                                        {
-                                            if let Some(old) = expand_session.take() {
-                                                old.stop_and_wait().await;
-                                            }
-                                            let local_ip = stream
-                                                .local_addr()
-                                                .map(|a| a.ip().to_string())
-                                                .unwrap_or_else(|_| "192.168.1.138".to_string());
-                                            let peer_ip = peer.ip().to_string();
-                                            let pc_id = paths::device_id_bytes();
-                                            let remote_id_hex = hex::encode(peer_id).to_uppercase();
-                                            let (screen_w, screen_h) =
-                                                expand_layout::primary_size().await;
-                                            match expand_cast::ExpandCastSession::start(
-                                                local_ip.clone(),
-                                                peer_ip.clone(),
-                                                friendly_name.clone(),
-                                                "Phone".to_string(),
-                                                paths::device_id().to_string(),
-                                                remote_id_hex.clone(),
-                                                mode,
-                                            )
-                                            .await
-                                            {
-                                                Ok(sess) => {
-                                                    let now_ms = std::time::SystemTime::now()
-                                                        .duration_since(std::time::UNIX_EPOCH)
-                                                        .map(|d| d.as_millis() as u64)
-                                                        .unwrap_or(1);
-                                                    let sync = databus::DataBusMsg::build_topic_sync(
-                                                        pc_id,
-                                                        peer_id,
-                                                        &[
-                                                            "Oplus_MacConnect",
-                                                            "Oplus_PcConnect",
-                                                            "Oplus_Cast",
-                                                            "Oplus_ExpandCast",
-                                                            "Oplus_KeyMouseLink",
-                                                            "Oplus_HeySynergy_PCConnect_Relay",
-                                                            "Oplus_HeySynergy_ApplicationRelay_00",
-                                                            "MaterialFlowTopic",
-                                                            "Oplus_Wifi_NetShare",
-                                                            "DEVICEMGR_TOPIC",
-                                                            "Oplus_HeySynergy_PcConnect_SyncNotification",
-                                                            "Oplus_HeySynergy_PcConnect_SyncNotification_Publisher",
-                                                            "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber",
-                                                        ],
-                                                        now_ms,
-                                                    );
-                                                    let general = expand_cast::dbs_msg(
-                                                        pc_id,
-                                                        peer_id,
-                                                        "pc_general_track",
-                                                        serde_json::json!({
-                                                            "is_arm": 0,
-                                                            "gpu_vendor": "AMD",
-                                                            "extMode": mode,
-                                                            "version": "17.20.3"
-                                                        }),
-                                                        now_ms + 1,
-                                                    );
-                                                    let dev_info = expand_cast::dbs_msg(
-                                                        pc_id,
-                                                        peer_id,
-                                                        "pc_device_info",
-                                                        serde_json::json!({
-                                                            "audio_output": 0,
-                                                            "connection_type": 16,
-                                                            "local_device_id": paths::device_id(),
-                                                            "local_device_name": &friendly_name,
-                                                            "local_device_type": 1,
-                                                            "local_ip": &local_ip,
-                                                            "mode": mode,
-                                                            "remote_device_id": &remote_id_hex,
-                                                            "remote_device_ip": &peer_ip,
-                                                            "remote_device_name": "Phone",
-                                                            "remote_device_type": 10,
-                                                            "rotation_type": 0,
-                                                            "screen_height": screen_h,
-                                                            "screen_ratio": 0,
-                                                            "screen_setting": 0,
-                                                            "screen_width": screen_w,
-                                                            "version": "17.20.3"
-                                                        }),
-                                                        now_ms + 2,
-                                                    );
-                                                    for (lbl, m) in [
-                                                        ("topic_sync", sync),
-                                                        ("pc_general_track", general),
-                                                        ("pc_device_info", dev_info),
-                                                    ] {
-                                                        if let Ok(enc) = cipher.encrypt_frame(&m.encode()) {
-                                                            let frame = oaf::frame_tl_data(
-                                                                oaf::session_id::DATABUS_8,
-                                                                &enc,
-                                                            );
-                                                            let _ = stream.write_all(&frame).await;
-                                                            info!(
-                                                                "  <- TX Oplus_ExpandCast `{lbl}` (mode={mode}, {}B)",
-                                                                frame.len()
-                                                            );
-                                                        }
-                                                    }
-                                                    info!(
-                                                        "ExpandCast started (mode={mode}, ODMF port {})",
-                                                        expand_cast::EXPAND_CAST_PORT
-                                                    );
-                                                    expand_session = Some(sess);
-                                                    write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
+                                        let Some(opts) = expand_control::Launch::parse(body, peer_id, epoch) else { continue; };
+                                        let size = expand_layout::primary_size().await;
+                                        let info = opts.offer(local.ip(), peer.ip(), &friendly_name, &mobile, size);
+                                        match expand_cast::ExpandCastSession::start(local.ip(), peer.ip(), opts).await {
+                                            Ok(session) => {
+                                                if peers.selected(&oshare_router.peer_device_id) != epoch { continue; }
+                                                let sync = databus::DataBusMsg::build_topic_sync(
+                                                    paths::device_id_bytes(), peer_id, DESKTOP_TOPICS, seq);
+                                                let offer = expand_control::message(peer_id, "pc_device_info", info, seq + 1);
+                                                if expand_control::send(&mut stream, cipher, [sync, offer]).await.is_err() {
+                                                    return;
                                                 }
-                                                Err(e) => {
-                                                    warn!("Failed to start ExpandCast: {e}");
-                                                }
+                                                expand_session = Some(session);
+                                                write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                                             }
-                                        } else {
-                                            warn!("DataBus not ready yet — wait for phone connection");
+                                            Err(_) => warn!("Desktop sharing listener unavailable"),
                                         }
                                     }
                                     "stop" => {
-                                        if let Some(sess) = expand_session.take() {
-                                            let mode = sess.mode();
-                                            sess.stop_and_wait().await;
-                                            if let (Some(cipher), Some(peer_id)) =
-                                                (app_cipher.as_mut(), peer_dev_id)
-                                            {
-                                                let pc_id = paths::device_id_bytes();
-                                                let now_ms = std::time::SystemTime::now()
-                                                    .duration_since(std::time::UNIX_EPOCH)
-                                                    .map(|d| d.as_millis() as u64)
-                                                    .unwrap_or(1);
-                                                let close_official = expand_cast::dbs_msg(
-                                                    pc_id,
-                                                    peer_id,
-                                                    "pc_close_extend_window",
-                                                    serde_json::json!({"close": true}),
-                                                    now_ms,
-                                                );
-                                                let close_legacy = expand_cast::dbs_msg(
-                                                    pc_id,
-                                                    peer_id,
-                                                    "close_extend_window",
-                                                    serde_json::json!({}),
-                                                    now_ms + 1,
-                                                );
-                                                for (lbl, msg) in [
-                                                    ("pc_close_extend_window", close_official),
-                                                    ("close_extend_window", close_legacy),
-                                                ] {
-                                                    if let Ok(enc) = cipher.encrypt_frame(&msg.encode()) {
-                                                        let frame = oaf::frame_tl_data(
-                                                            oaf::session_id::DATABUS_8,
-                                                            &enc,
-                                                        );
-                                                        let _ = stream.write_all(&frame).await;
-                                                        info!(
-                                                            "  <- TX Oplus_ExpandCast `{lbl}` (mode={mode}, {}B)",
-                                                            frame.len()
-                                                        );
-                                                    }
-                                                }
+                                        if expand_session.as_ref().is_some_and(|s| !body.is_empty() && s.launch.instance != body) {
+                                            continue;
+                                        }
+                                        if let Some(session) = expand_session.take() {
+                                            session.stop_and_wait().await;
+                                            if expand_control::send(&mut stream, cipher, expand_control::close(peer_id, seq)).await.is_err() {
+                                                return;
                                             }
                                             write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
-                                        } else {
-                                            info!("No active ExpandCast session");
                                         }
                                     }
-                                    "status" => {
-                                        info!("ExpandCast active={}", expand_session.is_some());
+                                    "audio" => {
+                                        let Some((instance, value @ ("on" | "off"))) = body.split_once(' ') else { continue; };
+                                        if let Some(s) = expand_session.as_ref().filter(|s| Some(s.launch.selection) == epoch) {
+                                            s.set_audio(instance, value == "on");
+                                        }
                                     }
-                                    _ => {
-                                        info!("Usage: expand start [1|2] | expand stop | expand status");
-                                    }
+                                    _ => info!("Desktop sharing active={}", expand_session.is_some()),
                                 }
                             }
                             "audio" => {
@@ -2343,21 +2231,7 @@ async fn serve_datatrans(
                                                                                 let sync = databus::DataBusMsg::build_topic_sync(
                                                                                     pc_id,
                                                                                     msg.local_src,
-                                                                                    &[
-                                                                                        "Oplus_MacConnect",
-                                                                                        "Oplus_PcConnect",
-                                                                                        "Oplus_Cast",
-                                                                                        "Oplus_ExpandCast",
-                                                                                        "Oplus_KeyMouseLink",
-                                                                                        "Oplus_HeySynergy_PCConnect_Relay",
-                                                                                        "Oplus_HeySynergy_ApplicationRelay_00",
-                                                                                        "MaterialFlowTopic",
-                                                                                        "Oplus_Wifi_NetShare",
-                                                                                        "DEVICEMGR_TOPIC",
-                                                                                        "Oplus_HeySynergy_PcConnect_SyncNotification",
-                                                                                        "Oplus_HeySynergy_PcConnect_SyncNotification_Publisher",
-                                                                                        "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber",
-                                                                                    ],
+                                                                                    DESKTOP_TOPICS,
                                                                                     now_ms + 1,
                                                                                 );
                                                                                 if let Ok(enc) = cipher.encrypt_frame(&sync.encode()) {
@@ -2381,21 +2255,7 @@ async fn serve_datatrans(
                                                                                 let sync = databus::DataBusMsg::build_topic_sync(
                                                                                     pc_id,
                                                                                     msg.local_src,
-                                                                                    &[
-                                                                                        "Oplus_MacConnect",
-                                                                                        "Oplus_PcConnect",
-                                                                                        "Oplus_Cast",
-                                                                                        "Oplus_ExpandCast",
-                                                                                        "Oplus_KeyMouseLink",
-                                                                                        "Oplus_HeySynergy_PCConnect_Relay",
-                                                                                        "Oplus_HeySynergy_ApplicationRelay_00",
-                                                                                        "MaterialFlowTopic",
-                                                                                        "Oplus_Wifi_NetShare",
-                                                                                        "DEVICEMGR_TOPIC",
-                                                                                        "Oplus_HeySynergy_PcConnect_SyncNotification",
-                                                                                        "Oplus_HeySynergy_PcConnect_SyncNotification_Publisher",
-                                                                                        "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber",
-                                                                                    ],
+                                                                                    DESKTOP_TOPICS,
                                                                                     now_ms,
                                                                                 );
                                                                                 if let Ok(enc) = cipher.encrypt_frame(&sync.encode()) {
@@ -2544,92 +2404,18 @@ async fn serve_datatrans(
                                                                                     let _ = stream.write_all(&frame).await;
                                                                                     info!("  <- TX Oplus_Cast `accept_pc_control` ack ({}B)", frame.len());
                                                                                 }
-                                                                            } else if msg.payload_text().contains("Oplus_ExpandCast") {
-                                                                                let pt_txt = msg.payload_text();
-                                                                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pt_txt) {
-                                                                                    if let Some(p_str) = v.get("dbs_msg_payload").and_then(|x| x.as_str()) {
-                                                                                        if let Ok(kv) = serde_json::from_str::<serde_json::Value>(p_str) {
-                                                                                            if kv.get("key").and_then(|x| x.as_str()) == Some("ex_ability_sync") {
-                                                                                                if let Some(val_str) = kv.get("value").and_then(|x| x.as_str()) {
-                                                                                                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(val_str) {
-                                                                                                        let cmd = val.get("msg_cmd").and_then(|x| x.as_str()).unwrap_or("");
-                                                                                                        info!("  -> ExpandCast RX msg_cmd={cmd}: {val}");
-                                                                                                        if cmd == "close_extend_window" || cmd == "onExStopped" {
-                                                                                                            if let Some(mut sess) = expand_session.take() {
-                                                                                                                sess.stop();
-                                                                                                                info!("  ExpandCast stopped by phone ({cmd})");
-                                                                                                            }
-                                                                                                        }
-                                                                                                        if cmd == "android_device_info" {
-                                                                                                            if let Some(body_str) = val.get("msg_body").and_then(|x| x.as_str()) {
-                                                                                                                if let Ok(body) = serde_json::from_str::<serde_json::Value>(body_str) {
-                                                                                                                    let w = body.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                                                                                                                    let h = body.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                                                                                                                    if let Some(sess) = expand_session.as_ref() {
-                                                                                                                        if w > 0 && h > 0 {
-                                                                                                                            sess.set_peer_size(w, h);
-                                                                                                                        }
-                                                                                                                        let pc_id = paths::device_id_bytes();
-                                                                                                                        let now_ms = std::time::SystemTime::now()
-                                                                                                                            .duration_since(std::time::UNIX_EPOCH)
-                                                                                                                            .map(|d| d.as_millis() as u64)
-                                                                                                                            .unwrap_or(1);
-                                                                                                                        let auth_json = sess.auth.to_json_string();
-                                                                                                                        let mode = sess.mode();
-                                                                                                                        let auth_ready = expand_cast::dbs_msg(
-                                                                                                                            pc_id,
-                                                                                                                            msg.local_src,
-                                                                                                                            "pc_auth_ready",
-                                                                                                                            serde_json::json!({
-                                                                                                                                "auth_data": auth_json,
-                                                                                                                                "auth_ready": true,
-                                                                                                                            }),
-                                                                                                                            now_ms,
-                                                                                                                        );
-                                                                                                                        let track = expand_cast::dbs_msg(
-                                                                                                                            pc_id,
-                                                                                                                            msg.local_src,
-                                                                                                                            "pc_general_track",
-                                                                                                                            serde_json::json!({
-                                                                                                                                "CaptureChannelInitFail": 0,
-                                                                                                                                "DualGpuMismatch": 0,
-                                                                                                                                "extMode": mode,
-                                                                                                                                "version": "17.20.3"
-                                                                                                                            }),
-                                                                                                                            now_ms + 1,
-                                                                                                                        );
-                                                                                                                        let audio_mode = expand_cast::dbs_msg(
-                                                                                                                            pc_id,
-                                                                                                                            msg.local_src,
-                                                                                                                            "pc_audio_mode",
-                                                                                                                            serde_json::json!("audio_output_pc"),
-                                                                                                                            now_ms + 2,
-                                                                                                                        );
-                                                                                                                        for (lbl, m) in [
-                                                                                                                            ("pc_auth_ready", auth_ready),
-                                                                                                                            ("pc_general_track", track),
-                                                                                                                            ("pc_audio_mode", audio_mode),
-                                                                                                                        ] {
-                                                                                                                            if let Ok(enc) = cipher.encrypt_frame(&m.encode()) {
-                                                                                                                                let frame = oaf::frame_tl_data(
-                                                                                                                                    oaf::session_id::DATABUS_8,
-                                                                                                                                    &enc,
-                                                                                                                                );
-                                                                                                                                let _ = stream.write_all(&frame).await;
-                                                                                                                                info!(
-                                                                                                                                    "  <- TX Oplus_ExpandCast `{lbl}` ({}B)",
-                                                                                                                                    frame.len()
-                                                                                                                                );
-                                                                                                                            }
-                                                                                                                        }
-                                                                                                                    }
-                                                                                                                }
-                                                                                                            }
-                                                                                                        }
-                                                                                                    }
-                                                                                                }
+                                                                            } else if payload_str.contains("Oplus_ExpandCast") {
+                                                                                if let Some(session) = expand_session.as_ref() {
+                                                                                    let epoch = peers.selected(&oshare_router.peer_device_id);
+                                                                                    match expand_control::response(&payload_str, msg.local_src, &session.launch, epoch) {
+                                                                                        Some(expand_control::Response::Stop) => session.stop(),
+                                                                                        Some(expand_control::Response::Device(w, h)) => {
+                                                                                            let replies = session.device_info(msg.local_src, (w, h));
+                                                                                            if expand_control::send(&mut stream, cipher, replies).await.is_err() {
+                                                                                                return;
                                                                                             }
                                                                                         }
+                                                                                        None => {}
                                                                                     }
                                                                                 }
                                                                             } else if payload_str.contains("close_all_window") || payload_str.contains("cast_disconnect")
@@ -3478,6 +3264,22 @@ fn refresh_qr_account_digest(base_url: &str) {
     }
 }
 
+const DESKTOP_TOPICS: &[&str] = &[
+    "Oplus_MacConnect",
+    "Oplus_PcConnect",
+    "Oplus_Cast",
+    "Oplus_ExpandCast",
+    "Oplus_KeyMouseLink",
+    "Oplus_HeySynergy_PCConnect_Relay",
+    "Oplus_HeySynergy_ApplicationRelay_00",
+    "MaterialFlowTopic",
+    "Oplus_Wifi_NetShare",
+    "DEVICEMGR_TOPIC",
+    "Oplus_HeySynergy_PcConnect_SyncNotification",
+    "Oplus_HeySynergy_PcConnect_SyncNotification_Publisher",
+    "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber",
+];
+
 fn write_screen_state(
     cast_servers: &std::collections::HashMap<u32, cast::OdmfSignalingServer>,
     usb_casts: &std::collections::HashMap<u32, usb_cast::UsbCastSession>,
@@ -3497,7 +3299,8 @@ fn write_screen_state(
         "cast_cids": cast_cids,
         "windows": cast_servers.values().map(|s| &s.launch)
             .chain(usb_casts.values().map(|s| &s.launch)).collect::<Vec<_>>(),
-        "expand_active": expand_session.is_some(),
+        "expand_active": expand_session.as_ref().is_some_and(|s| !s.finished()),
+        "expand": expand_session.as_ref().map(|s| s.status()),
         "expand_mode": expand_session.as_ref().map(|s| s.mode()).unwrap_or(0),
         "video_socket": cast_webrtc::video_stream_sock(0),
     });

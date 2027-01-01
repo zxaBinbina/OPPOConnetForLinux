@@ -2,19 +2,14 @@
 //! Mirrors the official ExpandCast tablet/pad protocol used by ColorOS O+ Connect.
 
 use anyhow::{anyhow, Context, Result};
-use bytes::BytesMut;
 use futures_util::StreamExt;
-use gstreamer as gst;
-use gstreamer::prelude::*;
-use gstreamer_app as gst_app;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::os::fd::{AsRawFd, OwnedFd};
-use zbus::zvariant::{
-    OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Value as ZValue,
+use std::os::fd::OwnedFd;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,140 +25,164 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp::packet::Packet;
 use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
 use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::track::track_local::TrackLocalWriter;
-use webrtc::util::Unmarshal;
+use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Value as ZValue};
 
-use crate::{cast, expand_layout};
 use crate::databus::DataBusMsg;
+use crate::{cast, expand_layout};
 
 pub const EXPAND_CAST_PORT: u16 = 7239;
 
-#[derive(Clone)]
-struct ExpandConfig {
-    local_ip: String,
-    peer_ip: String,
-    local_name: String,
-    peer_name: String,
-    local_device_id: String,
-    remote_device_id: String,
-    mode: u8,
-}
+use crate::expand_control::{self, Launch, Status};
+use std::net::IpAddr;
+use tokio::time::timeout;
 
 pub struct ExpandCastSession {
-    pub auth: cast::OdmfAuthInfo,
-    pub config: ExpandConfig,
+    auth: cast::OdmfAuthInfo,
+    pub launch: Launch,
     stop_tx: watch::Sender<bool>,
     peer_size_tx: watch::Sender<Option<(u32, u32)>>,
+    audio_tx: watch::Sender<bool>,
+    status_rx: watch::Receiver<Status>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for ExpandCastSession {
     fn drop(&mut self) {
-        let _ = self.stop_tx.send(true);
-        let _ = std::fs::write("/tmp/oplus-connect-expand.flag", "0");
+        self.stop();
     }
 }
 
+struct SessionMedia {
+    launch: Launch,
+    peer_size: watch::Receiver<Option<(u32, u32)>>,
+    audio: watch::Receiver<bool>,
+    status: watch::Sender<Status>,
+}
+
+impl SessionMedia {
+    fn phase(&self, phase: &'static str) {
+        self.status.send_modify(|s| s.phase = phase);
+    }
+}
+
+async fn cancelled(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
+}
+
 impl ExpandCastSession {
-    pub async fn start(
-        local_ip: String,
-        peer_ip: String,
-        local_name: String,
-        peer_name: String,
-        local_device_id: String,
-        remote_device_id: String,
-        mode: u8,
-    ) -> Result<Self> {
-        let listener = TcpListener::bind(("0.0.0.0", EXPAND_CAST_PORT))
+    pub async fn start(local: IpAddr, peer: IpAddr, launch: Launch) -> Result<Self> {
+        anyhow::ensure!(
+            !local.is_unspecified()
+                && !local.is_loopback()
+                && !peer.is_loopback()
+                && !peer.is_unspecified()
+                && local.is_ipv4() == peer.is_ipv4(),
+            "desktop sharing needs an active network"
+        );
+        let listener = TcpListener::bind((local, EXPAND_CAST_PORT))
             .await
-            .with_context(|| format!("bind ExpandCast ODMF port {EXPAND_CAST_PORT}"))?;
+            .context("bind desktop sharing listener")?;
         let auth = cast::OdmfAuthInfo::generate();
         let (stop_tx, stop_rx) = watch::channel(false);
-        let (peer_size_tx, peer_size_rx) = watch::channel(None);
-        let config = ExpandConfig {
-            local_ip,
-            peer_ip,
-            local_name,
-            peer_name,
-            local_device_id,
-            remote_device_id,
-            mode,
+        let (peer_size_tx, peer_size) = watch::channel(None);
+        let (audio_tx, audio) = watch::channel(launch.audio);
+        let (status, status_rx) = watch::channel(Status::new(launch.audio));
+        let media = SessionMedia {
+            launch: launch.clone(),
+            peer_size,
+            audio,
+            status: status.clone(),
         };
         let auth_task = auth.clone();
-        let config_task = config.clone();
         let task = tokio::spawn(async move {
-            if let Err(e) = run_server(listener, auth_task, config_task, peer_size_rx, stop_rx).await {
-                warn!("ExpandCast ODMF server ended: {e}");
+            let result = run_server(listener, peer, auth_task, media, stop_rx).await;
+            status.send_modify(|s| {
+                if !s.failed() {
+                    s.phase = if result.is_err() && s.phase != "streaming" {
+                        "connect_failed"
+                    } else {
+                        "stopped"
+                    };
+                }
+                s.audio = "off";
+            });
+            if result.is_err() {
+                warn!("Desktop sharing transport ended");
             }
         });
-        let _ = std::fs::write("/tmp/oplus-connect-expand.flag", "1");
-        info!("ExpandCast ODMF server listening on 0.0.0.0:{EXPAND_CAST_PORT} (mode={mode})");
         Ok(Self {
             auth,
-            config,
+            launch,
             stop_tx,
             peer_size_tx,
+            audio_tx,
+            status_rx,
             task,
         })
     }
 
     pub fn mode(&self) -> u8 {
-        self.config.mode
+        self.launch.mode
+    }
+    pub fn finished(&self) -> bool {
+        self.task.is_finished()
+    }
+    pub fn changed(&mut self) -> bool {
+        self.status_rx.has_changed().unwrap_or(true)
+    }
+    pub fn status(&self) -> Value {
+        json!({"instance":self.launch.instance,"device":self.launch.device,"selection":self.launch.selection,
+            "mode":self.mode(),"fps":self.launch.fps,"control":self.launch.control,
+            "portrait":self.launch.portrait,"primary":self.launch.primary,
+            "status":*self.status_rx.borrow()})
+    }
+    pub fn update(&mut self) -> Status {
+        *self.status_rx.borrow_and_update()
     }
 
-    pub fn set_peer_size(&self, width: u32, height: u32) {
-        let _ = self.peer_size_tx.send(Some((width, height)));
-        info!("ExpandCast phone resolution -> {width}x{height}");
+    // The phone can report its size again following a display change. Sending
+    // pc_auth_ready a second time would create an additional client.
+    pub fn device_info(&self, peer: [u8; 6], size: (u32, u32)) -> Vec<DataBusMsg> {
+        if self.finished() || self.peer_size_tx.send_replace(Some(size)).is_some() {
+            return Vec::new();
+        }
+        let seq = now_ms() as u64;
+        vec![
+            expand_control::message(
+                peer,
+                "pc_auth_ready",
+                json!({
+                    "auth_data":self.auth.to_json_string(),"auth_ready":true
+                }),
+                seq,
+            ),
+            expand_control::audio_mode(peer, *self.audio_tx.borrow(), seq + 1),
+        ]
     }
 
-    pub fn stop(&mut self) {
+    pub fn set_audio(&self, instance: &str, on: bool) -> bool {
+        instance == self.launch.instance && !self.finished() && self.audio_tx.send(on).is_ok()
+    }
+    pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
-        let _ = std::fs::write("/tmp/oplus-connect-expand.flag", "0");
     }
-
     pub async fn stop_and_wait(mut self) {
         self.stop();
-        let _ = tokio::time::timeout(Duration::from_millis(1200), &mut self.task).await;
+        // Release the shared port promptly. In-flight Portal cleanup can
+        // finish in the task if the compositor takes longer to respond.
+        let _ = timeout(Duration::from_millis(1600), &mut self.task).await;
     }
-}
-
-pub fn dbs_msg(
-    local_dev_id: [u8; 6],
-    peer_dev_id: [u8; 6],
-    msg_cmd: &str,
-    body: Value,
-    seq: u64,
-) -> DataBusMsg {
-    let msg_body = if let Some(s) = body.as_str() {
-        s.to_string()
-    } else {
-        body.to_string()
-    };
-    let msg = json!({
-        "client_id": -1,
-        "msg_cmd": msg_cmd,
-        "msg_body": msg_body,
-        "msg_type": 0,
-        "msg_value": 0,
-    });
-    DataBusMsg::build_topic_data(
-        local_dev_id,
-        peer_dev_id,
-        "Oplus_ExpandCast",
-        "ex_ability_sync",
-        &msg.to_string(),
-        seq,
-    )
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, payload: &[u8]) -> Result<()> {
-    let len = u16::try_from(payload.len()).map_err(|_| anyhow!("ODMF frame too large: {}", payload.len()))?;
+    let len = u16::try_from(payload.len())
+        .map_err(|_| anyhow!("ODMF frame too large: {}", payload.len()))?;
     w.write_all(&len.to_be_bytes()).await?;
     w.write_all(payload).await?;
     w.flush().await?;
@@ -188,37 +207,35 @@ fn now_ms() -> i64 {
 
 async fn run_server(
     listener: TcpListener,
+    peer: IpAddr,
     auth: cast::OdmfAuthInfo,
-    config: ExpandConfig,
-    peer_size_rx: watch::Receiver<Option<(u32, u32)>>,
-    mut stop_rx: watch::Receiver<bool>,
+    media: SessionMedia,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    loop {
-        tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() { break; }
-            }
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
-                info!("ExpandCast ODMF connection from {peer}");
-                if let Err(e) = handle_connection(stream, peer, auth.clone(), config.clone(), peer_size_rx.clone(), stop_rx.clone()).await {
-                    warn!("ExpandCast ODMF connection {peer} ended: {e}");
-                }
-                if *stop_rx.borrow() { break; }
+    let accept = async {
+        loop {
+            let (socket, from) = listener.accept().await?;
+            if from.ip() == peer {
+                return Ok::<_, std::io::Error>(socket);
             }
         }
+    };
+    let mut socket = tokio::select! {
+        biased;
+        _=cancelled(&mut stop)=>return Ok(()),
+        stream=timeout(Duration::from_secs(60),accept)=>stream??,
+    };
+    drop(listener);
+    media.phase("authenticating");
+    tokio::select! {
+        biased;
+        _=cancelled(&mut stop)=>return Ok(()),
+        result=timeout(Duration::from_secs(12),authenticate(&mut socket,&auth))=>result??,
     }
-    Ok(())
+    handle_connection(socket, auth, media, stop).await
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
-    peer: std::net::SocketAddr,
-    auth: cast::OdmfAuthInfo,
-    config: ExpandConfig,
-    peer_size_rx: watch::Receiver<Option<(u32, u32)>>,
-    mut stop_rx: watch::Receiver<bool>,
-) -> Result<()> {
+async fn authenticate(mut stream: &mut TcpStream, auth: &cast::OdmfAuthInfo) -> Result<()> {
     let _ = stream.set_nodelay(true);
     let local_bus_id = format!("11{}", cast::random_num_string(6));
 
@@ -230,37 +247,46 @@ async fn handle_connection(
     })
     .to_string();
     write_frame(&mut stream, auth_req.as_bytes()).await?;
-    info!("  <- ExpandCast TX OdmfAuthRequest to {peer}");
 
     let raw = read_frame(&mut stream).await?;
     let v: Value = serde_json::from_slice(&raw).context("parse OdmfAuthResponse")?;
     if v.get("cmd").and_then(|c| c.as_str()) != Some("OdmfAuthResponse") {
-        return Err(anyhow!("expected OdmfAuthResponse, got {v}"));
+        return Err(anyhow!("expected OdmfAuthResponse"));
     }
     let auth_val = match v.get("auth_info") {
         Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
         Some(obj @ Value::Object(_)) => obj.clone(),
         _ => Value::Null,
     };
-    let pub_k = auth_val.get("public_key").and_then(|x| x.as_str()).unwrap_or("");
-    let cipher = auth_val.get("encrypt_cipher").and_then(|x| x.as_str()).unwrap_or("");
+    let pub_k = auth_val
+        .get("public_key")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let cipher = auth_val
+        .get("encrypt_cipher")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
     let iv = auth_val.get("iv").and_then(|x| x.as_str()).unwrap_or("");
     let ts = auth_val
         .get("timestamp")
-        .and_then(|x| x.as_str().map(String::from).or_else(|| x.as_i64().map(|n| n.to_string())))
+        .and_then(|x| {
+            x.as_str()
+                .map(String::from)
+                .or_else(|| x.as_i64().map(|n| n.to_string()))
+        })
         .unwrap_or_default();
     let shared_key = auth
         .verify_client_identity(pub_k, cipher, iv, &ts)
         .context("ExpandCast VerifyClientIdentity")?;
     let ok_json = auth.build_auth_success_json(&shared_key)?;
     write_frame(&mut stream, ok_json.as_bytes()).await?;
-    info!("  *** ExpandCast ODMF AUTH VERIFIED *** phone={peer}");
 
     // 2. Wait for PairRequest (encrypted), answering pings meanwhile.
     loop {
         let raw = read_frame(&mut stream).await?;
         let text = if raw.first() == Some(&0x01) {
-            String::from_utf8_lossy(&cast::decrypt_signaling_payload(&auth.odmf_key, &raw)?).to_string()
+            String::from_utf8_lossy(&cast::decrypt_signaling_payload(&auth.odmf_key, &raw)?)
+                .to_string()
         } else {
             String::from_utf8_lossy(&raw).to_string()
         };
@@ -284,159 +310,109 @@ async fn handle_connection(
                 })
                 .to_string();
                 write_frame(&mut stream, pair_ok.as_bytes()).await?;
-                info!("  <- ExpandCast TX PairSuccess to {peer}");
+
                 break;
             }
-            other => info!("  ExpandCast pre-pair RX cmd={other:?}: {text}"),
+            _ => {}
         }
     }
 
-    // 3. Split stream, start frame reader task.
-    let (mut rd, mut wr) = stream.into_split();
-    // Reader channel: get frame bytes as Vec<u8>, then let main loop handle.
-    // Writer is only used by main loop, so select cancellation cannot corrupt frames.
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<Vec<u8>>>(32);
-    let reader_task = tokio::spawn(async move {
+    Ok(())
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    auth: cast::OdmfAuthInfo,
+    media: SessionMedia,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let local = stream.local_addr()?.ip();
+    let (rd, mut wr) = stream.into_split();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(32);
+    let (touch_tx, touch_rx) = mpsc::channel(64);
+    let (state_tx, mut state) = watch::channel(RTCPeerConnectionState::New);
+    let (media_stop, media_rx) = watch::channel(false);
+    media.phase("negotiating");
+    let source = SourceMedia::start(local, out_tx.clone(), touch_tx, state_tx).await?;
+    let capture_state = state.clone();
+
+    // Keep the reader pinned across outgoing ICE candidates. A cancelled
+    // read_exact would otherwise discard a partial frame.
+    let reader = async {
+        let mut rd = rd;
         loop {
-            match read_frame(&mut rd).await {
-                Ok(f) => {
-                    if frame_tx.send(Ok(f)).await.is_err() {
-                        break;
-                    }
+            let raw = read_frame(&mut rd).await?;
+            let plain = if raw.first() == Some(&1) {
+                cast::decrypt_signaling_payload(&auth.odmf_key, &raw)?
+            } else {
+                raw
+            };
+            let Ok(message) = serde_json::from_slice::<Value>(&plain) else {
+                continue;
+            };
+            match message["cmd"].as_str() {
+                Some("ping") => out_tx.send(String::new()).await?,
+                Some("send") => source.handle_signaling_msg(&message["msg"]).await?,
+                Some("customBroadcast") if message.to_string().contains("REMOTE_DISCONNECT") => {
+                    break
                 }
-                Err(e) => {
-                    let _ = frame_tx.send(Err(e)).await;
-                    break;
-                }
+                Some("bye") => break,
+                _ => {}
             }
         }
-    });
-
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(String, String, bool)>();
-    let (touch_tx, touch_rx) = mpsc::channel::<TouchEvent>(256);
-    let (media_stop_tx, media_stop_rx) = watch::channel(false);
-    let media_stop_flag = Arc::new(AtomicBool::new(false));
-
-    // 4. Build WebRTC source (offerer): H.264 PT 100 sendonly + OdmfDataChannel.
-    let source = match SourceMedia::start(
-        out_tx.clone(),
-        touch_tx,
-        Arc::clone(&media_stop_flag),
-        media_stop_rx.clone(),
-    )
-    .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            warn!("ExpandCast failed to start WebRTC source: {e}");
-            reader_task.abort();
-            return Err(e);
+        Ok::<_, anyhow::Error>(())
+    };
+    let writer = async {
+        while let Some(text) = out_rx.recv().await {
+            let bytes = if text.is_empty() {
+                br#"{"cmd":"pong"}"#.to_vec()
+            } else {
+                cast::encrypt_signaling_payload(&auth.odmf_key, text.as_bytes())?
+            };
+            timeout(Duration::from_secs(4), write_frame(&mut wr, &bytes)).await??;
+        }
+        Ok(())
+    };
+    let transport = async {
+        tokio::select! {
+            r=reader=>r,
+            r=writer=>r,
+            _=cancelled(&mut stop)=>Ok(()),
+            _=state.wait_for(|s| matches!(s,RTCPeerConnectionState::Disconnected|RTCPeerConnectionState::Failed|RTCPeerConnectionState::Closed))=>Err(anyhow!("WebRTC disconnected")),
         }
     };
-    info!("  <- ExpandCast source WebRTC offer queued to {peer}");
-
-    let mut media_task = tokio::spawn(run_media(
-        source.track.clone(),
-        source.audio_track.clone(),
-        touch_rx,
-        peer_size_rx,
-        config.clone(),
-        media_stop_flag.clone(),
-        media_stop_rx,
-    ));
-
-    let mut closed = false;
-    while !closed {
-        tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() { break; }
-            }
-            maybe = frame_rx.recv() => {
-                let Some(frame_res) = maybe else { break; };
-                let raw = match frame_res {
-                    Ok(r) => r,
-                    Err(_) => break,
-                };
-                if raw.is_empty() { continue; }
-                let (was_enc, text) = if raw[0] == 0x01 {
-                    let pt = cast::decrypt_signaling_payload(&auth.odmf_key, &raw)?;
-                    (true, String::from_utf8_lossy(&pt).to_string())
-                } else {
-                    (false, String::from_utf8_lossy(&raw).to_string())
-                };
-                let v: Value = match serde_json::from_str(&text) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        warn!("ExpandCast RX non-JSON (enc={was_enc}): {e} {text}");
-                        continue;
-                    }
-                };
-                let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
-                match cmd {
-                    "ping" => write_frame(&mut wr, br#"{"cmd":"pong"}"#).await?,
-                    "send" => {
-                        let inner = v.get("msg").cloned().unwrap_or(Value::Null);
-                        if let Err(e) = source.handle_signaling_msg(&inner).await {
-                            warn!("ExpandCast handle_signaling_msg error: {e}");
-                        }
-                    }
-                    "customBroadcast" => {
-                        let s = v.to_string();
-                        if s.contains("REMOTE_DISCONNECT") {
-                            info!("ExpandCast phone sent REMOTE_DISCONNECT");
-                            closed = true;
-                        } else {
-                            info!("ExpandCast customBroadcast: {s}");
-                        }
-                    }
-                    "bye" => {
-                        info!("ExpandCast phone sent bye");
-                        closed = true;
-                    }
-                    other => info!("ExpandCast RX unhandled cmd={other:?}: {text}"),
-                }
-            }
-            maybe_out = out_rx.recv() => {
-                if let Some((_cmd, json_str, encrypt)) = maybe_out {
-                    let wire = if encrypt {
-                        cast::encrypt_signaling_payload(&auth.odmf_key, json_str.as_bytes())?
-                    } else {
-                        json_str.as_bytes().to_vec()
-                    };
-                    write_frame(&mut wr, &wire).await?;
-                }
-            }
-        }
+    let capture = run_media(&source, touch_rx, media, capture_state, media_rx);
+    tokio::pin!(capture);
+    let outcome = tokio::select! {
+        res=transport=>{
+            let _=media_stop.send(true);
+            let _=(&mut capture).await;
+            res
+        },
+        result=&mut capture=>result,
+    };
+    if let Ok(wire) = cast::encrypt_signaling_payload(&auth.odmf_key, br#"{"cmd":"bye"}"#) {
+        let _ = timeout(Duration::from_millis(150), write_frame(&mut wr, &wire)).await;
     }
-
-    // graceful bye
-    let bye = json!({"cmd": "bye"}).to_string();
-    if let Ok(wire) = cast::encrypt_signaling_payload(&auth.odmf_key, bye.as_bytes()) {
-        let _ = write_frame(&mut wr, &wire).await;
-    }
-    let _ = media_stop_tx.send(true);
-    media_stop_flag.store(true, Ordering::Release);
-    let _ = tokio::time::timeout(Duration::from_secs(2), &mut media_task).await;
-    source.close().await;
-    reader_task.abort();
-    let _ = media_task;
-    info!("ExpandCast connection {peer} closed");
-    Ok(())
+    let _ = timeout(Duration::from_secs(2), source.close()).await;
+    outcome
 }
 
 struct SourceMedia {
     pc: Arc<RTCPeerConnection>,
     track: Arc<TrackLocalStaticRTP>,
     audio_track: Arc<TrackLocalStaticRTP>,
-    _dc: Option<Arc<RTCDataChannel>>,
+    _dc: Arc<RTCDataChannel>,
+    input_enabled: Arc<AtomicBool>,
+    pending: tokio::sync::Mutex<Vec<RTCIceCandidateInit>>,
 }
 
 impl SourceMedia {
     async fn start(
-        out_tx: mpsc::UnboundedSender<(String, String, bool)>,
+        local: IpAddr,
+        out_tx: mpsc::Sender<String>,
         touch_tx: mpsc::Sender<TouchEvent>,
-        _stop_flag: Arc<AtomicBool>,
-        _stop_rx: watch::Receiver<bool>,
+        state_tx: watch::Sender<RTCPeerConnectionState>,
     ) -> Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut m = MediaEngine::default();
@@ -446,11 +422,21 @@ impl SourceMedia {
                 clock_rate: 90000,
                 channels: 0,
                 sdp_fmtp_line:
-                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                        .to_owned(),
                 rtcp_feedback: vec![
-                    RTCPFeedback { typ: "nack".into(), parameter: "".into() },
-                    RTCPFeedback { typ: "nack".into(), parameter: "pli".into() },
-                    RTCPFeedback { typ: "ccm".into(), parameter: "fir".into() },
+                    RTCPFeedback {
+                        typ: "nack".into(),
+                        parameter: "".into(),
+                    },
+                    RTCPFeedback {
+                        typ: "nack".into(),
+                        parameter: "pli".into(),
+                    },
+                    RTCPFeedback {
+                        typ: "ccm".into(),
+                        parameter: "fir".into(),
+                    },
                 ],
             },
             payload_type: pt,
@@ -475,22 +461,42 @@ impl SourceMedia {
         )?;
         let mut registry = Registry::new();
         registry = register_default_interceptors(registry, &mut m)?;
-        let api = APIBuilder::new().with_media_engine(m).with_interceptor_registry(registry).build();
+        let mut network = webrtc::api::setting_engine::SettingEngine::default();
+        network.set_include_loopback_candidate(local.is_loopback());
+        network.set_ip_filter(Box::new(move |ip| ip == local));
+        let api = APIBuilder::new()
+            .with_setting_engine(network)
+            .with_media_engine(m)
+            .with_interceptor_registry(registry)
+            .build();
         let pc = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
 
         let cap = RTCRtpCodecCapability {
             mime_type: MIME_TYPE_H264.to_owned(),
             clock_rate: 90000,
             channels: 0,
-            sdp_fmtp_line:
-                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                .to_owned(),
             rtcp_feedback: vec![
-                RTCPFeedback { typ: "nack".into(), parameter: "".into() },
-                RTCPFeedback { typ: "nack".into(), parameter: "pli".into() },
-                RTCPFeedback { typ: "ccm".into(), parameter: "fir".into() },
+                RTCPFeedback {
+                    typ: "nack".into(),
+                    parameter: "".into(),
+                },
+                RTCPFeedback {
+                    typ: "nack".into(),
+                    parameter: "pli".into(),
+                },
+                RTCPFeedback {
+                    typ: "ccm".into(),
+                    parameter: "fir".into(),
+                },
             ],
         };
-        let track = Arc::new(TrackLocalStaticRTP::new(cap, "video".to_string(), "odmf".to_string()));
+        let track = Arc::new(TrackLocalStaticRTP::new(
+            cap,
+            "video".to_string(),
+            "odmf".to_string(),
+        ));
         pc.add_track(track.clone()).await?;
         let audio_cap = RTCRtpCodecCapability {
             mime_type: MIME_TYPE_OPUS.to_owned(),
@@ -511,71 +517,31 @@ impl SourceMedia {
             info!("  *** ExpandCast OdmfDataChannel OPEN ***");
             Box::pin(async {})
         }));
-        let attach_dc_handler = |ch: &Arc<RTCDataChannel>, tag: &'static str, tx: mpsc::Sender<TouchEvent>| {
+        let input_enabled = Arc::new(AtomicBool::new(false));
+        let enabled = input_enabled.clone();
+        let install = move |ch: &Arc<RTCDataChannel>, tx: mpsc::Sender<TouchEvent>| {
+            let enabled = enabled.clone();
             ch.on_message(Box::new(move |msg| {
-                let touch_tx = tx.clone();
+                let tx = tx.clone();
+                let allowed = enabled.load(Ordering::Acquire);
                 Box::pin(async move {
-                    if let Some(ev) = parse_touch_frame(&msg.data) {
-                        info!("  <- ExpandCast [{tag}] touch {:?} ({},{})", ev.action, ev.x, ev.y);
-                        let _ = touch_tx.send(ev).await;
-                    } else {
-                        let hex_head = hex::encode(&msg.data[..msg.data.len().min(64)]);
-                        let preview: String = String::from_utf8_lossy(&msg.data).chars().take(160).collect();
-                        info!(
-                            "  ExpandCast [{tag}] DataChannel non-touch ({}B, str={}): hex={hex_head} txt={preview}",
-                            msg.data.len(),
-                            msg.is_string
-                        );
+                    if allowed && !msg.is_string {
+                        if let Some(ev) = input::parse(&msg.data) {
+                            let _ = tx.send(ev).await;
+                        }
                     }
                 })
             }));
         };
-        attach_dc_handler(&dc, "local", touch_tx.clone());
-
-        let touch_tx_remote = touch_tx.clone();
-        pc.on_data_channel(Box::new(move |rdc: Arc<RTCDataChannel>| {
-            let label = rdc.label().to_string();
-            info!("  *** ExpandCast REMOTE DataChannel received: label={label:?} ***");
-            let label_open = label.clone();
-            rdc.on_open(Box::new(move || {
-                info!("  *** ExpandCast REMOTE DataChannel OPEN: label={label_open:?} ***");
-                Box::pin(async {})
-            }));
-            attach_dc_handler(&rdc, "remote", touch_tx_remote.clone());
-            Box::pin(async {})
-        }));
-
-        let pc_state = Arc::downgrade(&pc);
-        pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
-            info!("  ExpandCast WebRTC state -> {s}");
-            if s == RTCPeerConnectionState::Connected {
-                let pc_weak = pc_state.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    if let Some(pc_s) = pc_weak.upgrade() {
-                        let report = pc_s.get_stats().await;
-                        for (id, stat) in &report.reports {
-                            let dbg = format!("{stat:?}");
-                            if dbg.contains("bytes_received")
-                                || dbg.contains("bytes_sent")
-                                || dbg.contains("DataChannel")
-                            {
-                                info!(
-                                    "  ExpandCast STAT [{id}]: {}",
-                                    &dbg[..dbg.len().min(300)]
-                                );
-                            }
-                        }
-                    }
-                });
+        install(&dc, touch_tx.clone());
+        pc.on_data_channel(Box::new(move |rdc| {
+            if rdc.label() == "OdmfDataChannel" {
+                install(&rdc, touch_tx.clone());
             }
             Box::pin(async {})
         }));
-
-        // RTCP PLI from phone: ask GStreamer for fast keyframes already configured (1s GOP).
-        let pc_rtcp = Arc::downgrade(&pc);
-        pc.on_track(Box::new(move |_track, _receiver, _transceiver| {
-            let _ = &pc_rtcp;
+        pc.on_peer_connection_state_change(Box::new(move |s| {
+            let _ = state_tx.send(s);
             Box::pin(async {})
         }));
 
@@ -593,25 +559,27 @@ impl SourceMedia {
                         })
                         .to_string();
                         let outer = json!({"cmd": "send", "msg": inner}).to_string();
-                        let _ = tx.send(("send".to_string(), outer, true));
+                        let _ = tx.send(outer).await;
                     }
                 }
             })
         }));
 
         let offer = pc.create_offer(None).await?;
-        info!("  ExpandCast local offer SDP:\n{}", offer.sdp);
+
         // Queue the offer before local description setup so trickle ICE candidates follow it.
         let offer_inner = json!({"type": "offer", "sdp": offer.sdp}).to_string();
         let offer_outer = json!({"cmd": "send", "msg": offer_inner}).to_string();
-        let _ = out_tx.send(("send".to_string(), offer_outer, true));
+        out_tx.send(offer_outer).await?;
         pc.set_local_description(offer).await?;
 
         Ok(Self {
             pc,
             track,
             audio_track,
-            _dc: Some(dc),
+            _dc: dc,
+            input_enabled,
+            pending: Default::default(),
         })
     }
 
@@ -619,7 +587,7 @@ impl SourceMedia {
         let parsed: Value = match msg_val {
             Value::String(s) => serde_json::from_str(s)?,
             obj @ Value::Object(_) => obj.clone(),
-            _ => return Err(anyhow!("unexpected signaling msg {msg_val}")),
+            _ => return Err(anyhow!("unexpected signaling msg")),
         };
         match parsed.get("type").and_then(|x| x.as_str()).unwrap_or("") {
             "answer" => {
@@ -627,46 +595,44 @@ impl SourceMedia {
                     .get("sdp")
                     .and_then(|x| x.as_str())
                     .ok_or_else(|| anyhow!("missing answer sdp"))?;
-                let summary: Vec<&str> = sdp
-                    .lines()
-                    .map(|l| l.trim_end_matches('\r'))
-                    .filter(|l| {
-                        l.starts_with("m=")
-                            || l.starts_with("a=mid:")
-                            || l.starts_with("a=rtpmap:")
-                            || l.starts_with("a=fmtp:")
-                            || matches!(
-                                *l,
-                                "a=sendrecv" | "a=sendonly" | "a=recvonly" | "a=inactive"
-                            )
-                    })
-                    .collect();
-                info!(
-                    "  <- ExpandCast phone SDP Answer ({}B):\n{}",
-                    sdp.len(),
-                    summary.join("\n")
-                );
                 self.pc
                     .set_remote_description(RTCSessionDescription::answer(sdp.to_string())?)
                     .await?;
+                let early = std::mem::take(&mut *self.pending.lock().await);
+                for candidate in early {
+                    self.pc.add_ice_candidate(candidate).await?;
+                }
                 info!("  ExpandCast remote answer applied");
             }
             "candidate" => {
-                let cand = parsed.get("candidate").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let cand = parsed
+                    .get("candidate")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 let sdp_mid = parsed.get("id").and_then(|x| x.as_str()).map(String::from);
-                let sdp_mline_index = parsed.get("label").and_then(|x| x.as_u64()).map(|n| n as u16);
+                let sdp_mline_index = parsed
+                    .get("label")
+                    .and_then(|x| x.as_u64())
+                    .and_then(|n| u16::try_from(n).ok());
                 if !cand.is_empty() {
-                    self.pc
-                        .add_ice_candidate(RTCIceCandidateInit {
-                            candidate: cand,
-                            sdp_mid,
-                            sdp_mline_index,
-                            username_fragment: None,
-                        })
-                        .await?;
+                    anyhow::ensure!(cand.len() <= 2048, "invalid ICE candidate");
+                    let candidate = RTCIceCandidateInit {
+                        candidate: cand,
+                        sdp_mid,
+                        sdp_mline_index,
+                        username_fragment: None,
+                    };
+                    if self.pc.remote_description().await.is_some() {
+                        self.pc.add_ice_candidate(candidate).await?;
+                    } else {
+                        let mut pending = self.pending.lock().await;
+                        anyhow::ensure!(pending.len() < 32, "too many early ICE candidates");
+                        pending.push(candidate);
+                    }
                 }
             }
-            other => info!("  ExpandCast signaling ignoring type={other:?}"),
+            _ => {}
         }
         Ok(())
     }
@@ -676,34 +642,9 @@ impl SourceMedia {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TouchAction { Down, Move, Up }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TouchEvent { action: TouchAction, x: u32, y: u32 }
-
-fn parse_touch_frame(frame: &[u8]) -> Option<TouchEvent> {
-    let frame = if frame.len() == 38 { &frame[8..] } else { frame };
-    if frame.len() != 30
-        || frame[..10] != [0x81, 0x03, 0x01, 0x1f, 0x00, 0x18, 0x10, 0, 0, 0]
-        || frame[11] != 1
-        || frame[12..16] != [0, 0, 0, 0]
-        || frame[28..30] != [1, 0]
-    {
-        return None;
-    }
-    let action = match frame[10] {
-        0 => TouchAction::Down,
-        1 => TouchAction::Up,
-        2 => TouchAction::Move,
-        _ => return None,
-    };
-    Some(TouchEvent {
-        action,
-        x: u32::from_be_bytes(frame[20..24].try_into().ok()?),
-        y: u32::from_be_bytes(frame[24..28].try_into().ok()?),
-    })
-}
+#[path = "expand_input.rs"]
+mod input;
+use input::Input as TouchEvent;
 
 pub(crate) struct PortalSession {
     conn: zbus::Connection,
@@ -819,9 +760,14 @@ where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
     let req_path = request_path(conn, token);
-    let proxy = zbus::Proxy::new(conn, PORTAL_DEST, req_path.as_str(), "org.freedesktop.portal.Request")
-        .await
-        .context("portal Request proxy")?;
+    let proxy = zbus::Proxy::new(
+        conn,
+        PORTAL_DEST,
+        req_path.as_str(),
+        "org.freedesktop.portal.Request",
+    )
+    .await
+    .context("portal Request proxy")?;
     let mut signals = proxy
         .receive_signal("Response")
         .await
@@ -844,59 +790,62 @@ where
     Ok(results)
 }
 
-pub(crate) async fn acquire_portal(mode: u8) -> Result<PortalSession> {
-    acquire_portal_with_persistence(mode, false, None).await
+async fn acquire_portal(mode: u8, control: bool) -> Result<PortalSession> {
+    acquire_portal_with_persistence(mode, false, None, control).await
 }
 
 pub(crate) async fn acquire_remote_portal(restore_token: Option<&str>) -> Result<PortalSession> {
-    acquire_portal_with_persistence(2, true, restore_token).await
+    acquire_portal_with_persistence(2, true, restore_token, true).await
 }
 
 async fn acquire_portal_with_persistence(
-    mode: u8, persist: bool, restore_token: Option<&str>,
+    mode: u8,
+    persist: bool,
+    restore_token: Option<&str>,
+    control: bool,
 ) -> Result<PortalSession> {
     let conn = zbus::Connection::session().await.context("session D-Bus")?;
 
-    // CreateSession on RemoteDesktop (shared session for input + screencast).
+    // View-only sessions never request keyboard or pointer access.
+    let iface = if control {
+        "org.freedesktop.portal.RemoteDesktop"
+    } else {
+        "org.freedesktop.portal.ScreenCast"
+    };
     let token = portal_token("create");
     let session_token = portal_token("sess");
     let mut opts: HashMap<&str, ZValue> = HashMap::new();
     opts.insert("handle_token", ZValue::from(token.as_str()));
     opts.insert("session_handle_token", ZValue::from(session_token.as_str()));
-    let results = portal_call(
-        &conn,
-        "org.freedesktop.portal.RemoteDesktop",
-        "CreateSession",
-        &token,
-        (opts,),
-    )
-    .await?;
+    let results = portal_call(&conn, iface, "CreateSession", &token, (opts,)).await?;
     let session_handle = results
         .get("session_handle")
         .and_then(|v| value_string(&ZValue::from(v.try_clone().ok()?)))
         .ok_or_else(|| anyhow!("portal CreateSession: missing session_handle"))?;
     let session_obj = OwnedObjectPath::try_from(session_handle.clone())?;
 
-    // SelectDevices: KEYBOARD (1) | POINTER (2) = 3.
-    let token = portal_token("dev");
-    let mut opts: HashMap<&str, ZValue> = HashMap::new();
-    opts.insert("handle_token", ZValue::from(token.as_str()));
-    opts.insert("types", ZValue::from(3u32));
-    if persist {
-        opts.insert("persist_mode", ZValue::from(2u32));
-        if let Some(restore_token) = restore_token {
-            opts.insert("restore_token", ZValue::from(restore_token));
+    if control {
+        // SelectDevices: KEYBOARD (1) | POINTER (2) = 3.
+        let token = portal_token("dev");
+        let mut opts: HashMap<&str, ZValue> = HashMap::new();
+        opts.insert("handle_token", ZValue::from(token.as_str()));
+        opts.insert("types", ZValue::from(3u32));
+        if persist {
+            opts.insert("persist_mode", ZValue::from(2u32));
+            if let Some(restore_token) = restore_token {
+                opts.insert("restore_token", ZValue::from(restore_token));
+            }
         }
+        portal_call(
+            &conn,
+            "org.freedesktop.portal.RemoteDesktop",
+            "SelectDevices",
+            &token,
+            (&session_obj, opts),
+        )
+        .await
+        .context("portal SelectDevices")?;
     }
-    portal_call(
-        &conn,
-        "org.freedesktop.portal.RemoteDesktop",
-        "SelectDevices",
-        &token,
-        (&session_obj, opts),
-    )
-    .await
-    .context("portal SelectDevices")?;
 
     // SelectSources: monitor (1) or virtual (4), embedded cursor (2), single source.
     let token = portal_token("src");
@@ -919,15 +868,9 @@ async fn acquire_portal_with_persistence(
     let token = portal_token("start");
     let mut opts: HashMap<&str, ZValue> = HashMap::new();
     opts.insert("handle_token", ZValue::from(token.as_str()));
-    let results = portal_call(
-        &conn,
-        "org.freedesktop.portal.RemoteDesktop",
-        "Start",
-        &token,
-        (&session_obj, "", opts),
-    )
-    .await
-    .context("portal Start")?;
+    let results = portal_call(&conn, iface, "Start", &token, (&session_obj, "", opts))
+        .await
+        .context("portal Start")?;
     let devices = results
         .get("devices")
         .and_then(|v| value_u32(&ZValue::from(v.try_clone().ok()?)))
@@ -935,8 +878,10 @@ async fn acquire_portal_with_persistence(
     let restore_token = results
         .get("restore_token")
         .and_then(|v| value_string(&ZValue::from(v.try_clone().ok()?)));
-    if devices & 2 == 0 {
-        return Err(anyhow!("portal did not grant pointer control (devices={devices})"));
+    if control && devices & 2 == 0 {
+        return Err(anyhow!(
+            "portal did not grant pointer control (devices={devices})"
+        ));
     }
     let streams_owned = results
         .get("streams")
@@ -963,9 +908,7 @@ async fn acquire_portal_with_persistence(
         .context("portal OpenPipeWireRemote")?;
     let zfd: ZOwnedFd = reply.body().deserialize().context("decode PipeWire fd")?;
     let fd: OwnedFd = zfd.into();
-    info!(
-        "ExpandCast portal stream: node={node} size={lw}x{lh} devices={devices} mode={mode}"
-    );
+    info!("ExpandCast portal stream: node={node} size={lw}x{lh} devices={devices} mode={mode}");
     Ok(PortalSession {
         conn,
         session_path: session_handle,
@@ -981,11 +924,37 @@ async fn acquire_portal_with_persistence(
 }
 
 impl PortalSession {
-    pub(crate) async fn desktop_call<B>(&self, destination: &str, path: &str, interface: &str,
-                                        method: &str, body: &B) -> Result<()>
-    where B: serde::Serialize + zbus::zvariant::DynamicType,
+    async fn screen_locked(&self) -> Option<bool> {
+        for path in ["/ScreenSaver", "/org/freedesktop/ScreenSaver"] {
+            let query = self.conn.call_method(
+                Some("org.freedesktop.ScreenSaver"),
+                path,
+                Some("org.freedesktop.ScreenSaver"),
+                "GetActive",
+                &(),
+            );
+            if let Ok(Ok(reply)) = timeout(Duration::from_millis(200), query).await {
+                if let Ok(value) = reply.body().deserialize::<bool>() {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+    pub(crate) async fn desktop_call<B>(
+        &self,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        method: &str,
+        body: &B,
+    ) -> Result<()>
+    where
+        B: serde::Serialize + zbus::zvariant::DynamicType,
     {
-        self.conn.call_method(Some(destination), path, Some(interface), method, body).await?;
+        self.conn
+            .call_method(Some(destination), path, Some(interface), method, body)
+            .await?;
         Ok(())
     }
 
@@ -1013,27 +982,44 @@ impl PortalSession {
 
     pub(crate) async fn open_pipewire_remote(&self) -> Result<OwnedFd> {
         let opts: HashMap<&str, ZValue> = HashMap::new();
-        let result = self.conn.call_method(
-            Some(PORTAL_DEST), PORTAL_PATH, Some("org.freedesktop.portal.ScreenCast"),
-            "OpenPipeWireRemote", &(&self.session_obj, opts),
-        ).await?;
+        let result = self
+            .conn
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some("org.freedesktop.portal.ScreenCast"),
+                "OpenPipeWireRemote",
+                &(&self.session_obj, opts),
+            )
+            .await?;
         Ok(result.body().deserialize::<ZOwnedFd>()?.into())
     }
 
     pub(crate) async fn close_remote(&self) {
-        let _ = self.conn.call_method(
-            Some(PORTAL_DEST), self.session_path.as_str(),
-            Some("org.freedesktop.portal.Session"), "Close", &(),
-        ).await;
+        let _ = self
+            .conn
+            .call_method(
+                Some(PORTAL_DEST),
+                self.session_path.as_str(),
+                Some("org.freedesktop.portal.Session"),
+                "Close",
+                &(),
+            )
+            .await;
     }
 
     pub(crate) async fn notify_pointer_motion(&self, dx: f64, dy: f64) -> Result<()> {
         let opts: HashMap<&str, ZValue> = HashMap::new();
-        self.conn.call_method(
-            Some(PORTAL_DEST), PORTAL_PATH,
-            Some("org.freedesktop.portal.RemoteDesktop"), "NotifyPointerMotion",
-            &(&self.session_obj, opts, dx, dy),
-        ).await.context("NotifyPointerMotion")?;
+        self.conn
+            .call_method(
+                Some(PORTAL_DEST),
+                PORTAL_PATH,
+                Some("org.freedesktop.portal.RemoteDesktop"),
+                "NotifyPointerMotion",
+                &(&self.session_obj, opts, dx, dy),
+            )
+            .await
+            .context("NotifyPointerMotion")?;
         Ok(())
     }
 
@@ -1119,401 +1105,344 @@ impl PortalSession {
     }
 }
 
-struct Geometry {
-    out_w: u32,
-    out_h: u32,
-    render_w: u32,
-    render_h: u32,
-}
-
-fn compute_geometry(logical_w: u32, logical_h: u32, _phone: Option<(u32, u32)>) -> Geometry {
-    // Preserve the desktop's native aspect ratio without pillarbox padding:
-    // ColorOS ExpandCast scales the incoming video stream to fit the display surface,
-    // so embedding black bars inside an ultrawide phone canvas causes double-scaling
-    // and horizontal squishing on the phone.
-    let src_w = logical_w.max(2);
-    let src_h = logical_h.max(2);
-    let max_dim = 1600.0f64;
-    let scale = (max_dim / src_w.max(src_h) as f64).min(1.0);
-    let out_w = ((src_w as f64 * scale) as u32 & !1).max(2);
-    let out_h = ((src_h as f64 * scale) as u32 & !1).max(2);
-    Geometry {
-        out_w,
-        out_h,
-        render_w: out_w,
-        render_h: out_h,
-    }
-}
-
-fn spawn_pipeline(
-    fd: OwnedFd,
-    node: u32,
-    geom: Geometry,
-    fps: u32,
-    bitrate_kbps: u32,
-    pkt_tx: mpsc::UnboundedSender<Packet>,
-    stop: Arc<AtomicBool>,
-) -> Result<std::thread::JoinHandle<()>> {
-    let raw_fd = fd.as_raw_fd();
-    let handle = std::thread::Builder::new()
-        .name("oplus-expand-encoder".into())
-        .spawn(move || {
-            let _fd_guard = fd;
-            let _ = gst::init();
-            let pad_x = (geom.out_w.saturating_sub(geom.render_w)) / 2;
-            let pad_y = (geom.out_h.saturating_sub(geom.render_h)) / 2;
-            let mut desc = format!(
-                "pipewiresrc fd={raw_fd} path={node} do-timestamp=true keepalive-time=0 ! \
-                 queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! \
-                 videoconvert ! videoscale ! videorate ! \
-                 video/x-raw,format=I420,width={},height={},framerate={fps}/1",
-                geom.render_w, geom.render_h
-            );
-            if pad_x > 0 || pad_y > 0 {
-                desc.push_str(&format!(
-                    " ! videobox left=-{pad_x} right=-{pad_x} top=-{pad_y} bottom=-{pad_y} fill=black autocrop=false \
-                     ! videoconvert ! video/x-raw,format=I420,width={},height={},framerate={fps}/1",
-                    geom.out_w, geom.out_h
-                ));
-            }
-            desc.push_str(&format!(
-                " ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate_kbps} key-int-max={fps} \
-                 ! h264parse config-interval=1 ! rtph264pay pt=100 config-interval=1 mtu=1200 \
-                 ! appsink name=sink sync=false max-buffers=16 drop=true"
-            ));
-            info!(
-                "ExpandCast pipeline: out={}x{} render={}x{} pad={pad_x},{pad_y} fps={fps} bitrate={bitrate_kbps}kbps",
-                geom.out_w, geom.out_h, geom.render_w, geom.render_h
-            );
-            let pipeline = match gst::parse::launch(&desc) {
-                Ok(p) => match p.downcast::<gst::Pipeline>() {
-                    Ok(p) => p,
-                    Err(_) => { warn!("ExpandCast gst pipeline is not a Pipeline"); return; }
-                },
-                Err(e) => { warn!("ExpandCast gst parse failed: {e}"); return; }
-            };
-            let sink = match pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()) {
-                Some(s) => s,
-                None => { warn!("ExpandCast appsink missing"); let _ = pipeline.set_state(gst::State::Null); return; }
-            };
-            let tx = pkt_tx.clone();
-            sink.set_callbacks(
-                gst_app::AppSinkCallbacks::builder()
-                    .new_sample(move |sink| {
-                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        let buffer = sample.buffer_owned().ok_or(gst::FlowError::Error)?;
-                        let map = buffer.into_mapped_buffer_readable().map_err(|_| gst::FlowError::Error)?;
-                        let mut bm = BytesMut::from(map.as_slice());
-                        if let Ok(pkt) = Packet::unmarshal(&mut bm) {
-                            let _ = tx.send(pkt);
-                        }
-                        Ok(gst::FlowSuccess::Ok)
-                    })
-                    .build(),
-            );
-            if let Err(e) = pipeline.set_state(gst::State::Playing) {
-                warn!("ExpandCast pipeline play failed: {e}");
-                let _ = pipeline.set_state(gst::State::Null);
-                return;
-            }
-            let bus = pipeline.bus();
-            while !stop.load(Ordering::Acquire) {
-                if let Some(ref bus) = bus {
-                    if let Some(msg) = bus.timed_pop_filtered(Some(gst::ClockTime::from_mseconds(150)), &[]) {
-                        match msg.view() {
-                            gst::MessageView::Error(err) => {
-                                warn!("ExpandCast gst error: {} ({:?})", err.error(), err.debug());
-                                break;
-                            }
-                            gst::MessageView::Eos(_) => break,
-                            _ => {}
-                        }
-                    }
-                } else {
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-            }
-            let _ = pipeline.set_state(gst::State::Null);
-            info!("ExpandCast encoder pipeline stopped");
-        })
-        .context("spawn ExpandCast encoder thread")?;
-    Ok(handle)
-}
-
-fn spawn_audio_pipeline(
-    pkt_tx: mpsc::UnboundedSender<Packet>,
-    stop: Arc<AtomicBool>,
-) -> Result<std::thread::JoinHandle<()>> {
-    let handle = std::thread::Builder::new()
-        .name("oplus-expand-audio".into())
-        .spawn(move || {
-            let _ = gst::init();
-            // Capture the current default output sink's monitor so the phone hears PC audio.
-            let desc = "pulsesrc device=@DEFAULT_MONITOR@ ! \
-                 audioconvert ! audioresample ! \
-                 audio/x-raw,format=S16LE,rate=48000,channels=2 ! \
-                 opusenc bitrate=128000 frame-size=20 complexity=5 ! \
-                 rtpopuspay pt=111 mtu=1200 ! \
-                 appsink name=sink sync=false max-buffers=32 drop=true";
-            let pipeline = match gst::parse::launch(desc) {
-                Ok(p) => match p.downcast::<gst::Pipeline>() {
-                    Ok(p) => p,
-                    Err(_) => { warn!("ExpandCast audio gst pipeline is not a Pipeline"); return; }
-                },
-                Err(e) => { warn!("ExpandCast audio gst parse failed: {e}"); return; }
-            };
-            let sink = match pipeline.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()) {
-                Some(s) => s,
-                None => { warn!("ExpandCast audio appsink missing"); let _ = pipeline.set_state(gst::State::Null); return; }
-            };
-            let tx = pkt_tx.clone();
-            sink.set_callbacks(
-                gst_app::AppSinkCallbacks::builder()
-                    .new_sample(move |sink| {
-                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        let buffer = sample.buffer_owned().ok_or(gst::FlowError::Error)?;
-                        let map = buffer.into_mapped_buffer_readable().map_err(|_| gst::FlowError::Error)?;
-                        let mut bm = BytesMut::from(map.as_slice());
-                        if let Ok(pkt) = Packet::unmarshal(&mut bm) {
-                            let _ = tx.send(pkt);
-                        }
-                        Ok(gst::FlowSuccess::Ok)
-                    })
-                    .build(),
-            );
-            if let Err(e) = pipeline.set_state(gst::State::Playing) {
-                warn!("ExpandCast audio pipeline play failed: {e}");
-                let _ = pipeline.set_state(gst::State::Null);
-                return;
-            }
-            info!("ExpandCast audio pipeline started (Opus PT 111, default monitor)");
-            let bus = pipeline.bus();
-            while !stop.load(Ordering::Acquire) {
-                if let Some(ref bus) = bus {
-                    if let Some(msg) = bus.timed_pop_filtered(Some(gst::ClockTime::from_mseconds(150)), &[]) {
-                        match msg.view() {
-                            gst::MessageView::Error(err) => {
-                                warn!("ExpandCast audio gst error: {} ({:?})", err.error(), err.debug());
-                                break;
-                            }
-                            gst::MessageView::Eos(_) => break,
-                            _ => {}
-                        }
-                    }
-                } else {
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-            }
-            let _ = pipeline.set_state(gst::State::Null);
-            info!("ExpandCast audio pipeline stopped");
-        })
-        .context("spawn ExpandCast audio thread")?;
-    Ok(handle)
-}
-
-fn map_touch(
-    x: u32,
-    y: u32,
-    phone: (u32, u32),
-    geom: &Geometry,
-    logical: (u32, u32),
-) -> Option<(f64, f64)> {
-    let (pw, ph) = phone;
-    if pw == 0 || ph == 0 || geom.out_w == 0 || geom.out_h == 0 {
-        return None;
-    }
-    let px = x as f64 * geom.out_w as f64 / pw as f64;
-    let py = y as f64 * geom.out_h as f64 / ph as f64;
-    let left = (geom.out_w - geom.render_w) as f64 / 2.0;
-    let top = (geom.out_h - geom.render_h) as f64 / 2.0;
-    if px < left || px >= left + geom.render_w as f64 || py < top || py >= top + geom.render_h as f64 {
-        return None;
-    }
-    Some((
-        (px - left) * logical.0 as f64 / geom.render_w as f64,
-        (py - top) * logical.1 as f64 / geom.render_h as f64,
-    ))
-}
+#[path = "expand_encoder.rs"]
+mod encoder;
+use encoder::{Encoder, Geometry};
 
 async fn run_media(
-    track: Arc<TrackLocalStaticRTP>,
-    audio_track: Arc<TrackLocalStaticRTP>,
-    mut touch_rx: mpsc::Receiver<TouchEvent>,
-    mut peer_size_rx: watch::Receiver<Option<(u32, u32)>>,
-    _config: ExpandConfig,
-    stop_flag: Arc<AtomicBool>,
-    mut stop_rx: watch::Receiver<bool>,
-) {
-    let before = if _config.mode == 1 { expand_layout::snapshot().await } else { None };
-    let mut portal = match acquire_portal(_config.mode).await {
-        Ok(p) => p,
-        Err(e) => {
-            warn!("ExpandCast portal capture failed: {e}");
-            stop_flag.store(true, Ordering::Release);
-            return;
-        }
+    source: &SourceMedia,
+    touch: mpsc::Receiver<TouchEvent>,
+    mut media: SessionMedia,
+    mut connected: watch::Receiver<RTCPeerConnectionState>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _=cancelled(&mut stop)=>return Ok(()),
+        state=timeout(Duration::from_secs(20),connected.wait_for(|s|*s==RTCPeerConnectionState::Connected))=>{state??;}
+    }
+    let before = if media.launch.mode == 1 {
+        expand_layout::snapshot().await
+    } else {
+        None
     };
-    let layout = if let Some(before) = before {
-        match expand_layout::Layout::apply(&before, (portal.logical_w, portal.logical_h), Default::default()).await {
-            Ok(layout) => {
-                (portal.logical_w, portal.logical_h) = layout.size;
-                Some(layout)
-            }
-            Err(_) => {
-                warn!("ExpandCast left the unrecognized screen layout unchanged");
-                None
+    media.phase("portal");
+    let mut portal = tokio::select! {
+        biased;
+        _=cancelled(&mut stop)=>return Ok(()),
+        result=timeout(Duration::from_secs(120),acquire_portal(media.launch.mode,media.launch.control))=>{
+            match result {
+                Ok(Ok(portal))=>portal,
+                _=>{media.phase("portal_failed");return Err(anyhow!("sharing was not authorized"));}
             }
         }
-    } else { None };
-    let phone = *peer_size_rx.borrow();
-    let geom = compute_geometry(portal.logical_w, portal.logical_h, phone);
-    let logical = (portal.logical_w, portal.logical_h);
-    let fd2 = match portal.fd.try_clone() {
-        Ok(fd) => fd,
-        Err(e) => {
-            warn!("ExpandCast duplicate PipeWire fd failed: {e}");
-            if let Some(layout) = layout { let _ = layout.restore().await; }
-            portal.close_remote().await;
-            return;
-        }
     };
-    let (pkt_tx, mut pkt_rx) = mpsc::unbounded_channel::<Packet>();
-    let node = portal.node;
-    let bitrate = 4000u32;
-    let fps = 20u32;
-    let geom_for_touch = Geometry { out_w: geom.out_w, out_h: geom.out_h, render_w: geom.render_w, render_h: geom.render_h };
-    let _pipeline = match spawn_pipeline(fd2, node, geom, fps, bitrate, pkt_tx, Arc::clone(&stop_flag)) {
-        Ok(h) => h,
-        Err(e) => {
-            warn!("ExpandCast encoder spawn failed: {e}");
-            if let Some(layout) = layout { let _ = layout.restore().await; }
-            portal.close_remote().await;
-            return;
+    let mut layout = None;
+    let mut held = input::Held::default();
+    let result = async {
+        if *stop.borrow() {
+            return Ok(());
         }
-    };
-
-    let track_task = {
-        let track = track.clone();
-        let stop_flag = Arc::clone(&stop_flag);
-        tokio::spawn(async move {
-            while let Some(pkt) = pkt_rx.recv().await {
-                if stop_flag.load(Ordering::Acquire) {
-                    break;
+        let locked = portal.screen_locked().await;
+        if locked == Some(true) || (locked.is_none() && media.launch.control) {
+            media.phase("locked");
+            return Err(anyhow!("no unlocked desktop"));
+        }
+        if media.launch.mode == 1 {
+            let options = media.launch.layout();
+            if let Some(before) = before {
+                if let Ok(applied) = expand_layout::Layout::apply(
+                    &before,
+                    (portal.logical_w, portal.logical_h),
+                    options,
+                )
+                .await
+                {
+                    (portal.logical_w, portal.logical_h) = applied.size;
+                    layout = Some(applied);
+                    media.status.send_modify(|s| s.layout = "kde");
                 }
-                // Write only once the remote answer has bound a sender for this track.
-                let _ = track.write_rtp(&pkt).await;
             }
-        })
-    };
-    let (audio_pkt_tx, mut audio_pkt_rx) = mpsc::unbounded_channel::<Packet>();
-    let _audio_pipeline = match spawn_audio_pipeline(audio_pkt_tx, Arc::clone(&stop_flag)) {
-        Ok(h) => Some(h),
-        Err(e) => {
-            warn!("ExpandCast audio encoder spawn failed: {e}");
-            None
+            if layout.is_none()
+                && (options.primary
+                    || options.portrait
+                    || options.side != expand_layout::Side::Right)
+            {
+                media.phase("layout_failed");
+                return Err(anyhow!("could not apply the requested virtual layout"));
+            }
         }
-    };
-    let audio_track_task = {
-        let audio_track = audio_track.clone();
-        let stop_flag = Arc::clone(&stop_flag);
-        tokio::spawn(async move {
-            let mut sent = 0u64;
-            while let Some(pkt) = audio_pkt_rx.recv().await {
-                if stop_flag.load(Ordering::Acquire) {
-                    break;
-                }
-                sent += 1;
-                if sent == 1 || sent % 500 == 0 {
-                    info!("  ExpandCast audio TX: pkts={sent}, payload={}B", pkt.payload.len());
-                }
-                let _ = audio_track.write_rtp(&pkt).await;
-            }
-        })
-    };
-
-    let mut pressed = false;
-    let mut stop = stop_rx.clone();
-    loop {
-        tokio::select! {
-            _ = stop.changed() => {
-                if *stop.borrow() { break; }
-            }
-            ev = touch_rx.recv() => {
-                let Some(ev) = ev else { break; };
-                let phone = *peer_size_rx.borrow();
-                let phone = match phone {
-                    Some((w, h)) if w > 0 && h > 0 => (w, h),
-                    _ => (geom_for_touch.out_w, geom_for_touch.out_h),
-                };
-                let Some((lx, ly)) = map_touch(ev.x, ev.y, phone, &geom_for_touch, logical) else { continue; };
-                let mapped = portal.notify_pointer_motion_absolute(lx, ly).await;
-                let button = match ev.action {
-                    TouchAction::Down if !pressed => {
-                        pressed = true;
-                        Some((0x110, true))
-                    }
-                    TouchAction::Up if pressed => {
-                        pressed = false;
-                        Some((0x110, false))
-                    }
-                    _ => None,
-                };
-                if let Some((btn, state)) = button {
-                    let _ = portal.notify_pointer_button(btn, state).await;
-                }
-                if let Err(e) = mapped { warn!("ExpandCast pointer inject error: {e}"); }
-            }
+        if *stop.borrow() {
+            return Ok(());
+        }
+        stream_desktop(
+            source,
+            &portal,
+            &mut media,
+            touch,
+            &mut held,
+            stop,
+            locked.is_some(),
+        )
+        .await
+    }
+    .await;
+    if result.is_err() && !media.status.borrow().failed() {
+        media.phase("media_failed");
+    }
+    let _ = timeout(Duration::from_millis(400), held.release(&portal)).await;
+    if let Some(applied) = layout {
+        if applied.restore().await.is_err() {
+            warn!("Could not confirm desktop layout restoration");
         }
     }
-    stop_flag.store(true, Ordering::Release);
-    track_task.abort();
-    audio_track_task.abort();
-    if let Some(layout) = layout { let _ = layout.restore().await; }
-    portal.close_remote().await;
-    info!("ExpandCast media session stopped");
+    let _ = timeout(Duration::from_secs(1), portal.close_remote()).await;
+    result
+}
+
+async fn monitor_lock(portal: &PortalSession, known: bool) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let locked = portal.screen_locked().await;
+        if locked == Some(true) || known && locked.is_none() {
+            break;
+        }
+    }
+}
+
+async fn stream_desktop(
+    source: &SourceMedia,
+    portal: &PortalSession,
+    media: &mut SessionMedia,
+    mut touch: mpsc::Receiver<TouchEvent>,
+    held: &mut input::Held,
+    mut stop: watch::Receiver<bool>,
+    known: bool,
+) -> Result<()> {
+    let geom = Geometry::fit(portal.logical_w, portal.logical_h, media.launch.limit);
+    let mut video = Encoder::video(
+        portal.duplicate_pipewire_fd()?,
+        portal.node,
+        geom,
+        media.launch.fps,
+    )?;
+    media.phase("encoding");
+    let (ready, mut started) = watch::channel(false);
+    let status = media.status.clone();
+    let mut audio = media.audio.clone();
+    let mut phone = media.peer_size.clone();
+    let control = media.launch.control;
+    let result = {
+        let transmit = async {
+            let mut first = true;
+            loop {
+                let packet = timeout(Duration::from_secs(12), video.packet())
+                    .await?
+                    .context("video capture ended")?;
+                timeout(Duration::from_secs(3), source.track.write_rtp(&packet)).await??;
+                if first && packet.header.marker {
+                    status.send_modify(|s| {
+                        s.phase = "streaming";
+                        (s.width, s.height) = (geom.width, geom.height);
+                    });
+                    first = false;
+                    source.input_enabled.store(control, Ordering::Release);
+                    ready.send_replace(true);
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<_, anyhow::Error>(())
+        };
+        let input = async {
+            // DataChannel input is gated at reception, before queueing.
+            while let Some(event) = touch.recv().await {
+                if !control {
+                    continue;
+                }
+                let size = *phone.borrow_and_update();
+                if portal.screen_locked().await != Some(false) {
+                    media.phase("locked");
+                    return Err(anyhow!("desktop locked"));
+                }
+                timeout(
+                    Duration::from_millis(800),
+                    held.dispatch(portal, event, size),
+                )
+                .await??;
+            }
+            Ok(())
+        };
+        let sound = async {
+            let _ = started.wait_for(|s| *s).await;
+            relay_audio(&source.audio_track, &mut audio, &status).await
+        };
+        tokio::select! {
+            biased;
+            _=cancelled(&mut stop)=>Ok(()),
+            _=monitor_lock(portal,known)=>{media.phase("locked");Err(anyhow!("desktop locked"))},
+            r=transmit=>r,
+            r=input=>r,
+            _=sound=>Ok(()),
+        }
+    };
+    source.input_enabled.store(false, Ordering::Release);
+    video.close().await;
+    result
+}
+
+async fn relay_audio(
+    track: &Arc<TrackLocalStaticRTP>,
+    audio: &mut watch::Receiver<bool>,
+    status: &watch::Sender<Status>,
+) {
+    loop {
+        let on = *audio.borrow_and_update();
+        if !on {
+            status.send_modify(|s| s.audio = "off");
+        } else {
+            status.send_modify(|s| s.audio = "pending");
+            if let Ok(mut encoder) = Encoder::audio() {
+                let mut first = true;
+                loop {
+                    let packet = tokio::select! {
+                        biased;
+                        _=audio.changed()=>break,
+                        packet=encoder.packet()=>packet,
+                    };
+                    let Some(packet) = packet else {
+                        break;
+                    };
+                    if !*audio.borrow() {
+                        break;
+                    }
+                    if !matches!(
+                        timeout(Duration::from_secs(1), track.write_rtp(&packet)).await,
+                        Ok(Ok(_))
+                    ) {
+                        break;
+                    }
+                    if first {
+                        status.send_modify(|s| s.audio = "on");
+                        first = false;
+                    }
+                }
+                encoder.close().await;
+                if !*audio.borrow() {
+                    continue;
+                }
+            }
+            // Lack of an output monitor must not end an otherwise usable
+            // video session or start a microphone as a fallback.
+            status.send_modify(|s| s.audio = "failed");
+        }
+        if audio.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn compute_geometry_preserves_source_aspect_ratio_without_padding() {
-        let g1610 = compute_geometry(1920, 1200, Some((2800, 1272)));
-        assert_eq!((g1610.out_w, g1610.out_h), (1600, 1000));
-        assert_eq!((g1610.render_w, g1610.render_h), (1600, 1000));
+    #[tokio::test]
+    async fn cancellation_is_sticky_and_sender_drop_stops_waiting() {
+        let (s, mut r) = watch::channel(false);
+        s.send(true).unwrap();
+        timeout(Duration::from_millis(50), cancelled(&mut r))
+            .await
+            .unwrap();
+        let (s, mut r) = watch::channel(false);
+        drop(s);
+        timeout(Duration::from_millis(50), cancelled(&mut r))
+            .await
+            .unwrap();
+    }
 
-        let g169 = compute_geometry(1920, 1080, Some((2800, 1272)));
-        assert_eq!((g169.out_w, g169.out_h), (1600, 900));
-        assert_eq!((g169.render_w, g169.render_h), (1600, 900));
+    #[tokio::test]
+    async fn stop_during_authentication_interrupts_partial_frame_and_releases_listener() {
+        let bind = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = bind.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let (_size, peer_size) = watch::channel(None);
+        let (_audio, audio) = watch::channel(false);
+        let (status, _) = watch::channel(Status::new(false));
+        let media = SessionMedia {
+            launch: Launch::parse("2", [1; 6], Some(1)).unwrap(),
+            peer_size,
+            audio,
+            status,
+        };
+        let task = tokio::spawn(run_server(
+            bind,
+            local.ip(),
+            cast::OdmfAuthInfo::generate(),
+            media,
+            rx,
+        ));
+        let mut sock = TcpStream::connect(local).await.unwrap();
+        let v: Value = serde_json::from_slice(&read_frame(&mut sock).await.unwrap()).unwrap();
+        assert_eq!(v["cmd"], "OdmfAuthRequest");
+        sock.write_all(&[0]).await.unwrap();
+        tx.send(true).unwrap();
+        timeout(Duration::from_millis(500), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(sock);
+        assert!(TcpListener::bind(local).await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loopback_webrtc_uses_only_selected_interface_for_media_and_input() {
+        timeout(Duration::from_secs(10), super::loopback::run())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires interactive XDG Desktop Portal approval"]
     async fn portal_smoke() {
-        let portal = acquire_portal(2).await.expect("acquire portal");
-        eprintln!("PORTAL OK node={} logical={}x{}", portal.node, portal.logical_w, portal.logical_h);
-        let geom = compute_geometry(portal.logical_w, portal.logical_h, Some((2760, 1256)));
-        eprintln!("GEOM out={}x{} render={}x{}", geom.out_w, geom.out_h, geom.render_w, geom.render_h);
-        let fd2 = portal.fd.try_clone().expect("dup fd");
-        let (tx, mut rx) = mpsc::unbounded_channel::<Packet>();
-        let stop = Arc::new(AtomicBool::new(false));
-        let _h = spawn_pipeline(fd2, portal.node, geom, 20, 4000, tx, Arc::clone(&stop)).expect("pipeline");
+        let portal = acquire_portal(2, true).await.expect("acquire portal");
+        eprintln!(
+            "PORTAL OK node={} logical={}x{}",
+            portal.node, portal.logical_w, portal.logical_h
+        );
+        let geom = Geometry::fit(portal.logical_w, portal.logical_h, 1600);
+        let mut encoder = Encoder::video(
+            portal.duplicate_pipewire_fd().unwrap(),
+            portal.node,
+            geom,
+            20,
+        )
+        .unwrap();
         let mut count = 0usize;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            match tokio::time::timeout(Duration::from_millis(500), encoder.packet()).await {
                 Ok(Some(pkt)) => {
                     if count < 5 {
-                        eprintln!("RTP seq={} ts={} mark={} payload={}B", pkt.header.sequence_number, pkt.header.timestamp, pkt.header.marker, pkt.payload.len());
+                        eprintln!(
+                            "RTP seq={} ts={} mark={} payload={}B",
+                            pkt.header.sequence_number,
+                            pkt.header.timestamp,
+                            pkt.header.marker,
+                            pkt.payload.len()
+                        );
                     }
                     count += 1;
                 }
                 _ => {}
             }
         }
-        stop.store(true, Ordering::Release);
+        encoder.close().await;
+        portal.close_remote().await;
         eprintln!("TOTAL RTP PACKETS={count}");
         assert!(count > 0, "no RTP packets produced");
     }
 }
+#[cfg(test)]
+#[path = "expand_loopback.rs"]
+mod loopback;

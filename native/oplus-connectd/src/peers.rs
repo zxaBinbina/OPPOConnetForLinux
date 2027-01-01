@@ -123,7 +123,7 @@ impl Peers {
             .devices
             .push(json!({"device_id":id, "peer":peer.to_string(),
             "transport":if usb {"usb"} else {"lan"}, "file_ready":false, "management_ready":false,
-            "key_mouse_api":1,"device_type":mobile.kind,"device_name":mobile.name}));
+            "key_mouse_api":1,"expand_api":2,"device_type":mobile.kind,"device_name":mobile.name}));
         self.publish(&mut state, first);
         Some(Connection {
             peers: self.clone(),
