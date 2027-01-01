@@ -21,6 +21,7 @@ mod cast_audio;
 mod cast_unlock;
 mod cast_webrtc;
 mod expand_cast;
+mod expand_layout;
 mod key_mouse;
 mod remote_media;
 mod remote_video;
@@ -1150,7 +1151,7 @@ async fn serve_datatrans(
                                             let pc_id = paths::device_id_bytes();
                                             let remote_id_hex = hex::encode(peer_id).to_uppercase();
                                             let (screen_w, screen_h) =
-                                                expand_cast::query_primary_logical_size().await;
+                                                expand_layout::primary_size().await;
                                             match expand_cast::ExpandCastSession::start(
                                                 local_ip.clone(),
                                                 peer_ip.clone(),

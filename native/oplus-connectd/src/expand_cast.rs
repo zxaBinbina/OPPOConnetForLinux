@@ -39,7 +39,7 @@ use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::track::track_local::TrackLocalWriter;
 use webrtc::util::Unmarshal;
 
-use crate::cast;
+use crate::{cast, expand_layout};
 use crate::databus::DataBusMsg;
 
 pub const EXPAND_CAST_PORT: u16 = 7239;
@@ -131,175 +131,6 @@ impl ExpandCastSession {
         self.stop();
         let _ = tokio::time::timeout(Duration::from_millis(1200), &mut self.task).await;
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KscreenOutput {
-    pub name: String,
-    pub enabled: bool,
-    pub priority: u32,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-
-fn strip_ansi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for nc in chars.by_ref() {
-                if nc.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-pub fn parse_kscreen_outputs(raw: &str) -> Vec<KscreenOutput> {
-    let clean = strip_ansi(raw);
-    let mut outputs = Vec::new();
-    let mut current: Option<KscreenOutput> = None;
-    for line in clean.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("Output:") {
-            if let Some(cur) = current.take() {
-                outputs.push(cur);
-            }
-            let mut parts = rest.split_whitespace();
-            let _id = parts.next();
-            let name = parts.next().unwrap_or("").to_string();
-            if !name.is_empty() {
-                current = Some(KscreenOutput {
-                    name,
-                    enabled: false,
-                    priority: 99,
-                    x: 0,
-                    y: 0,
-                    width: 0,
-                    height: 0,
-                });
-            }
-            continue;
-        }
-        if let Some(ref mut cur) = current {
-            if trimmed == "enabled" {
-                cur.enabled = true;
-            } else if let Some(p) = trimmed.strip_prefix("priority ") {
-                if let Ok(v) = p.trim().parse::<u32>() {
-                    cur.priority = v;
-                }
-            } else if let Some(g) = trimmed.strip_prefix("Geometry:") {
-                let mut parts = g.split_whitespace();
-                if let (Some(pos), Some(size)) = (parts.next(), parts.next()) {
-                    if let Some((xs, ys)) = pos.split_once(',') {
-                        if let (Ok(x), Ok(y)) = (xs.parse::<i32>(), ys.parse::<i32>()) {
-                            cur.x = x;
-                            cur.y = y;
-                        }
-                    }
-                    if let Some((ws, hs)) = size.split_once('x') {
-                        if let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>()) {
-                            cur.width = w;
-                            cur.height = h;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(cur) = current {
-        outputs.push(cur);
-    }
-    outputs
-}
-
-async fn query_kscreen_outputs() -> Vec<KscreenOutput> {
-    let out = match tokio::process::Command::new("kscreen-doctor")
-        .arg("-o")
-        .output()
-        .await
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
-    };
-    parse_kscreen_outputs(&String::from_utf8_lossy(&out.stdout))
-}
-
-pub async fn query_primary_logical_size() -> (u32, u32) {
-    let outputs = query_kscreen_outputs().await;
-    if let Some(primary) = outputs
-        .iter()
-        .filter(|o| o.enabled && o.width > 0 && o.height > 0)
-        .min_by_key(|o| o.priority)
-    {
-        return (primary.width, primary.height);
-    }
-    (1920, 1080)
-}
-
-fn outputs_overlap(a: &KscreenOutput, b: &KscreenOutput) -> bool {
-    if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
-        return false;
-    }
-    let ax2 = a.x + a.width as i32;
-    let ay2 = a.y + a.height as i32;
-    let bx2 = b.x + b.width as i32;
-    let by2 = b.y + b.height as i32;
-    a.x < bx2 && ax2 > b.x && a.y < by2 && ay2 > b.y
-}
-
-async fn position_new_virtual_output(before: &[KscreenOutput]) {
-    let before_names: std::collections::HashSet<&str> =
-        before.iter().map(|o| o.name.as_str()).collect();
-    let right_edge = before
-        .iter()
-        .filter(|o| o.enabled && o.width > 0)
-        .map(|o| o.x + o.width as i32)
-        .max()
-        .unwrap_or(1920);
-    for attempt in 0..5 {
-        tokio::time::sleep(Duration::from_millis(if attempt == 0 { 250 } else { 300 })).await;
-        let now = query_kscreen_outputs().await;
-        if now.is_empty() {
-            return;
-        }
-        let new_outs: Vec<&KscreenOutput> = now
-            .iter()
-            .filter(|o| o.enabled && !before_names.contains(o.name.as_str()))
-            .collect();
-        if new_outs.is_empty() {
-            continue;
-        }
-        info!("ExpandCast virtual display detected via kscreen-doctor: {new_outs:?}");
-        for virt in new_outs {
-            let overlaps_existing = before
-                .iter()
-                .any(|orig| orig.enabled && outputs_overlap(orig, virt));
-            if overlaps_existing {
-                let arg = format!("output.{}.position.{},0", virt.name, right_edge);
-                info!(
-                    "ExpandCast virtual output {} overlaps primary at ({},{} {}x{}) -> relocating with `kscreen-doctor {arg}`",
-                    virt.name, virt.x, virt.y, virt.width, virt.height
-                );
-                let _ = tokio::process::Command::new("kscreen-doctor")
-                    .arg(&arg)
-                    .output()
-                    .await;
-            }
-        }
-        let after = query_kscreen_outputs().await;
-        info!("ExpandCast kscreen outputs after virtual placement: {after:?}");
-        return;
-    }
-    let now = query_kscreen_outputs().await;
-    info!("ExpandCast kscreen outputs (no new output detected): {now:?}");
 }
 
 pub fn dbs_msg(
@@ -1024,11 +855,6 @@ pub(crate) async fn acquire_remote_portal(restore_token: Option<&str>) -> Result
 async fn acquire_portal_with_persistence(
     mode: u8, persist: bool, restore_token: Option<&str>,
 ) -> Result<PortalSession> {
-    let before_outputs = if mode == 1 {
-        query_kscreen_outputs().await
-    } else {
-        Vec::new()
-    };
     let conn = zbus::Connection::session().await.context("session D-Bus")?;
 
     // CreateSession on RemoteDesktop (shared session for input + screencast).
@@ -1140,9 +966,6 @@ async fn acquire_portal_with_persistence(
     info!(
         "ExpandCast portal stream: node={node} size={lw}x{lh} devices={devices} mode={mode}"
     );
-    if mode == 1 {
-        position_new_virtual_output(&before_outputs).await;
-    }
     Ok(PortalSession {
         conn,
         session_path: session_handle,
@@ -1521,7 +1344,8 @@ async fn run_media(
     stop_flag: Arc<AtomicBool>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
-    let portal = match acquire_portal(_config.mode).await {
+    let before = if _config.mode == 1 { expand_layout::snapshot().await } else { None };
+    let mut portal = match acquire_portal(_config.mode).await {
         Ok(p) => p,
         Err(e) => {
             warn!("ExpandCast portal capture failed: {e}");
@@ -1529,6 +1353,18 @@ async fn run_media(
             return;
         }
     };
+    let layout = if let Some(before) = before {
+        match expand_layout::Layout::apply(&before, (portal.logical_w, portal.logical_h), Default::default()).await {
+            Ok(layout) => {
+                (portal.logical_w, portal.logical_h) = layout.size;
+                Some(layout)
+            }
+            Err(_) => {
+                warn!("ExpandCast left the unrecognized screen layout unchanged");
+                None
+            }
+        }
+    } else { None };
     let phone = *peer_size_rx.borrow();
     let geom = compute_geometry(portal.logical_w, portal.logical_h, phone);
     let logical = (portal.logical_w, portal.logical_h);
@@ -1536,6 +1372,8 @@ async fn run_media(
         Ok(fd) => fd,
         Err(e) => {
             warn!("ExpandCast duplicate PipeWire fd failed: {e}");
+            if let Some(layout) = layout { let _ = layout.restore().await; }
+            portal.close_remote().await;
             return;
         }
     };
@@ -1548,6 +1386,8 @@ async fn run_media(
         Ok(h) => h,
         Err(e) => {
             warn!("ExpandCast encoder spawn failed: {e}");
+            if let Some(layout) = layout { let _ = layout.restore().await; }
+            portal.close_remote().await;
             return;
         }
     };
@@ -1628,6 +1468,8 @@ async fn run_media(
     stop_flag.store(true, Ordering::Release);
     track_task.abort();
     audio_track_task.abort();
+    if let Some(layout) = layout { let _ = layout.restore().await; }
+    portal.close_remote().await;
     info!("ExpandCast media session stopped");
 }
 
@@ -1644,24 +1486,6 @@ mod tests {
         let g169 = compute_geometry(1920, 1080, Some((2800, 1272)));
         assert_eq!((g169.out_w, g169.out_h), (1600, 900));
         assert_eq!((g169.render_w, g169.render_h), (1600, 900));
-    }
-
-    #[test]
-    fn parse_kscreen_outputs_extracts_geometry_and_detects_overlap() {
-        let sample = "\x1b[01;32mOutput: \x1b[0;0m1 eDP-1 uuid-1\n\
-            \tenabled\n\
-            \tpriority 1\n\
-            \tGeometry: 0,0 1920x1200\n\
-            Output: 2 Virtual-1 uuid-2\n\
-            \tenabled\n\
-            \tpriority 2\n\
-            \tGeometry: 0,0 1920x1080\n";
-        let outs = parse_kscreen_outputs(sample);
-        assert_eq!(outs.len(), 2);
-        assert_eq!(outs[0].name, "eDP-1");
-        assert_eq!((outs[0].x, outs[0].y, outs[0].width, outs[0].height), (0, 0, 1920, 1200));
-        assert_eq!(outs[1].name, "Virtual-1");
-        assert!(outputs_overlap(&outs[0], &outs[1]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
