@@ -312,6 +312,57 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("sync-notifications")
             self.assertEqual(self.win.property("section"), "notifications")
 
+        def test_notification_templates_expiry_reply_and_masking(self):
+            self.win.resize(880, 620)
+            self.enterContext(patch.object(NativePaths, "backend_available", return_value=True))
+            state = dict(connected=True, selection=2, device_id="021122334455", notification_api=2,
+                         multi_device=True, devices=[{"device_id": "021122334455"}])
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            ring = dict(token="a"*32, selection=2, kind="call", app="手机来电", title="来电示例",
+                        body="请在手机上接听来电", templates=["我在开会，稍后联系。", "有事请留言。"], decline=True)
+            code = dict(token="b"*32, selection=2, kind="code", app="手机验证码", copy=True)
+            notice = dict(token="c"*32, selection=2, kind="common", app="测试应用", title="演示消息",
+                          body="会议地点变更", open=True, reply=True, actions=[dict(id="4", label="标为已读")])
+            def publish(rows):
+                (self.paths.runtime / "oplus-connectd-notifs.json").write_text(json.dumps(rows))
+                self.ctrl.poll()
+                QTest.qWait(100)
+            publish([ring, code, notice])
+            self.win.setProperty("section", "notifications")
+            QTest.qWait(150)
+            self.screenshot("notifications")
+            self.command.reset_mock()
+            self.click("noticeSms-0", wait=180)
+            self.assertFalse(self.item("noticeConfirm").isEnabled())
+            self.click("noticeTemplate-1")
+            self.assertTrue(self.item("noticeConfirm").isEnabled())
+            self.screenshot("notifications-sms")
+            self.command.assert_not_called()
+            publish([code, notice])
+            self.assertFalse(any(i.objectName() == "noticeConfirm" for i in self.items(self.win.contentItem())))
+            self.command.assert_not_called()
+            publish([ring, code, notice])
+            self.click("noticeSms-0", wait=200)
+            self.click("noticeTemplate-0")
+            self.click("noticeConfirm")
+            self.command.assert_called_once()
+            sent = json.loads(self.command.call_args.args[0].removeprefix("notice "))
+            self.assertEqual(sent, dict(token=ring["token"], selection=2, op="sms", value="0"))
+            publish([code, notice])
+            self.click("noticeCopy-0")
+            self.assertEqual(self.command.call_count, 2)
+            self.assertIn('"copy"', self.command.call_args.args[0])
+            self.click("noticeReply-1", wait=180)
+            self.item("noticeReplyInput").setProperty("text", "收到，谢谢。")
+            self.click("noticeConfirm")
+            self.assertIn("收到，谢谢。", self.command.call_args.args[0])
+            self.ctrl.setPreferences(True, True, True)
+            publish([ring, code, notice])
+            self.screenshot("notifications-hidden")
+            self.assertTrue(all(not entry["title"] and not entry["body"] for entry in self.ctrl.notifications))
+            self.assertFalse(any(i.objectName().startswith(("noticeSms-", "noticeReply-", "noticeCopy-"))
+                                 for i in self.items(self.win.contentItem())))
+
         def test_desktop_login_sound_and_copy_only_drop_while_hidden(self):
             from PySide6.QtCore import QMimeData, QPointF
             from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent

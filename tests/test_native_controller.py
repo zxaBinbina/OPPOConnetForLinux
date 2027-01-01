@@ -100,6 +100,51 @@ class StartupReconnectTests(unittest.TestCase):
         preferences = json.loads((self.paths.config / "config.json").read_text())
         self.assertFalse(preferences["Automaticdeviceconnection"])
 
+    def test_notification_commands_require_an_exact_active_row_and_target(self):
+        c = self.controller
+        c.data.update(connected=True, multiDevice=True)
+        c._active_device, c._selection = "aa", 6
+        state = dict(connected=True, device_id="AA", multi_device=True, selection=6, notification_api=2)
+        (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+        entry = dict(kind="common", app="示例", token="f" * 32, selection=6, body="测试通知",
+                     key="hidden", buttons=[], reply=True, actions=[dict(id="0", label="查看")])
+        folder = self.paths.runtime / "oplus-connectd-notifs.json"
+        folder.write_text(json.dumps([entry]))
+        from phone_notifications import rows
+        c.data["notifications"] = rows([entry], state, True, False)
+        self.assertNotIn("hidden", c.notifications[0].values())
+        for token, op, arg in [("a"*32, "reply", "no"), (entry["token"], "button", "42"),
+                               (entry["token"], "reply", "bad\nsecond line"), (entry["token"], "copy", "")]:
+            self.assertFalse(c.notificationAction(token, op, arg))
+        folder.write_text(json.dumps([entry | dict(selection=7)]))
+        self.assertFalse(c.notificationAction(entry["token"], "reply", "changed"))
+        folder.write_text(json.dumps([entry]))
+        self.assertTrue(c.notificationAction(entry["token"], "reply", "好的"))
+        self.assertFalse(c.notificationAction(entry["token"], "reply", "重复"))
+        with self.listener.accept()[0] as sock:
+            command = sock.recv(4096).decode()
+            self.assertTrue(command.startswith("peer aa notice "))
+            self.assertEqual(json.loads(command.removeprefix("peer aa notice ")),
+                             dict(token=entry["token"], selection=6, op="reply", value="好的"))
+        with self.assertRaises(TimeoutError):
+            self.listener.accept()
+
+    def test_notification_compatibility_never_exposes_code_or_stale_buttons(self):
+        from phone_notifications import rows
+        state = dict(connected=True, device_id="AA", selection=1, notification_api=2)
+        code = dict(kind="code", key="otp:123456", title="123456", body="secret", token="f"*32,
+                    selection=1, app="手机验证码", copy=True, reply=True)
+        call = dict(kind="call", selection=1, token="b"*32, templates=[None, "later"], decline=True)
+        data = rows([code, call, None, call | dict(selection=2)], state, True, False)
+        self.assertEqual(len(data), 2)
+        self.assertNotIn("123456", repr(data))
+        self.assertNotIn("secret", repr(data))
+        self.assertTrue(data[0]["copy"])
+        self.assertFalse(data[0]["reply"] or data[1]["templates"])
+        self.assertFalse(rows([code], state, True, True)[0]["copy"])
+        self.assertFalse(rows([code], state, False, False))
+        self.assertFalse(rows([code], state | dict(notification_api=1), True, False)[0]["copy"])
+
     def test_device_model_uses_names_and_status_only_and_targets_the_selected_device(self):
         store = {"devices": {"AA": {"device_name": "手机", "last_ip": "192.0.2.1"},
                              "BB": {"device_name": "平板", "last_ip": "192.0.2.2"}}}

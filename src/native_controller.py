@@ -46,6 +46,7 @@ from cast_controller import CastController
 from key_mouse import KeyMouse
 from desktop_share import DesktopShare
 import desktop_integration
+import phone_notifications
 
 
 def value_property(name, kind, signal):
@@ -252,6 +253,7 @@ class NativeController(QObject):
         self._usb_serials = []
         self._album_key = ""
         self._active_device = ""
+        self._handled_notices = set()
         self._selection = None
         self._upload_target = None
         self.workspace = FileWorkspace(self)
@@ -522,7 +524,9 @@ class NativeController(QObject):
         self._notes_bridge.renew_if_needed()
         if time.monotonic() - self.last_remote_check >= 5.0:
             self.refreshRemoteStatus()
-        notices = self.paths.read_json("oplus-connectd-notifs.json", []) if connected else []
+        notices = phone_notifications.rows(self.paths.read_json(phone_notifications.SNAPSHOT, []) if connected else [],
+                                           state, self.notificationsOn, self.hideDetails)
+        self._handled_notices.intersection_update(row["token"] for row in notices)
         self.update(self.notificationsChanged, notifications=notices)
         self.workspace.check_timeout(time.monotonic())
         if self.data["loading"] and time.monotonic() > self.request_deadline:
@@ -1351,14 +1355,22 @@ class NativeController(QObject):
             else:
                 self.toast.emit("请先下载此文件")
 
-    @Slot(int)
-    def dismiss(self, identifier):
-        self.command(f"dismiss {identifier}")
-
-    @Slot(int, str)
-    def reply(self, identifier, text):
-        if text.strip():
-            self.command(f"reply {identifier} {text.strip()}")
+    @Slot(str, str, str, result=bool)
+    def notificationAction(self, token, op, value):
+        if not self.connected or not self.notificationsOn or (op != "close" and token in self._handled_notices):
+            return False
+        command = phone_notifications.prepare(self.paths, self._active_device, self._selection,
+                                              self.notifications, token, op, value, self.hideDetails)
+        if not command:
+            self.toast.emit("通知已变化或该操作不可用")
+            return False
+        if not self.command(command):
+            return False
+        if op != "close":
+            self._handled_notices.add(token)
+        if op in ("sms", "decline", "reply", "button"):
+            self.toast.emit("已提交请求，请以手机上的结果为准")
+        return True
 
     @Slot(str)
     def copy(self, text):
@@ -1367,6 +1379,8 @@ class NativeController(QObject):
 
     @Slot(bool, bool, bool)
     def setPreferences(self, clipboard, notifications, hide):
+        if not notifications or hide:
+            self.update(self.notificationsChanged, notifications=[])
         self.update(self.preferencesChanged, clipboardOn=clipboard, notificationsOn=notifications, hideDetails=hide)
         self.save_preferences()
         if self.data["connected"]:

@@ -6,7 +6,6 @@ import "."
 Item {
     id: pane
     property string page
-    property int replyId: 0
     signal back()
     signal logout()
     ColumnLayout {
@@ -32,30 +31,9 @@ Item {
                 onToggled: backend.setPreferences(checked, backend.notificationsOn, backend.hideDetails)
             }
         }
-        ListView {
+        NotificationList {
+            Layout.fillWidth: true; Layout.fillHeight: true
             visible: pane.page === "notifications"
-            Layout.fillHeight: true; Layout.fillWidth: true
-            clip: true
-            spacing: 10
-            model: backend.notifications
-            delegate: Rectangle {
-                required property var modelData
-                width: ListView.view.width
-                height: row.height + 32
-                color: Theme.card; radius: 16
-                Column {
-                    id: row
-                    x: 18; y: 16
-                    width: parent.width - 36; spacing: 6
-                    OText { text: modelData.app + (backend.hideDetails ? "" : "  ·  " + modelData.title); width: parent.width; font.weight: Font.Medium }
-                    OText { visible: !backend.hideDetails; text: modelData.body; color: Theme.muted; width: parent.width; wrapMode: Text.Wrap }
-                    Row {
-                        OButton { text: "关闭"; quiet: true; onClicked: backend.dismiss(modelData.id) }
-                        OButton { text: "回复"; quiet: true; onClicked: { pane.replyId = modelData.id; reply.open() } }
-                    }
-                }
-            }
-            OText { anchors.centerIn: parent; visible: !parent.count; text: "暂无手机通知"; color: Theme.muted }
         }
         OText { text: "复制后即可在手机上粘贴"; visible: pane.page === "clipboard"; color: Theme.muted }
         ScrollView {
@@ -88,18 +66,6 @@ Item {
                 OButton { text: "打开云便签"; visible: backend.accountLoggedIn; onClicked: backend.openNotes() }
                 OButton { text: "退出账号"; visible: backend.accountLoggedIn; onClicked: pane.logout() }
             }
-        }
-    }
-    OPanel {
-        id: reply
-        title: "回复手机通知"
-        width: 420; height: 192
-        onOpened: { replyInput.clear(); replyInput.forceActiveFocus() }
-        TextField { id: replyInput; x: 22; width: parent.width - 44; placeholderText: "输入回复内容" }
-        Row {
-            anchors.right: parent.right; anchors.bottom: parent.bottom; anchors.margins: 20; spacing: 10
-            OButton { text: "取消"; onClicked: reply.close() }
-            OButton { text: "回复"; primary: true; enabled: replyInput.text.trim() !== ""; onClicked: { backend.reply(pane.replyId, replyInput.text); reply.close() } }
         }
     }
 }
