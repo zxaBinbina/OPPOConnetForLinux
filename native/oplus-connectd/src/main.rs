@@ -1516,7 +1516,7 @@ async fn serve_datatrans(
                                     };
                                     if let Ok(enc) = cipher.encrypt_frame_compact(&req_json) {
                                         let frame = oaf::frame_tl_data(sid, &enc);
-                                        info!("  <- TX OShare CLI `{line}` on sid={sid} ({}B)", frame.len());
+                                        info!("  <- TX OShare CLI `{verb}` on sid={sid} ({}B)", frame.len());
                                         let _ = stream.write_all(&frame).await;
                                     }
                                 } else {
@@ -1568,7 +1568,7 @@ async fn serve_datatrans(
                                     let paths = split_cli_paths(arg);
                                     let ws_msg = oshare::OShareRouter::build_download_request_ws_msg(&paths, &friendly_name, None, false);
                                     if let Some(ref tx) = oshare_router.ws_client_tx {
-                                        info!("  <- Queuing `get` ({} file(s)) on active OShare WS: {:?}", paths.len(), paths);
+                                        info!("  <- Queuing `get` ({} file(s)) on active OShare WS", paths.len());
                                         let _ = tx.send(ws_msg);
                                     } else {
                                         cmd_seq += 1;
@@ -1576,7 +1576,7 @@ async fn serve_datatrans(
                                         let req_json = oshare_router.build_ws_clientstart_req(&format!("oplus-linux-get-{cmd_seq}"));
                                         if let Ok(enc) = cipher.encrypt_frame_compact(&req_json) {
                                             let frame = oaf::frame_tl_data(sid, &enc);
-                                            info!("  <- TX OShare clientstart for `get {:?}` on sid={sid} ({}B)", paths, frame.len());
+                                            info!("  <- TX OShare clientstart for `get` on sid={sid} ({}B)", frame.len());
                                             let _ = stream.write_all(&frame).await;
                                         }
                                     }
@@ -1634,9 +1634,8 @@ async fn serve_datatrans(
                                                 if let Ok(enc) = cipher.encrypt_frame_compact(&req_json) {
                                                     let frame = oaf::frame_tl_data(sid, &enc);
                                                     info!(
-                                                        "  <- TX OShare serverstart ({local_ip}:{}) for `put {}` ({} file(s), {}B) on sid={sid}",
+                                                        "  <- TX OShare serverstart ({local_ip}:{}) for `put` ({} file(s), {}B) on sid={sid}",
                                                         srv.port,
-                                                        task.summary_name(),
                                                         task.files.len(),
                                                         task.total_size()
                                                     );
@@ -1697,10 +1696,8 @@ async fn serve_datatrans(
                                                 if let Ok(enc) = cipher.encrypt_frame_compact(&req_json) {
                                                     let frame = oaf::frame_tl_data(sid, &enc);
                                                     info!(
-                                                        "  <- TX OShare serverstart ({local_ip}:{}) for `put_edit {}` -> {} ({}B) on sid={sid}",
+                                                        "  <- TX OShare serverstart ({local_ip}:{}) for `put_edit` ({}B) on sid={sid}",
                                                         srv.port,
-                                                        task.summary_name(),
-                                                        remote_path,
                                                         task.total_size()
                                                     );
                                                     let _ = stream.write_all(&frame).await;

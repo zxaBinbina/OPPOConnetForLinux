@@ -192,14 +192,6 @@ impl UploadTask {
         self.files.iter().map(|f| f.size).sum()
     }
 
-    pub fn summary_name(&self) -> String {
-        if self.files.len() == 1 {
-            self.files[0].file_name.clone()
-        } else {
-            format!("{} (+{} more)", self.files[0].file_name, self.files.len().saturating_sub(1))
-        }
-    }
-
     pub fn manifest_json(&self) -> String {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -451,7 +443,7 @@ async fn handle_upload_server_conn(
     let req_str = String::from_utf8_lossy(&hdr_buf[..header_end]).into_owned();
     let first_line = req_str.lines().next().unwrap_or("");
     let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-    info!("OShare Upload Server RX from {peer}: {first_line}");
+    info!("OShare Upload Server RX from {peer}");
 
     let is_ws = req_str
         .lines()
@@ -510,7 +502,7 @@ async fn handle_upload_server_conn(
                         r#"action:1:sendRequest?{{"taskId":"{}","isMessageSend":"true","messageId":"msg_{}"}}"#,
                         task.task_id, task.task_id
                     );
-                    info!("  <- Upload WS TX sendRequest (bigmessage): {}", task.summary_name());
+                    info!("  <- Upload WS TX sendRequest ({} entries)", task.files.len());
                     if let Err(e) = ws.send(Message::Text(msg)).await {
                         warn!("  Upload WS send error: {e}");
                         break;
@@ -544,7 +536,7 @@ async fn handle_upload_server_conn(
                                             t.finish(phase, None);
                                         }
                                         if phase == "done" {
-                                            info!("  *** PHONE CONFIRMED FILE RECEIVED! *** taskId={tid}");
+                                            info!("  *** PHONE CONFIRMED FILE RECEIVED! ***");
                                             #[cfg(not(test))]
                                             let _ = std::process::Command::new("notify-send")
                                                 .args(["-a", "OPPO 互联", "文件已同步到手机", "手机端已完成接收。"])
@@ -629,8 +621,8 @@ async fn handle_upload_server_conn(
             // If phone explicitly asks for `nd_zip: false`, stream raw file; otherwise wrap in store ZIP
             let use_zip = !matches!(req_nd_zip.as_deref(), Some("false") | Some("0"));
             info!(
-                "  Upload HTTP serving {:?} ({}B, nd_zip_req={:?}, use_zip={use_zip})",
-                item.file_name, item.size, req_nd_zip
+                "  Upload HTTP serving {}B (use_zip={use_zip})",
+                item.size
             );
             if !use_zip {
                 let hdr = format!(
@@ -654,8 +646,7 @@ async fn handle_upload_server_conn(
                 tls.flush().await?;
                 let secs = start.elapsed().as_secs_f64().max(0.001);
                 info!(
-                    "  *** UPLOAD STREAMED RAW! *** {:?} ({sent}B in {:.2}s, {:.1} MB/s)",
-                    item.file_name,
+                    "  *** UPLOAD STREAMED RAW! *** ({sent}B in {:.2}s, {:.1} MB/s)",
                     secs,
                     (sent as f64 / (1024.0 * 1024.0)) / secs
                 );
@@ -708,8 +699,7 @@ async fn handle_upload_server_conn(
                 tls.flush().await?;
                 let secs = start.elapsed().as_secs_f64().max(0.001);
                 info!(
-                    "  *** UPLOAD STREAMED ZIP! *** {:?} ({sent}B in {:.2}s, {:.1} MB/s)",
-                    item.file_name,
+                    "  *** UPLOAD STREAMED ZIP! *** ({sent}B in {:.2}s, {:.1} MB/s)",
                     secs,
                     (sent as f64 / (1024.0 * 1024.0)) / secs
                 );
@@ -1031,9 +1021,8 @@ async fn run_ws_client(
                     }
                     Ok(Message::Binary(bin)) => {
                         info!(
-                            "  -> OShare WS RX binary ({}B): hex={}",
-                            bin.len(),
-                            hex::encode(&bin[..bin.len().min(64)])
+                            "  -> OShare WS RX binary ({}B)",
+                            bin.len()
                         );
                     }
                     Ok(Message::Ping(p)) => {
@@ -1107,7 +1096,7 @@ async fn receive_files(
     send_accept_ack: bool,
 ) {
     let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&json_str) else {
-        warn!("  OShare sendRequest invalid JSON: {json_str}");
+        warn!("  OShare sendRequest invalid JSON");
         return;
     };
 
@@ -1128,7 +1117,7 @@ async fn receive_files(
         if let Some(msg_id) = val.get("messageId").and_then(|v| v.as_str()).filter(|s| valid_query_id(s)) {
             let big_path = format!("/bigmessage?taskId={task_id}&messageId={msg_id}");
             for &port in &ports_to_try {
-                info!("  OShare fetching bigmessage: https://{dl_ip}:{port}{big_path}");
+                info!("  OShare fetching bigmessage on :{port}");
                 match https_get_bytes(tls_cfg.clone(), &dl_ip, port, &big_path).await {
                     Ok(bytes) => {
                         info!("OShare manifest received ({}B)", bytes.len());
@@ -1212,7 +1201,7 @@ async fn receive_files(
         } else { (safe_name, advertised, None) };
 
         if !valid_query_id(&task_id) || !valid_query_id(&file_id) {
-            warn!("  OShare WS file entry missing taskId/fileId: {f}");
+            warn!("  OShare WS file entry missing taskId/fileId");
             continue;
         }
 
@@ -1228,23 +1217,23 @@ async fn receive_files(
             let path = format!("/download?taskId={task_c}&fileId={file_id}");
             for &port in &ports_c {
                 let start = Instant::now();
-                info!("  OShare HTTPS GET https://{ip_c}:{port}{path} -> {safe_name:?} (nd_zip={is_folder})");
+                info!("  OShare HTTPS GET on :{port} (nd_zip={is_folder})");
                 match https_download_file(tls_c.clone(), &ip_c, port, &path, &safe_name, is_folder, advertised, progress.clone(), directory.as_deref()).await {
                     Ok((dest, bytes)) => {
                         let secs = start.elapsed().as_secs_f64().max(0.001);
                         let mb_s = (bytes as f64 / (1024.0 * 1024.0)) / secs;
                         info!(
-                            "  *** OSHARE DOWNLOADED! *** {safe_name:?} ({bytes}B in {:.2}s, {:.1} MB/s) -> {:?}",
-                            secs, mb_s, dest
+                            "  *** OSHARE DOWNLOADED! *** ({bytes}B in {:.2}s, {:.1} MB/s)",
+                            secs, mb_s
                         );
                         return Some((dest.file_name()?.to_string_lossy().into_owned(), bytes));
                     }
                     Err(e) => {
-                        warn!("  OShare HTTPS download failed on :{port} for {safe_name:?}: {e}");
+                        warn!("  OShare HTTPS download failed on :{port}: {e}");
                     }
                 }
             }
-            warn!("  Failed to download {safe_name:?} on all ports");
+            warn!("  Failed to download on all ports");
             None
         });
     }
@@ -1352,7 +1341,7 @@ pub async fn https_get_limited(
     let headers_str = String::from_utf8_lossy(&header_buf[..header_end]).into_owned();
     let status_line = headers_str.lines().next().unwrap_or("");
     if status_line.split_whitespace().nth(1) != Some("200") {
-        bail!("HTTP GET {path} failed: {status_line:?}");
+        bail!("HTTP GET failed: {status_line:?}");
     }
     let is_chunked = is_chunked_encoding(&headers_str);
     let content_length = parse_content_length(&headers_str);

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fs;
+use std::io::{IsTerminal, Write};
 #[path = "legacy_transfer.rs"]
 mod legacy_transfer;
 use legacy_transfer::IncomingFile;
@@ -457,14 +457,13 @@ impl OShareRouter {
                         permissions: res.get("permissions").and_then(|v| v.as_i64()).unwrap_or(0),
                     };
                     info!(
-                        "  *** OSHARE READY! *** {} v{} @ https://{}:{} (fileMgrVersion={}, perms={}, defaultPath={:?})",
+                        "  *** OSHARE READY! *** {} v{} @ https://{}:{} (fileMgrVersion={}, perms={})",
                         info_obj.app_name,
                         info_obj.app_version,
                         info_obj.ip,
                         info_obj.port,
                         info_obj.file_mgr_version,
                         info_obj.permissions,
-                        info_obj.default_path,
                     );
                     self.init_info = Some(info_obj);
                     self.ctrl_sid = Some(sid);
@@ -475,7 +474,7 @@ impl OShareRouter {
                     ];
                 }
             }
-            "file.root" => {
+            "file.root" if std::io::stdout().is_terminal() => {
                 info!("  === PHONE STORAGE ROOTS (status={status}) ===");
                 if let Some(arr) = val
                     .pointer("/result/data")
@@ -485,10 +484,9 @@ impl OShareRouter {
                         let name = item.get("name").or_else(|| item.get("fileName")).and_then(|v| v.as_str()).unwrap_or("?");
                         let path = item.get("path").or_else(|| item.get("filePath")).and_then(|v| v.as_str()).unwrap_or("");
                         let cat = item.get("category").or_else(|| item.get("type")).map(|v| v.to_string()).unwrap_or_default();
-                        info!("    - {name}  path={path:?}  type={cat}");
+                        let _ = writeln!(std::io::stdout(), "    - {name:?}  path={path:?}  type={cat}");
                     }
-                } else {
-                    info!("    raw: {}", val);
+
                 }
             }
             "file.path.list" | "file.recently.list" | "file.category.query" if self.foreground => {
@@ -519,9 +517,12 @@ impl OShareRouter {
                         } else {
                             name
                         };
-                        let id = item.get("fileId").map(|v| v.to_string()).unwrap_or_default();
-                        let tag = if is_dir { "[DIR] " } else { "[FILE]" };
-                        info!("    {tag} {display_name} ({size}B, id={id})  {path}");
+                        // Only the interactive CLI needs per-file output. Never
+                        // send directory contents to the desktop client's log.
+                        if std::io::stdout().is_terminal() {
+                            let tag = if is_dir { "[DIR] " } else { "[FILE]" };
+                            let _ = writeln!(std::io::stdout(), "    {tag} {display_name:?} ({size}B)  {path:?}");
+                        }
                         norm.push(serde_json::json!({
                             "name": display_name,
                             "is_dir": is_dir,
@@ -529,21 +530,17 @@ impl OShareRouter {
                             "path": path,
                         }));
                     }
-                    let _ = fs::write(
-                        crate::paths::runtime_file("oplus-connectd-files.json"),
-                        serde_json::json!({
+                    let _ = crate::paths::write_private(
+                        &crate::paths::runtime_file("oplus-connectd-files.json"),
+                        &serde_json::json!({
                             "path": base,
                             "status": status,
                             "items": norm,
                         })
                         .to_string(),
                     );
-                    if arr.len() > 40 {
-                        info!("    ... and {} more", arr.len() - 40);
-                    }
                 } else {
-                    let preview: String = val.to_string().chars().take(500).collect();
-                    info!("  -> OShare {api} (status={status}): {preview}");
+                    info!("  -> OShare {api} (status={status}): no listing");
                 }
             }
             "websocket.request" => {
