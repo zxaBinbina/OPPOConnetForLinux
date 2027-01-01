@@ -41,6 +41,7 @@ from phone_thumbnails import PhoneThumbnails
 from transfer_queue import TransferQueue
 from device_search import SearchController
 from notes_search import NotesSearch
+from client_support import ClientSupport
 import desktop_integration
 
 
@@ -80,6 +81,7 @@ class NativeController(QObject):
     autostartConflict = Property(bool, lambda self: self._autostart[1], notify=autostartChanged)
     search = Property(QObject, lambda self: self._search, constant=True)
     noteSearch = Property(QObject, lambda self: self._note_search, constant=True)
+    support = Property(QObject, lambda self: self._support, constant=True)
     multiDevice = value_property("multiDevice", bool, connectionChanged)
     connectionHint = value_property("connectionHint", str, connectionChanged)
     usbChoices = value_property("usbChoices", "QVariantList", connectionChanged)
@@ -232,6 +234,8 @@ class NativeController(QObject):
         self.workspace = FileWorkspace(self)
         self._search = SearchController(self)
         self._note_search = NotesSearch(self)
+        self._support = ClientSupport(self)
+        self.connectionAdded.connect(lambda: self._support.record("connected"))
         self.thumbnails = PhoneThumbnails(self)
         self._tracked = False
         self._ready_peers = set()
@@ -916,6 +920,10 @@ class NativeController(QObject):
 
     def transfer_finished(self, job):
         action, state = job["action"], job["state"]
+        if state == "done":
+            self._support.record("sent" if action in ("回写", "导入") else "received")
+        elif state != "cancelled":
+            self._support.record("failed")
         if job["device"] != self._active_device:
             return
         if action == "编辑":

@@ -250,6 +250,32 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 engine.deleteLater()
                 QTest.qWait(40)
 
+        def test_updates_and_preview_feedback_on_small_window(self):
+            self.win.resize(880, 620)
+            self.click("settings", wait=220)
+            self.scroll_to("checkUpdates")
+            with patch("client_support.check_updates", side_effect=OSError):
+                self.click("checkUpdates")
+                self.assertIn("无法获取", self.ctrl.support.status)
+            with patch("client_support.check_updates", return_value=("有新提交", "https://github.com/", "查看提交")):
+                self.click("checkUpdates")
+                self.assertEqual(self.ctrl.support.status, "有新提交")
+            self.scroll_to("localCounts")
+            self.click("localCounts")
+            self.assertTrue(self.ctrl.support.countLocally)
+            self.screenshot("support-settings")
+            self.click("settings-help")
+            self.click("feedback", wait=200)
+            self.assertFalse(self.item("feedbackOpen").isEnabled())
+            self.item("feedbackTitle").setProperty("text", "测试问题")
+            self.item("feedbackBody").setProperty("text", "说明演示内容")
+            self.assertFalse(self.item("attachCounts").property("checked"))
+            self.click("attachCounts")
+            self.screenshot("feedback")
+            with patch("client_support.QDesktopServices.openUrl", return_value=True) as browser:
+                self.click("feedbackOpen")
+                self.assertIn("issues/new?", browser.call_args.args[0].toString())
+
         def test_remote_privacy_settings_off_and_inactive_during_session(self):
             self.win.resize(880, 620)
             self.click("settings", wait=200)

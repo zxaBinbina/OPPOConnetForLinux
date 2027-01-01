@@ -14,6 +14,7 @@ OPanel {
     signal help()
     signal support()
     signal about()
+    FeedbackPanel { id: feedback }
     FolderDialog {
         id: downloadPicker
         title: "选择接收目录"
@@ -208,11 +209,35 @@ OPanel {
                 }
                 Setting {
                     label: "客户端版本"
-                    info: productVersion
-                    Link { text: "检查更新"; reason: "非官方 Linux 版未接入官方更新服务" }
+                    info: productVersion + (backend.support.status ? "\n" + backend.support.status : "　Linux 版")
+                    Link {
+                        text: backend.support.updateLink
+                        visible: text !== ""
+                        onClicked: backend.support.open("update")
+                    }
+                    Link {
+                        objectName: "checkUpdates"
+                        text: backend.support.checking ? "检查中…" : "检查更新"
+                        enabled: !backend.support.checking
+                        onClicked: backend.support.check()
+                    }
                 }
                 Setting { label: "关于 OPPO 互联"; Link { text: "查看"; onClicked: panel.about() } }
-                Setting { label: "加入用户体验改进计划"; reason: "非官方 Linux 版未接入官方体验改进计划"; OSwitch {} }
+                Setting {
+                    label: "本地使用统计"
+                    info: "仅在本机记录连接和传输次数。反馈时可选择附上，关闭后清空。"
+                    OSwitch {
+                        objectName: "localCounts"
+                        checked: backend.support.countLocally
+                        Accessible.name: "本地使用统计"
+                        onToggled: backend.support.enableCounts(checked)
+                    }
+                }
+                Setting {
+                    label: "OPPO 用户体验改进计划"
+                    info: "官方计划仅适用于官方客户端"
+                    Link { text: "查看说明"; onClicked: backend.support.open("plan") }
+                }
             }
             Group {
                 visible: panel.tab === "connect"
@@ -335,7 +360,12 @@ OPanel {
                 visible: panel.tab === "help"
                 Setting { label: "连接帮助"; Link { text: "查看"; onClicked: panel.help() } }
                 Setting { label: "支持的设备"; Link { text: "查看"; onClicked: panel.support() } }
-                Setting { label: "意见反馈"; Link { text: "我要反馈"; reason: "非官方 Linux 版未接入官方反馈服务" } }
+                Setting {
+                    label: "意见反馈"
+                    info: "Linux 版问题可在项目页公开反馈"
+                    Link { objectName: "feedback"; text: "我要反馈"; onClicked: feedback.open() }
+                }
+                Setting { label: "OPPO 互联官网"; Link { text: "打开"; onClicked: backend.support.open("support") } }
             }
             Group {
                 visible: panel.tab === "help"
