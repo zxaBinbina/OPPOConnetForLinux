@@ -95,6 +95,11 @@ Item {
             } else selected = [id]
         }
     }
+    function exportCopies(action) {
+        if (pane.trash || pane.selectionReason) return
+        const result = backend.desktopFiles.selection(pane.Window.window, selected, backend.fileRevision, action)
+        if (result === "verify" && pane.entry) verification.verifyFile(selected[0], entry.name, entry.is_dir)
+    }
     function openEntry(index) {
         if (index === undefined || !backend.managementReady) return
         if (trash) { pane.selected = [index]; operate("restore"); return }
@@ -135,6 +140,7 @@ Item {
     }
     Shortcut { sequence: "Ctrl+Shift+N"; enabled: !pane.folderReason && !phoneDialog.visible; onActivated: pane.operate("new") }
     Shortcut { sequence: "Ctrl+C"; enabled: pane.actionKeys && !pane.trash; onActivated: pane.operate("duplicate") }
+    Shortcut { sequence: "Ctrl+Shift+C"; enabled: pane.actionKeys && !pane.trash; onActivated: pane.exportCopies("copy") }
     Shortcut { sequence: "Ctrl+X"; enabled: pane.actionKeys && !pane.trash; onActivated: pane.operate("cut") }
     Shortcut { sequence: "Ctrl+V"; enabled: view.activeFocus && !pane.folderReason && !phoneDialog.visible && !!backend.clipboardLabel; onActivated: pane.operate("paste") }
     Shortcut { sequence: "F2"; enabled: pane.actionKeys && !!pane.entry && !pane.trash; onActivated: pane.operate("rename") }
@@ -541,10 +547,31 @@ Item {
                     anchors.fill: parent
                     hoverEnabled: true
                     acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    property point pressPosition
+                    property int pressRevision: -1
+                    property bool exporting: false
+                    preventStealing: pressed && !pane.trash && !cell.file.bucket
+                    onPressed: event => {
+                        exporting = false
+                        pressPosition = Qt.point(event.x, event.y)
+                        pressRevision = backend.fileRevision
+                    }
+                    onPositionChanged: event => {
+                        if (exporting || !(event.buttons & Qt.LeftButton) || !pressed || pane.trash ||
+                                pressRevision !== backend.fileRevision || cell.file.bucket) return
+                        if (Math.abs(event.x - pressPosition.x) + Math.abs(event.y - pressPosition.y)
+                                < Qt.styleHints.startDragDistance) return
+                        exporting = true
+                        if (!pane.selected.includes(cell.modelData)) pane.select(cell.index, Qt.NoModifier)
+                        pane.exportCopies("drag")
+                    }
+                    onReleased: backend.desktopFiles.release()
+                    onCanceled: backend.desktopFiles.release()
                     ToolTip.visible: containsMouse && !contextMenu.visible && fileName.truncated
                     ToolTip.delay: 800
                     ToolTip.text: cell.file.name || ""
                     onClicked: event => {
+                        if (exporting) return
                         view.forceActiveFocus()
                         view.currentIndex = cell.index
                         if (event.button === Qt.LeftButton || !pane.selected.includes(cell.modelData))
@@ -651,6 +678,7 @@ Item {
             {key:"cut", label:"剪切", reason:pane.selectionReason},
             {key:"edit", label:"编辑并回写", reason:pane.editReason},
             {key:"copy", label:"打开下载副本", reason:pane.editReason},
+            {key:"copyLocal", label:"复制电脑副本", reason:pane.selectionReason},
             {key:"rename", label:"重命名", reason:pane.selectionReason || (!pane.entry ? "请选择单个项目" : "")},
             {key:"move", label:"移动到…", reason:pane.selectionReason},
             {key:"delete", label:"删除", danger:true, reason:pane.selectionReason},
@@ -661,6 +689,7 @@ Item {
             if (key === "download") pane.saveSelection()
             if (key === "edit") backend.editFile(pane.selected[0])
             if (key === "copy") backend.openCopy(pane.selected[0])
+            if (key === "copyLocal") pane.exportCopies("copy")
             if (key === "details") details.open()
             if (["duplicate","cut","move","rename","delete","restore","purge"].includes(key)) pane.operate(key)
         }

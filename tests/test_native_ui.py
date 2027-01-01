@@ -993,6 +993,48 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("confirmAction")
             self.command.assert_called_with("forget BB")
 
+        def test_dragging_completed_phone_copies_and_copying_from_history(self):
+            from PySide6.QtCore import QPoint
+            self.device()
+            self.ctrl._active_device = "aa"
+            self.ctrl._tracked = True
+            self.ctrl._ready_peers = {"aa"}
+            self.ctrl.update(self.ctrl.connectionChanged, managementReady=True)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text('{"connected":true,"device_id":"AA"}')
+            self.click("card-files")
+            self.click("category-0")
+            self.ctrl.update(self.ctrl.filesChanged, loading=False, files=[dict(name="测试.txt", is_dir=False, typeLabel="TXT",
+                path="/storage/emulated/0/测试.txt", sizeLabel="4 B", size=4, bucket="", modified="")])
+            QTest.qWait(100)
+            self.paths.downloads.mkdir(exist_ok=True)
+            destination = self.paths.downloads / "测试.txt"
+            destination.write_text("data")
+            self.ctrl.downloadFiles([0])
+            job = self.ctrl.transfer_queue.jobs[0]
+            report = dict(id=job["id"], device="aa", state="done", saved="测试.txt", bytes=4, total=4)
+            (self.paths.runtime / f"transfer-{job['id']}.json").write_text(json.dumps(report))
+            self.ctrl.transfer_queue.tick()
+            QTest.qWait(80)
+            export = self.enterContext(patch.object(self.ctrl.desktopFiles, "_send", return_value=True))
+            def drag(name):
+                p = self.center(name)
+                QTest.mousePress(self.win, Qt.LeftButton, Qt.NoModifier, p)
+                QTest.mouseMove(self.win, p + QPoint(32, 0), 30)
+                QTest.mouseRelease(self.win, Qt.LeftButton, Qt.NoModifier, p + QPoint(32, 0))
+                QTest.qWait(110)
+                export.assert_called_once_with(self.win, [destination], "drag")
+                export.reset_mock()
+            drag("entry-0")
+            self.click("entry-0", button=Qt.RightButton)
+            self.click("menu-copyLocal")
+            export.assert_called_once_with(self.win, [destination], "copy")
+            export.reset_mock()
+            self.click("clearSelection")
+            self.click("showTransfers", wait=200)
+            drag("dragSaved-0")
+            self.click("copyTransfer-0")
+            export.assert_called_once_with(self.win, [destination], "copy")
+
         def test_file_dialog_preview_and_task_controls(self):
             from PySide6.QtGui import QImage
             self.device()

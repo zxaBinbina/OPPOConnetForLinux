@@ -49,6 +49,7 @@ from desktop_share import DesktopShare
 import desktop_integration
 import phone_notifications
 from phone_handoff import PhoneHandoff
+from desktop_files import DesktopFiles
 
 
 def value_property(name, kind, signal):
@@ -130,6 +131,7 @@ class NativeController(QObject):
     activeTransfers = value_property("activeTransfers", int, transfersChanged)
     files = value_property("files", "QVariantList", filesChanged)
     recentFiles = value_property("recentFiles", "QVariantList", recentChanged)
+    desktopFiles = Property(QObject, lambda self: self._desktop_files, constant=True)
     handoff = Property(QObject, lambda self: self._handoff, constant=True)
     appRelay = value_property("appRelay", bool, preferencesChanged)
     incomingFiles = Property(QObject, lambda self: self._incoming_files, constant=True)
@@ -268,6 +270,7 @@ class NativeController(QObject):
         self.workspace = FileWorkspace(self)
         self._incoming_files = IncomingFiles(self)
         self._handoff = PhoneHandoff(self)
+        self._desktop_files = DesktopFiles(self)
         self._search = SearchController(self)
         self._note_search = NotesSearch(self)
         self._support = ClientSupport(self)
@@ -430,6 +433,7 @@ class NativeController(QObject):
                     deviceName=devices[0]["name"] if devices else "手机")
 
     def _clear_files(self):
+        self._desktop_files.release()
         self._search.disconnect_device()
         self._drag_target = None
         self._upload_target = None
@@ -1708,6 +1712,7 @@ class NativeController(QObject):
         self.timer.stop()
         self._search.clear()
         self._note_search.clear()
+        self._desktop_files.release()
         self._cast.clear()
         self._key_mouse.stop()
         self._share.shutdown()

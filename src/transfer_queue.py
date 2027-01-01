@@ -6,6 +6,7 @@ import time
 
 from native_backend import save_private_json, valid_download_directory, validate_line
 from phone_files import storage_path
+from desktop_files import file_stamp
 
 STATES = {
     "queued": "排队中", "waiting": "等待设备", "running": "正在传输", "confirming": "等待手机确认",
@@ -84,7 +85,8 @@ class TransferQueue:
                              label=job["label"], state=state, status=text, is_dir=job.get("folder", False),
                              progress=min(1., size / total) if total else -1.,
                              cancel=state in {"queued", "running", "waiting", "confirming"},
-                             retry=state in RETRYABLE and job["action"] != CAST_DROP, saved=bool(job.get("saved"))))
+                             retry=state in RETRYABLE and job["action"] != CAST_DROP, saved=bool(job.get("saved")),
+                             exportable=state == "done" and bool(job.get("savedStamp"))))
         self.ui.update(self.ui.transfersChanged, transfers=rows,
                        activeTransfers=sum(j["state"] in ACTIVE | {"queued"} for j in self.jobs))
         if not save:
@@ -123,6 +125,7 @@ class TransferQueue:
                 raise ValueError("请等当前设备的传输结束后再验证")
         stamp = time.strftime("%m-%d %H:%M")
         jobs = []
+        dates = {row.get("path"): row.get("modified", "") for row in getattr(self.ui, "files", [])} if action == "下载" else {}
         for name in paths:
             name = validate_line(str(name))
             if not Path(name).is_absolute() or not PurePosixPath(name).name or ".." in PurePosixPath(name).parts:
@@ -139,6 +142,8 @@ class TransferQueue:
             jobs.append(dict(id=make_id(), action=action, name=PurePosixPath(name).name,
                              device=peer, label=self.ui.deviceName, time=stamp, path=name,
                              target=target, state="queued", folder=name in folders, bytes=0, total=0))
+            if name in dates:
+                jobs[-1]["remoteDate"] = dates[name]
         if jobs:
             self.jobs[0:0] = reversed(jobs)
             if on_queued:
@@ -201,6 +206,8 @@ class TransferQueue:
                             and saved not in ("", ".", "..") and "\0" not in saved):
                         j["saved"] = saved
                         j["directory"] = str(self.ui.paths.downloads)
+                        if j["action"] in ("下载", "预览", "编辑"):
+                            j["savedStamp"] = file_stamp(self.local_file(j, allow_folder=True))
                     self.ui.transfer_finished(j)
                     continue
             if now - self.activity.get(ident, now) > (8 if j["state"] == "cancelling" else 120):

@@ -48,6 +48,68 @@ class QueueTests(unittest.TestCase):
         (self.paths.runtime / f"transfer-{ident}.json").write_text(json.dumps(message))
         self.queue.tick()
 
+    def test_desktop_export_checks_origin_local_stamp_and_file_list_mime(self):
+        from desktop_files import MARKER, mime_data
+        self.c.data["managementReady"] = True
+        files = self.c.desktopFiles
+        saved = self.paths.downloads / "报告 #.txt"
+        self.c.downloadFiles([0])
+        saved.write_text("test")
+        self.status(self.queue.jobs[0], "done", saved=saved.name)
+        mime = mime_data([saved])
+        self.assertTrue(mime.hasFormat(MARKER))
+        self.assertEqual(mime.urls()[0].toLocalFile(), str(saved))
+        self.assertIn(b"%23", bytes(mime.data("x-special/gnome-copied-files")))
+        self.assertEqual(bytes(mime.data("application/x-kde-cutselection")), b"0")
+        with patch.object(files, "_send", return_value=True) as send:
+            files.selection(None, [0], self.c.fileRevision, "copy")
+            send.assert_called_once_with(None, [saved], "copy")
+            send.reset_mock()
+            self.c.data["files"][0]["modified"] = "later"
+            files.selection(None, [0], self.c.fileRevision, "copy")
+            self.c.data["files"][0]["modified"] = ""
+            files.selection(None, [0], self.c.fileRevision + 1, "copy")
+            files.selection(None, [0, 0], self.c.fileRevision, "copy")
+            saved.unlink()
+            saved.write_text("changed")
+            files.selection(None, [0], self.c.fileRevision, "copy")
+            files.saved(None, self.queue.jobs[0]["id"], "copy")
+            saved.unlink()
+            saved.symlink_to(self.state)
+            files.saved(None, self.queue.jobs[0]["id"], "copy")
+            send.assert_not_called()
+
+    def test_drag_waits_for_matching_jobs_and_release_does_not_cancel_download(self):
+        from PySide6.QtCore import Qt
+        from unittest.mock import Mock
+        self.c.data.update(managementReady=True)
+        files, window = self.c.desktopFiles, Mock()
+        with patch.object(files, "_send") as send, patch("desktop_files.QGuiApplication.mouseButtons", return_value=Qt.LeftButton):
+            files.selection(window, [0, 1], self.c.fileRevision, "drag")
+            self.assertTrue(files.preparing)
+            files.release()
+            self.assertFalse(files.preparing)
+            self.assertEqual(len(self.queue.jobs), 2)
+            files.selection(window, [0, 1], self.c.fileRevision, "drag")
+            self.assertEqual(len(self.queue.jobs), 2)
+            second, first = self.queue.jobs
+            paths = []
+            for j in (first, second):
+                send.assert_not_called()
+                paths.append(self.paths.downloads / j["name"])
+                paths[-1].write_text("test")
+                self.status(j, "done", saved=j["name"])
+                files.tick()
+            self.assertFalse(files.preparing)
+            send.assert_called_once_with(window, paths, "drag")
+            send.reset_mock()
+            paths[0].unlink()
+            files.selection(window, [0, 1], self.c.fileRevision, "drag")
+            self.c._selection = 4
+            files.tick()
+            self.assertFalse(files.preparing)
+            send.assert_not_called()
+
     def test_sequential_progress_cancel_retry_and_late_ack(self):
         self.c.downloadFiles([0, 1])
         self.assertEqual(self.command.call_count, 1)
