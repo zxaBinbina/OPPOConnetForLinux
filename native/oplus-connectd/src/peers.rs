@@ -155,6 +155,24 @@ impl Peers {
         }
     }
 
+    pub fn files_unavailable(&self, id: &str) {
+        let mut state = self.lock();
+        let selected = state.devices.first().is_some_and(|p| p["device_id"] == id);
+        if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
+            entry["file_ready"] = json!(false);
+            entry["management_ready"] = json!(false);
+            if let Some(fields) = entry.as_object_mut() {
+                for key in ["transfer_api", "thumbnail_api", "default_path", "permissions", "version"] {
+                    fields.remove(key);
+                }
+            }
+            if selected {
+                self.write("oplus-connectd-files.json", &json!({}));
+            }
+            self.publish(&mut state, false);
+        }
+    }
+
     pub fn ready(&self, id: &str, info: &crate::oshare::OShareInitInfo) {
         let mut state = self.lock();
         if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
@@ -299,6 +317,12 @@ mod tests {
         assert_eq!(status()["device_id"], b);
         assert_eq!(status()["transport"], "usb");
         assert_eq!(status()["file_ready"], true);
+        peers.files_unavailable(b);
+        assert_eq!(status()["file_ready"], false);
+        assert_eq!(status()["management_ready"], false);
+        assert!(status().get("default_path").is_none());
+        assert!(status().get("transfer_api").is_none());
+        assert_eq!(status()["connected"], true);
         drop(second);
         assert_eq!(status()["device_id"], a);
         assert!(peers.any.load(Ordering::SeqCst));

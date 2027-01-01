@@ -1502,6 +1502,7 @@ async fn serve_datatrans(
                                 }
                             }
                             "root" | "ls" | "recent" => {
+                                if !oshare_router.management_ready() { continue; }
                                 if let (Some(sid), Some(ref mut cipher)) = (oshare_router.ctrl_sid, app_cipher.as_mut()) {
                                     cmd_seq += 1;
                                     let session_id = format!("oplus-linux-{cmd_seq}");
@@ -1548,6 +1549,7 @@ async fn serve_datatrans(
                             "oshare_raw" => {
                                 if !arg.is_empty() {
                                     if let (Some(sid), Some(ref mut cipher)) = (oshare_router.ctrl_sid, app_cipher.as_mut()) {
+                                        if !oshare_router.management_ready() { continue; }
                                         if let Ok(enc) = cipher.encrypt_frame_compact(arg.as_bytes()) {
                                             let frame = oaf::frame_tl_data(sid, &enc);
                                             info!("  <- TX OShare RAW from Electron on sid={sid} ({}B)", frame.len());
@@ -1562,6 +1564,7 @@ async fn serve_datatrans(
                                 }
                             }
                             "get" => {
+                                if oshare_router.init_info.is_none() { continue; }
                                 if arg.is_empty() {
                                     warn!("Usage: get <phone_path> [phone_path2 ...]  (e.g. get /storage/emulated/0/Download/file.jpg)");
                                 } else if let (Some(sid), Some(ref mut cipher)) = (oshare_router.ctrl_sid, app_cipher.as_mut()) {
@@ -2840,7 +2843,10 @@ async fn serve_datatrans(
                                                             let management_ready = oshare_router.management_ready();
                                                             oshare_router.foreground = peers.selected(&oshare_router.peer_device_id).is_some();
                                                             let replies = oshare_router.handle_data(sid, payload_for_router);
-                                                            if !ready {
+                                                            if management_ready && !oshare_router.management_ready() {
+                                                                pending_oshare_raw.clear();
+                                                                peers.files_unavailable(&oshare_router.peer_device_id);
+                                                            } else if !ready {
                                                                 if let Some(info) = &oshare_router.init_info {
                                                                     peers.ready(&oshare_router.peer_device_id, info);
                                                                 } else if !management_ready && oshare_router.management_ready() {
@@ -2849,11 +2855,9 @@ async fn serve_datatrans(
                                                             }
                                                             for reply_bytes in replies {
                                                                 let out_bytes = if decrypted.is_some() {
-                                                                    if let Some(ref mut cipher) = app_cipher {
-                                                                        cipher.encrypt_frame_compact(&reply_bytes).unwrap_or(reply_bytes)
-                                                                    } else {
-                                                                        reply_bytes
-                                                                    }
+                                                                    let Some(cipher) = app_cipher.as_mut() else { continue; };
+                                                                    let Ok(encrypted) = cipher.encrypt_frame_compact(&reply_bytes) else { continue; };
+                                                                    encrypted
                                                                 } else {
                                                                     reply_bytes
                                                                 };
@@ -2861,7 +2865,7 @@ async fn serve_datatrans(
                                                                 info!("  <- TX OShare RPC on session={sid} ({}B)", frame.len());
                                                                 let _ = stream.write_all(&frame).await;
                                                             }
-                                                            if oshare_router.foreground && !pending_oshare_raw.is_empty() {
+                                                            if oshare_router.foreground && oshare_router.management_ready() && !pending_oshare_raw.is_empty() {
                                                                 if let (Some(os_sid), Some(ref mut cipher)) = (oshare_router.ctrl_sid, app_cipher.as_mut()) {
                                                                     for queued in pending_oshare_raw.drain(..) {
                                                                         if let Ok(enc) = cipher.encrypt_frame_compact(queued.as_bytes()) {

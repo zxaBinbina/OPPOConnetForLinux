@@ -136,6 +136,9 @@ pub fn build_mtls_config(info_obj: &OShareInitInfo) -> Result<Arc<ClientConfig>>
 
     let ca = rustls_pemfile::certs(&mut BufReader::new(info_obj.ca_cert.as_bytes()))
         .next().transpose()?.ok_or_else(|| anyhow!("Missing OShare CA certificate"))?;
+    let (rest, _) = x509_parser::parse_x509_certificate(ca.as_ref())
+        .map_err(|_| anyhow!("Invalid OShare CA certificate"))?;
+    anyhow::ensure!(rest.is_empty(), "Trailing data in OShare CA certificate");
     let config = ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(OShareCertVerifier::PhoneCa(ca)))
@@ -1724,7 +1727,7 @@ fn notify_file_received(file_name: &str, bytes: u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1874,7 +1877,7 @@ mod tests {
         assert!(stream_chunked_to_writer(&mut cursor, &[], &mut Vec::new()).await.is_err());
     }
 
-    pub(super) fn test_identity() -> Result<OShareInitInfo> {
+    pub(crate) fn test_identity() -> Result<OShareInitInfo> {
         let dir = DownloadStage::new(&std::env::temp_dir())?;
         let openssl = |args: &[&str]| -> Result<()> {
             let out = std::process::Command::new("openssl").current_dir(&dir.0).args(args).output()?;

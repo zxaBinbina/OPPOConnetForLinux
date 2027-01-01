@@ -62,8 +62,10 @@ enum ManagementCheck {
     #[default]
     Idle,
     Waiting(std::time::Instant),
-    Sent(String),
+    Permissions(String),
+    CrossFile(String),
     Denied,
+    Disabled,
     Ready,
 }
 
@@ -96,21 +98,43 @@ impl OShareRouter {
         if self.init_info.is_some() || now.saturating_duration_since(start).as_secs() < 6 {
             return None;
         }
-        let sid = self.ctrl_sid?;
+        Some((self.ctrl_sid?, self.permission_request(false)?))
+    }
+
+    fn permission_request(&mut self, cross_file: bool) -> Option<Vec<u8>> {
         let device = crate::discovery::normalize_protocol_device_id(&self.peer_device_id)?;
         let session = format!("permissions-{:032x}", rand::random::<u128>());
-        // AppPermissionsRequest type 3 is query-only. Other types can
-        // prompt for access, so never use them for automatic recovery.
+        // The two read-only requests are distinct. Never send type 4 with
+        // a zero mask: that would launch the phone's authorization dialog.
+        let (kind, mask) = if cross_file { (4, 1) } else { (3, 3) };
         let request = serde_json::json!({
             "api": "app.permissions", "deviceId": device, "sessionId": session,
-            "body": {"deviceId": device, "type": 3, "permissions": 3}
+            "body": {"deviceId": device, "type": kind, "permissions": mask}
         });
-        self.management_check = ManagementCheck::Sent(session);
-        Some((sid, request.to_string().into_bytes()))
+        self.management_check = if cross_file {
+            ManagementCheck::CrossFile(session)
+        } else {
+            ManagementCheck::Permissions(session)
+        };
+        Some(request.to_string().into_bytes())
     }
 
     pub fn management_ready(&self) -> bool {
         self.init_info.is_some() || matches!(self.management_check, ManagementCheck::Ready)
+    }
+
+    fn stop_file_access(&mut self, state: ManagementCheck) {
+        self.management_check = state;
+        self.init_info = None;
+        self.transfers.close();
+        self.preparing.abort_all();
+        self.folder_lookups.clear();
+        self.pending_downloads.clear();
+        self.active_ws_endpoint = None;
+        self.ws_client_tx = None;
+        self.upload_server = None;
+        self.active_rx = None;
+        self.last_list_path.clear();
     }
 
     pub async fn cancel_transfer(&mut self, id: &str) {
@@ -413,13 +437,30 @@ impl OShareRouter {
         let status = val.get("statusCode").and_then(|v| v.as_i64()).unwrap_or(-1);
         match api {
             "app.permissions" if self.ctrl_sid == Some(sid) && self.init_info.is_none() => {
-                let ManagementCheck::Sent(session) = &self.management_check else { return vec![]; };
-                if val["sessionId"].as_str() != Some(session.as_str()) { return vec![]; }
-                self.management_check = if status == 0 && val["result"]["result"].as_i64() == Some(3) {
-                    ManagementCheck::Ready
-                } else {
-                    ManagementCheck::Denied
+                let (session, cross_file) = match &self.management_check {
+                    ManagementCheck::Permissions(id) => (id, false),
+                    ManagementCheck::CrossFile(id) => (id, true),
+                    _ => return vec![],
                 };
+                if val["sessionId"].as_str() != Some(session.as_str()) { return vec![]; }
+                let value = val["result"]["result"].as_i64();
+                self.management_check = match (status, cross_file, value) {
+                    (0, false, Some(3)) => return self.permission_request(true).into_iter().collect(),
+                    (0, true, Some(1)) => ManagementCheck::Ready,
+                    (0, true, Some(0)) => ManagementCheck::Disabled,
+                    _ => ManagementCheck::Denied,
+                };
+            }
+            "push.cross.switch" | "push.state.changed" if self.ctrl_sid == Some(sid)
+                && (api == "push.cross.switch" || val["result"]["type"] == 0) => {
+                match val["result"]["state"].as_i64() {
+                    Some(0) => self.stop_file_access(ManagementCheck::Disabled),
+                    Some(1) if matches!(self.management_check, ManagementCheck::Disabled | ManagementCheck::Denied) => {
+                        // A switch event alone never restores access or stale TLS credentials.
+                        return self.permission_request(false).into_iter().collect();
+                    }
+                    _ => {}
+                }
             }
             "file.list.search" if self.ctrl_sid == Some(sid) => {
                 let Some(session) = val["sessionId"].as_str() else { return Vec::new(); };
@@ -439,10 +480,27 @@ impl OShareRouter {
                 }
             }
             "init.connected" if self.ctrl_sid == Some(sid) => {
-                if let Some(res) = val.get("result").filter(|r| r.is_object() && !r["port"].is_null()) {
+                if status != 0 || matches!(self.management_check, ManagementCheck::Disabled) {
+                    return vec![];
+                }
+                if let Some(res) = val.get("result").filter(|r| r.is_object()) {
+                    // OShare uses -1 for the default (enabled) cross-file switch.
+                    // Older clients may omit it entirely.
+                    if res.get("crossLinkState").is_some_and(|v| !matches!(v.as_i64(), Some(-1 | 1))) {
+                        self.stop_file_access(ManagementCheck::Disabled);
+                        return vec![];
+                    }
+                    let Some(permissions) = res["permissions"].as_i64() else { return vec![]; };
+                    if permissions != 3 {
+                        self.stop_file_access(ManagementCheck::Denied);
+                        return vec![];
+                    }
+                    let Some(port) = res["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0) else {
+                        return vec![];
+                    };
                     let info_obj = OShareInitInfo {
                         ip: res.get("ip").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        port: res.get("port").and_then(|v| v.as_u64().and_then(|n|n.try_into().ok())).unwrap_or(0),
+                        port,
                         ca_cert: res.get("caCert").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         client_cert: res.get("clientCert").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         client_pri_key: res.get("clientPriKey").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -454,8 +512,12 @@ impl OShareRouter {
                         file_mgr_version: res.get("fileMgrVersion").and_then(|v| v.as_i64().or_else(||v.as_str()?.parse().ok())).unwrap_or(0),
                         app_name: res.get("appName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         app_version: res.get("appVersion").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        permissions: res.get("permissions").and_then(|v| v.as_i64()).unwrap_or(0),
+                        permissions,
                     };
+                    if crate::oshare_transfer::build_mtls_config(&info_obj).is_err() {
+                        warn!("Ignoring incomplete OShare transfer identity");
+                        return vec![];
+                    }
                     info!(
                         "  *** OSHARE READY! *** {} v{} @ https://{}:{} (fileMgrVersion={}, perms={})",
                         info_obj.app_name,
@@ -466,6 +528,7 @@ impl OShareRouter {
                         info_obj.permissions,
                     );
                     self.init_info = Some(info_obj);
+                    self.management_check = ManagementCheck::Ready;
                     self.ctrl_sid = Some(sid);
                     info!("  Interactive CLI ready! Type: root | ls [path] | recent | get <phone_path> | put <local_path> | help");
                     return vec![
@@ -474,7 +537,7 @@ impl OShareRouter {
                     ];
                 }
             }
-            "file.root" if std::io::stdout().is_terminal() => {
+            "file.root" if self.management_ready() && std::io::stdout().is_terminal() => {
                 info!("  === PHONE STORAGE ROOTS (status={status}) ===");
                 if let Some(arr) = val
                     .pointer("/result/data")
@@ -489,7 +552,8 @@ impl OShareRouter {
 
                 }
             }
-            "file.path.list" | "file.recently.list" | "file.category.query" if self.foreground => {
+            "file.path.list" | "file.recently.list" | "file.category.query"
+                if self.foreground && self.management_ready() && self.ctrl_sid == Some(sid) => {
                 let items = val
                     .pointer("/result/data/result")
                     .and_then(|v| v.as_array())
@@ -543,7 +607,7 @@ impl OShareRouter {
                     info!("  -> OShare {api} (status={status}): no listing");
                 }
             }
-            "websocket.request" => {
+            "websocket.request" if self.ctrl_sid == Some(sid) => {
                 if let Some(body) = val.get("body") {
                     let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
                     // Use the authenticated connection's route. A USB phone
@@ -619,6 +683,25 @@ mod management_tests {
         json!({"api":"app.permissions","sessionId":request["sessionId"],"statusCode":0,"result":{"result":3}})
     }
 
+    fn switch_reply(router: &mut OShareRouter, permissions: &Value) -> Value {
+        let replies = router.handle_data(10, permissions.to_string().as_bytes());
+        assert_eq!(replies.len(), 1);
+        let request: Value = serde_json::from_slice(&replies[0]).unwrap();
+        assert_eq!(request["api"], "app.permissions");
+        assert_eq!(request["body"], json!({"deviceId":DEVICE,"type":4,"permissions":1}));
+        assert_ne!(request["sessionId"], permissions["sessionId"]);
+        assert!(!router.management_ready());
+        json!({"api":"app.permissions","sessionId":request["sessionId"],"statusCode":0,"result":{"result":1}})
+    }
+
+    fn initialization() -> Value {
+        let identity = crate::oshare_transfer::tests::test_identity().unwrap();
+        json!({"api":"init.connected","statusCode":0,"result":{
+            "permissions":3,"port":49897,"fileMgrVersion":2000,"crossLinkState":-1,
+            "caCert":identity.ca_cert,"clientCert":identity.client_cert,"clientPriKey":identity.client_pri_key
+        }})
+    }
+
     #[test]
     fn permission_reply_is_bound_to_the_control_channel_and_query() {
         let mut router = channel();
@@ -631,12 +714,76 @@ mod management_tests {
         router.handle_data(10, wrong.to_string().as_bytes());
         router.handle_data(11, reply.to_string().as_bytes());
         assert!(!router.management_ready());
+        let switch = switch_reply(&mut router, &reply);
         router.handle_data(10, reply.to_string().as_bytes());
+        router.handle_data(11, switch.to_string().as_bytes());
+        assert!(!router.management_ready());
+        router.handle_data(10, switch.to_string().as_bytes());
         assert!(router.management_ready());
         assert!(router.init_info.is_none());
-        let init = br#"{"api":"init.connected","result":{"port":49897,"fileMgrVersion":2000}}"#;
-        router.handle_data(10, init);
+        router.handle_data(10, initialization().to_string().as_bytes());
         assert_eq!(router.init_info.as_ref().unwrap().file_mgr_version, 2000);
+    }
+
+    #[test]
+    fn invalid_or_disabled_switch_cannot_grant_management() {
+        for (status, state) in [(0, 0), (0, -1), (0, 3), (1, 1)] {
+            let mut router = channel();
+            let permission = delayed(&mut router);
+            let mut reply = switch_reply(&mut router, &permission);
+            let valid = reply.clone();
+            reply["result"]["result"] = json!(state);
+            reply["statusCode"] = json!(status);
+            router.handle_data(10, reply.to_string().as_bytes());
+            router.handle_data(10, valid.to_string().as_bytes());
+            assert!(!router.management_ready());
+        }
+    }
+
+    #[test]
+    fn switch_off_clears_access_and_rejects_late_results() {
+        let mut router = channel();
+        let init = initialization().to_string();
+        router.handle_data(10, init.as_bytes());
+        assert!(router.management_ready());
+        router.handle_data(10, br#"{"api":"push.state.changed","result":{"state":0,"type":1}}"#);
+        let off = br#"{"api":"push.cross.switch","result":{"state":0}}"#;
+        router.handle_data(11, off);
+        assert!(router.management_ready());
+        router.handle_data(10, off);
+        router.handle_data(10, init.as_bytes());
+        assert!(!router.management_ready());
+        assert!(router.init_info.is_none());
+        let on = br#"{"api":"push.state.changed","result":{"type":0,"state":1}}"#;
+        let request = router.handle_data(10, on);
+        let request: Value = serde_json::from_slice(&request[0]).unwrap();
+        assert_eq!(request["body"]["type"], 3);
+        assert!(router.handle_data(10, on).is_empty());
+        assert!(!router.management_ready());
+    }
+
+    #[test]
+    fn initialization_checks_status_permissions_port_and_tls_material() {
+        let good = initialization();
+        for (field, value) in [
+            ("permissions", json!(0)), ("permissions", json!(1)), ("permissions", json!(2)),
+            ("crossLinkState", json!(0)), ("port", json!(0)), ("port", json!(65536)),
+            ("port", json!("49897")), ("port", json!(null)), ("caCert", json!("")),
+            ("caCert", json!("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")),
+            ("clientPriKey", json!("")), ("clientCert", json!("invalid")),
+        ] {
+            let mut router = channel();
+            let mut bad = good.clone();
+            bad["result"][field] = value;
+            router.handle_data(10, bad.to_string().as_bytes());
+            assert!(!router.management_ready(), "accepted invalid {field}");
+            assert!(router.init_info.is_none());
+        }
+        let mut router = channel();
+        let mut bad = good;
+        bad["statusCode"] = json!(1);
+        router.handle_data(10, bad.to_string().as_bytes());
+        assert!(!router.management_ready());
     }
 
     #[test]
@@ -660,7 +807,7 @@ mod management_tests {
         router.service_accepted(PROFILE, &[10]);
         router.handle_data(10, br#"{"api":"init.connected","result":{}}"#);
         assert!(!router.management_ready());
-        router.handle_data(10, br#"{"api":"init.connected","result":{"port":49897}}"#);
+        router.handle_data(10, initialization().to_string().as_bytes());
         assert!(router.management_ready());
         assert!(router.management_query(Instant::now() + Duration::from_secs(30)).is_none());
     }
