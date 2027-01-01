@@ -55,7 +55,8 @@ async fn run() -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let jobs = book.clone();
     let client = tokio::spawn(async move {
-        run_ws_client("127.0.0.1", port, &info, &mut rx, &mut vec![], jobs).await
+        let tls = build_mtls_config(&info)?;
+        run_ws_client("127.0.0.1", port, &info, &mut rx, &mut vec![], jobs, tls).await
     });
     let ssl = accept.accept(listener.accept().await?.0).await?;
     let mut ws = tokio_tungstenite::accept_async(ssl).await?;
@@ -321,7 +322,8 @@ async fn legacy_folders() -> Result<()> {
     router.ws_client_tx = Some(tx);
     let jobs = router.transfers.clone();
     let client = tokio::spawn(async move {
-        run_ws_client("127.0.0.1", port, &info, &mut rx, &mut vec![], jobs).await
+        let tls = build_mtls_config(&info)?;
+        run_ws_client("127.0.0.1", port, &info, &mut rx, &mut vec![], jobs, tls).await
     });
     let ssl = accept.accept(listener.accept().await?.0).await?;
     let mut ws = tokio_tungstenite::accept_async(ssl).await?;

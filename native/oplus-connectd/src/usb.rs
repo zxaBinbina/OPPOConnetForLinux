@@ -1,5 +1,6 @@
-//! An explicit, authorized USB connection. No wireless adb targets, global
-//! forwards, privilege escalation or fallback to a previously stored LAN address.
+//! The USB selector only accepts physical devices. An existing, explicitly
+//! selected wireless debugging connection may separately attest an OShare
+//! certificate. It is never selected as a USB transport.
 use anyhow::{ensure, Result};
 use serde::Serialize;
 use std::{
@@ -170,6 +171,43 @@ impl Link {
         self.tunnel.is_none()
     }
 
+    /// A short-lived forward to an already paired Android wireless-debugging
+    /// service. Never pair, connect, change ADB settings or switch data routes.
+    pub(crate) async fn for_certificate(serial: &str, peer: IpAddr) -> Result<Self> {
+        let program = PathBuf::from("adb");
+        let services = adb(&program, None, &["mdns", "services"]).await?;
+        ensure!(
+            wireless_service_matches(&services, serial, peer),
+            "ADB target does not match OShare peer"
+        );
+        ensure!(
+            adb(&program, Some(serial), &["get-state"]).await? == "device",
+            "ADB not authorized"
+        );
+        let addresses = adb(
+            &program,
+            Some(serial),
+            &["shell", "ip", "-o", "addr", "show"],
+        )
+        .await?;
+        ensure!(
+            addresses.lines().any(|line| {
+                let mut fields = line.split_whitespace().skip(2);
+                matches!(fields.next(), Some("inet" | "inet6"))
+                    && fields
+                        .next()
+                        .and_then(|addr| addr.split('/').next()?.parse::<IpAddr>().ok())
+                        == Some(peer)
+            }),
+            "Wireless debugger is on another phone"
+        );
+        Ok(Self::new(program, serial.to_owned()))
+    }
+
+    pub(crate) async fn release(&self) {
+        self.lease.release().await;
+    }
+
     pub fn bind(&self, id: &str) -> Result<()> {
         let id = crate::discovery::normalize_protocol_device_id(id)
             .ok_or_else(|| anyhow::anyhow!("Invalid USB peer identity"))?;
@@ -225,6 +263,26 @@ impl Link {
         self.port = self.forward(scp_port).await?;
         self.reverse(REVERSE_PORT).await
     }
+}
+
+fn wireless_service_matches(services: &str, serial: &str, peer: IpAddr) -> bool {
+    if serial.len() > 200 || serial.starts_with('-') || peer.is_loopback() || peer.is_unspecified()
+    {
+        return false;
+    }
+    services.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        let (Some(name), Some(kind), Some(address)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        let kind = kind.trim_end_matches('.');
+        kind == "_adb-tls-connect._tcp"
+            && address
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|socket| socket.ip() == peer)
+            && (serial == format!("{name}.{kind}") || serial == address)
+    })
 }
 
 impl Drop for Link {
@@ -371,6 +429,36 @@ impl Slot {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn wireless_debug_identity_must_match_selected_tls_service_and_peer() {
+        let list = "adb-one\t_adb-tls-connect._tcp\t192.0.2.9:36000\n\
+                    adb-two\t_adb-tls-pairing._tcp\t192.0.2.9:42000\n\
+                    adb-three\t_adb-tls-connect._tcp\t192.0.2.10:31000";
+        let phone = "192.0.2.9".parse().unwrap();
+        let serial = "adb-one._adb-tls-connect._tcp";
+        assert!(wireless_service_matches(list, serial, phone));
+        assert!(wireless_service_matches(list, "192.0.2.9:36000", phone));
+        assert!(!wireless_service_matches(
+            list,
+            serial,
+            "192.0.2.10".parse().unwrap()
+        ));
+        for other in [
+            "",
+            "adb-one",
+            "192.0.2.9:5555",
+            "192.0.2.9:42000",
+            "adb-two._adb-tls-pairing._tcp",
+            "adb-three._adb-tls-connect._tcp",
+        ] {
+            assert!(!wireless_service_matches(list, other, phone));
+        }
+        assert!(devices(&format!("{serial} device model:Phone"))
+            .0
+            .is_empty());
+    }
+
     #[tokio::test]
     async fn usb_requires_bound_identity_and_exact_route() {
         let slot = Slot::default();

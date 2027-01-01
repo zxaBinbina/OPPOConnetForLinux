@@ -30,6 +30,9 @@ mod folder_stream;
 #[path = "legacy_folder.rs"]
 pub(crate) mod legacy_folder;
 
+#[path = "transfer_identity.rs"]
+mod transfer_identity;
+
 const IO_BUF_SIZE: usize = 256 * 1024;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 const DEFAULT_INBOX: &str = "/storage/emulated/0/Download/OPPO Connect";
@@ -51,7 +54,13 @@ fn phone_inbox(path: &str) -> &str {
 }
 
 #[derive(Debug)]
-struct OShareCertVerifier(CertificateDer<'static>);
+enum OShareCertVerifier {
+    PhoneCa(CertificateDer<'static>),
+    PairedLeaf(CertificateDer<'static>),
+    /// Only used to read the public certificate over an authenticated ADB
+    /// forward. This verifier always terminates before exchanging app data.
+    ReadCertificate(Arc<std::sync::OnceLock<CertificateDer<'static>>>),
+}
 
 impl ServerCertVerifier for OShareCertVerifier {
     fn verify_server_cert(
@@ -67,11 +76,21 @@ impl ServerCertVerifier for OShareCertVerifier {
         use rustls::{CertificateError, Error::InvalidCertificate};
         use x509_parser::prelude::*;
         let invalid = |_| InvalidCertificate(CertificateError::BadEncoding);
-        let (_, ca) = X509Certificate::from_der(self.0.as_ref()).map_err(invalid)?;
+        let anchor = match self {
+            Self::ReadCertificate(output) => {
+                let _ = output.set(end_entity.clone().into_owned());
+                return Err(InvalidCertificate(CertificateError::UnknownIssuer));
+            }
+            Self::PairedLeaf(pinned) if pinned.as_ref() != end_entity.as_ref() => {
+                return Err(InvalidCertificate(CertificateError::UnknownIssuer));
+            }
+            Self::PairedLeaf(cert) | Self::PhoneCa(cert) => cert,
+        };
+        let (extra, ca) = X509Certificate::from_der(anchor.as_ref()).map_err(invalid)?;
         let (rest, leaf) = X509Certificate::from_der(end_entity.as_ref()).map_err(invalid)?;
         let time = ASN1Time::from_timestamp(now.as_secs() as i64)
             .map_err(|_| InvalidCertificate(CertificateError::BadEncoding))?;
-        if !rest.is_empty() || leaf.issuer() != ca.subject() {
+        if !extra.is_empty() || !rest.is_empty() || leaf.issuer() != ca.subject() {
             return Err(InvalidCertificate(CertificateError::UnknownIssuer));
         }
         if !leaf.validity().is_valid_at(time) || !ca.validity().is_valid_at(time) {
@@ -119,7 +138,7 @@ pub fn build_mtls_config(info_obj: &OShareInitInfo) -> Result<Arc<ClientConfig>>
         .next().transpose()?.ok_or_else(|| anyhow!("Missing OShare CA certificate"))?;
     let config = ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(OShareCertVerifier(ca)))
+        .with_custom_certificate_verifier(Arc::new(OShareCertVerifier::PhoneCa(ca)))
         .with_client_auth_cert(client_certs, client_key)?;
 
     Ok(Arc::new(config))
@@ -808,7 +827,7 @@ fn guess_mime(file_name: &str) -> &'static str {
     }
 }
 
-/// Spawn an mTLS WebSocket client to the phone's OShare transfer server (`wss://<ws_ip>:<ws_port>/websocket`).
+/// Spawn an authenticated TLS WebSocket client to the phone's OShare transfer service.
 /// Returns a sender channel so CLI commands (`get <phone_path>`) can send `downloadRequest` messages on it.
 pub fn spawn_ws_client(
     ws_ip: String,
@@ -829,13 +848,19 @@ pub fn spawn_ws_client(
                 if endpoint.port != 0 { endpoint.port = link.forward(endpoint.port).await?; }
                 (endpoint.ip.clone(),local)
             } else { (ip,port) };
-            run_ws_client(&ip, port, &endpoint, &mut cmd_rx, &mut queued, book.clone()).await
+            let tls = transfer_identity::configuration(&endpoint, &ws_ip, ws_port, usb.as_deref()).await?;
+            run_ws_client(&ip, port, &endpoint, &mut cmd_rx, &mut queued, book.clone(), tls).await
         }.await;
         // Mapping, TLS and HTTP upgrade can fail before the WS loop runs.
         // Fail just this channel's pending downloads, never unrelated uploads.
         cmd_rx.close();
         while let Ok(frame) = cmd_rx.try_recv() {queued.push(frame);}
-        for frame in queued { interrupt_download(&book, &frame); }
+        let reason = if result.as_ref().is_err_and(transfer_identity::is_certificate_error) {
+            "unverified"
+        } else {
+            "interrupted"
+        };
+        for frame in queued { interrupt_download(&book, &frame, reason); }
         if let Err(e) = result {
             warn!("OShare WS client ({ws_ip}:{ws_port}) ended with error: {e}");
         }
@@ -843,11 +868,11 @@ pub fn spawn_ws_client(
     cmd_tx
 }
 
-fn interrupt_download(book: &Book, frame: &str) {
+fn interrupt_download(book: &Book, frame: &str, reason: &'static str) {
     let Some(("action", _, "downloadRequest", body)) = parse_ws_command(frame) else {return;};
     if let Ok(value) = serde_json::from_str(body) {
         if let Some(ticket) = book.find(&task_identifier(&value)) {
-            ticket.finish("interrupted", None);
+            ticket.finish(reason, None);
         }
     }
 }
@@ -859,8 +884,8 @@ async fn run_ws_client(
     ext_rx: &mut mpsc::UnboundedReceiver<String>,
     queued_after_neg: &mut Vec<String>,
     book: Book,
+    tls_cfg: Arc<ClientConfig>,
 ) -> Result<()> {
-    let tls_cfg = build_mtls_config(init_info)?;
     let connector = TlsConnector::from(tls_cfg.clone());
 
     info!("OShare WS: connecting TCP to {ws_ip}:{ws_port}...");
@@ -871,7 +896,7 @@ async fn run_ws_client(
     .await
     .map_err(|_| anyhow!("TCP connect timeout"))??;
     let _ = tcp.set_nodelay(true);
-    info!("OShare WS: TCP connected, starting mTLS handshake (SNI=localhost)...");
+    info!("OShare WS: TCP connected, starting TLS handshake (SNI=localhost)...");
     let server_name = ServerName::try_from("localhost")?;
     let tls_stream = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -879,7 +904,7 @@ async fn run_ws_client(
     )
     .await
     .map_err(|_| anyhow!("mTLS handshake timeout"))??;
-    info!("OShare WS: mTLS handshake OK! Sending WebSocket Upgrade...");
+    info!("OShare WS: TLS handshake OK! Sending WebSocket Upgrade...");
 
     let req = tokio_tungstenite::tungstenite::http::Request::builder()
         .uri("wss://localhost/websocket")
@@ -1027,7 +1052,7 @@ async fn run_ws_client(
         if let Some(ticket) = book.find(id) { ticket.finish("interrupted", None); }
     }
     drop(downloads);
-    while let Ok(frame) = ws_rx.try_recv() {interrupt_download(&book,&frame);}
+    while let Ok(frame) = ws_rx.try_recv() {interrupt_download(&book,&frame,"interrupted");}
     Ok(())
 }
 
