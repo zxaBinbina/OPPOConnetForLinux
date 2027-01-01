@@ -11,14 +11,25 @@ Item {
     readonly property string offline: backend.connected ? "" : "请先连接手机"
     readonly property bool active: sharing ? backend.expandActive || backend.keyMouse.running : backend.cast.mirror
     property bool gaming: backend.cast.game
+    readonly property var share: backend.share
+    readonly property var settingsForMode: mode === 1 ? share.options.extend : share.options.mirror
+    readonly property string deviceType: pane.tablet ? "平板" : "手机"
+    readonly property bool canPlace: pane.sharing && pane.mode === 1 && !pane.active && share.modern
     readonly property bool tablet: !!(backend.devices.length && backend.devices[0].tablet)
     readonly property string blocked: offline || (backend.cast.pending ? "正在建立投屏窗口" :
         sharing && backend.castActive ? "请先结束手机投屏" :
+        sharing && !keys && backend.transport === "usb" ? "请通过局域网连接后再协同" :
         !sharing && (backend.expandActive || backend.keyMouse.running) ? "请先结束屏幕协同" :
         keys && !backend.keyMouse.available ? "当前连接服务暂不支持键鼠共享" : "")
     Connections {
         target: backend.keyMouse
         function onChanged() { if (backend.keyMouse.running) pane.mode = 0 }
+    }
+    Connections {
+        target: backend
+        function onScreenChanged() {
+            if (backend.expandActive && backend.expandMode) pane.mode = backend.expandMode
+        }
     }
     CastApps { id: appPicker }
     Connections {
@@ -32,7 +43,6 @@ Item {
         required property string wallpaper
         required property string name
         radius: 12; color: "black"
-        anchors.verticalCenter: parent.verticalCenter
         Image {
             anchors.fill: parent
             anchors.margins: 3
@@ -52,7 +62,7 @@ Item {
         }
         HoverHandler { id: displayHover }
         ToolTip.visible: displayHover.hovered
-        ToolTip.text: name + " · 请在系统显示设置中调整布局"
+        ToolTip.text: name + (pane.canPlace ? " · 拖动移动设备调整布局" : "")
     }
     Row {
         visible: !pane.sharing
@@ -83,7 +93,12 @@ Item {
                 width: parent.width
                 wrapMode: Text.Wrap; lineHeight: 1.45; color: Theme.muted
                 font.pixelSize: pane.sharing ? 12 : 14
-                text: pane.keys ? backend.keyMouse.status : pane.sharing ? "可将电脑屏幕镜像到手机，或将手机用作副屏。"
+                objectName: "screenDescription"
+                text: pane.keys ? backend.keyMouse.status : pane.sharing ? (pane.share.message ||
+                    (pane.mode === 1 ? "将" + pane.deviceType + "用作扩展屏幕" + (pane.canPlace ? "，拖动设备调整相对位置。" : "。")
+                     : "将电脑画面同步到" + pane.deviceType + "。") +
+                    (pane.share.modern ? (pane.settingsForMode.control ? "允许反控" : "仅观看") +
+                        (pane.settingsForMode.audio ? "，共享系统声音。" : "，仅电脑发声。") : "旧服务可能同时共享电脑声音。"))
                     : backend.transport === "usb" && backend.peer === "127.0.0.1" ?
                         "通过已授权的 USB 调试在手机临时运行 scrcpy 服务，接收画面和所选音频。"
                     : pane.gaming ? "使用手机的电竞投屏模式。请在手机上打开支持的游戏并确认投屏。"
@@ -134,23 +149,71 @@ Item {
                 anchors.topMargin: 10
                 anchors.bottomMargin: 12
             }
-            Row {
+            Item {
+                id: layout
                 visible: pane.sharing && !pane.keys
                 anchors.centerIn: parent
-                width: Math.min(parent.width, 430)
-                height: width * 0.38
-                spacing: 8
+                width: Math.min(parent.width, 430); height: parent.height - 8
+                readonly property string edge: pane.mode === 1 ? pane.settingsForMode.side : "mirror"
+                readonly property bool vertical: edge === "top" || edge === "bottom"
+                readonly property bool portrait: pane.settingsForMode.portrait
+                readonly property real unit: Math.min(width / (vertical ? 236 : 364),
+                    height / (vertical ? portrait ? 288 : 230 : 172))
+                readonly property real gap: 10 * unit
+                readonly property real cx: width / 2
+                readonly property real cy: height / 2
                 Display {
-                    width: (parent.width - 8) * 0.66
+                    id: desktop
+                    objectName: "sharePc"
+                    width: (layout.edge === "mirror" ? 266 : 224) * layout.unit
                     height: width * 0.57
+                    x: layout.cx - width / 2 + (layout.vertical ? 0 : layout.edge === "mirror" ? -24 :
+                        (mobile.width + layout.gap) / 2 * (layout.edge === "left" ? 1 : -1))
+                    y: layout.cy - height / 2 + (layout.vertical ? (mobile.height + layout.gap) / 2 *
+                        (layout.edge === "top" ? 1 : -1) : layout.edge === "mirror" ? -8 : 0)
                     wallpaper: "draggable_pc.png"
                     name: backend.computerName
                 }
                 Display {
-                    width: (parent.width - 8) * 0.34
-                    height: width * 0.94
+                    id: mobile
+                    objectName: "shareMobile"
+                    width: (layout.portrait ? 86 : 126) * layout.unit
+                    height: (layout.portrait ? 138 : 84) * layout.unit
+                    x: (layout.edge === "mirror" ? desktop.x + desktop.width - width * 0.45 :
+                        layout.vertical ? layout.cx - width / 2 : layout.edge === "left" ?
+                        desktop.x - layout.gap - width : desktop.x + desktop.width + layout.gap) + gesture.dx
+                    y: (layout.edge === "mirror" ? desktop.y + desktop.height - height + 18 :
+                        !layout.vertical ? layout.cy - height / 2 : layout.edge === "top" ?
+                        desktop.y - layout.gap - height : desktop.y + desktop.height + layout.gap) + gesture.dy
                     wallpaper: "draggable_fold.png"
                     name: backend.deviceName
+                    Rectangle {
+                        visible: pane.mode === 1 && pane.settingsForMode.primary
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        y: 7; height: 20; width: 42; radius: 10; color: Theme.blue
+                        OText { anchors.centerIn: parent; text: "主屏"; font.pixelSize: 11; color: "white" }
+                    }
+                    border.color: gesture.active ? Theme.blue : "transparent"
+                    border.width: 3
+                    HoverHandler { enabled: pane.canPlace; cursorShape: Qt.OpenHandCursor }
+                    DragHandler {
+                        id: gesture
+                        enabled: pane.canPlace; target: null
+                        cursorShape: Qt.ClosedHandCursor
+                        property real dx: 0
+                        property real dy: 0
+                        onActiveTranslationChanged: {
+                            if (active) { dx = activeTranslation.x; dy = activeTranslation.y }
+                        }
+                        onActiveChanged: if (!active) {
+                            const deltaX = mobile.x + mobile.width / 2 - desktop.x - desktop.width / 2
+                            const deltaY = mobile.y + mobile.height / 2 - desktop.y - desktop.height / 2
+                            const moved = Math.abs(dx) + Math.abs(dy) > 10
+                            dx = 0; dy = 0
+                            if (enabled && moved) pane.share.position(Math.abs(deltaX) > Math.abs(deltaY) ?
+                                deltaX > 0 ? "right" : "left" : deltaY > 0 ? "bottom" : "top")
+                        }
+                    }
                 }
             }
         }
@@ -220,8 +283,8 @@ Item {
         Repeater {
             model: [
                 {name: "键鼠共享", info: "一套键鼠跨多设备使用，支持跨设备操控与内容拖拽", image: "share_input_device"},
-                {name: "电脑屏幕扩展", info: "手机将显示电脑的扩展内容", image: "extend_screen"},
-                {name: "电脑屏幕镜像", info: "手机将镜像电脑屏幕，实时显示相同内容", image: "mirror_screen"}
+                {name: "电脑屏幕扩展", info: pane.deviceType + "将显示电脑的扩展内容", image: "extend_screen"},
+                {name: "电脑屏幕镜像", info: pane.deviceType + "将镜像电脑屏幕，实时显示相同内容", image: "mirror_screen"}
             ]
             delegate: OButton {
                 id: modeButton
@@ -270,22 +333,5 @@ Item {
 
     CastSettings { id: settings }
     KeyMouseSettings { id: keyOptions }
-    OPanel {
-        id: shareOptions
-        title: "屏幕协同设置"
-        width: 438; height: 240
-        Column {
-            x: 24; width: parent.width - 48; spacing: 20
-            OText {
-                width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.35
-                text: "开始协同后，请在系统共享对话框中选择要镜像的显示器，或选择虚拟输出以扩展桌面。"
-            }
-            OButton { objectName: "displaySettings"; text: "显示器布局与方向"; onClicked: backend.openDisplaySettings() }
-            OButton {
-                text: "键鼠穿越偏好"
-                reason: backend.keyMouse.running ? "请先结束共享再调整设置" : ""
-                onClicked: { shareOptions.close(); keyOptions.open() }
-            }
-        }
-    }
+    ShareSettings { id: shareOptions; mode: pane.mode; tablet: pane.tablet }
 }

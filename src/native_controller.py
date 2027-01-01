@@ -42,6 +42,7 @@ from notes_search import NotesSearch
 from client_support import ClientSupport
 from cast_controller import CastController
 from key_mouse import KeyMouse
+from desktop_share import DesktopShare
 import desktop_integration
 
 
@@ -94,6 +95,7 @@ class NativeController(QObject):
     support = Property(QObject, lambda self: self._support, constant=True)
     cast = Property(QObject, lambda self: self._cast, constant=True)
     keyMouse = Property(QObject, lambda self: self._key_mouse, constant=True)
+    share = Property(QObject, lambda self: self._share, constant=True)
     remotePaste = Property(QObject, lambda self: self._remote_paste, constant=True)
     multiDevice = value_property("multiDevice", bool, connectionChanged)
     connectionHint = value_property("connectionHint", str, connectionChanged)
@@ -253,6 +255,7 @@ class NativeController(QObject):
         self._support = ClientSupport(self)
         self._cast = CastController(self)
         self._key_mouse = KeyMouse(self)
+        self._share = DesktopShare(self)
         self.connectionAdded.connect(lambda: self._support.record("connected"))
         self.thumbnails = PhoneThumbnails(self)
         self._tracked = False
@@ -347,6 +350,8 @@ class NativeController(QObject):
     def finished(self, code, _status):
         self.transfer_queue.interrupt()
         self._key_mouse.sync({})
+        self._share.sync({}, {})
+        self.update(self.screenChanged, expandActive=False, expandMode=0)
         self._clear_files()
         self.update(self.connectionChanged, **self._device_list(False, ""), running=False,
                     connected=False, fileReady=False, managementReady=False, verifiedDownloadReady=False, verifiedFolderReady=False,
@@ -484,9 +489,9 @@ class NativeController(QObject):
         self.maybe_list_files()
         self.check_edit_watches()
         screen_state = self.paths.read_json("oplus-connectd-screen.json", {}) if connected else {}
+        sharing, mode = self.share.sync(state if connected else {}, screen_state)
         self.update(self.screenChanged, castActive=bool(screen_state.get("cast_active")),
-                    expandActive=bool(screen_state.get("expand_active")),
-                    expandMode=int(screen_state.get("expand_mode", 0) or 0))
+                    expandActive=sharing, expandMode=mode)
         self._cast.sync(state, screen_state)
         self._key_mouse.sync(state)
         self._sync_account_state()
@@ -1491,10 +1496,7 @@ class NativeController(QObject):
         if self.castActive or self.cast.pending:
             self.toast.emit("请先结束手机投屏")
             return
-        target = 1 if int(mode) == 1 else 2
-        if self.command(f"expand start {target}"):
-            label = "屏幕扩展（虚拟副屏）" if target == 1 else "屏幕镜像（共享桌面）"
-            self.toast.emit(f"已启动{label}，请在 KDE 屏幕共享弹窗中确认")
+        self.share.start(mode)
 
     @Slot()
     def openDisplaySettings(self):
@@ -1507,8 +1509,7 @@ class NativeController(QObject):
         if self.keyMouse.running:
             self.keyMouse.stop()
             return
-        if self.command("expand stop"):
-            self.toast.emit("已停止屏幕镜像 / 扩展")
+        self.share.stop()
 
     @Slot()
     def refreshRemoteStatus(self):
@@ -1648,6 +1649,7 @@ class NativeController(QObject):
         self._note_search.clear()
         self._cast.clear()
         self._key_mouse.stop()
+        self._share.shutdown()
         self._remote_paste.shutdown()
         self.transfer_queue.interrupt()
         self._recent_timeout.stop()
