@@ -935,6 +935,7 @@ class NativeController(QObject):
         return self.thumbnails.get(index, revision)
 
     def transfer_finished(self, job):
+        self._key_mouse.drop.completed(job)
         action, state = job["action"], job["state"]
         if state == "done":
             self._support.record("sent" if action in ("回写", "导入") else "received")

@@ -14,6 +14,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtNetwork import QLocalServer
 
 from key_mouse_keys import qt_vk
+from key_mouse_drop import PhoneDrop
 from native_backend import save_private_json
 
 PREFERENCES = "key-mouse.json"
@@ -64,11 +65,13 @@ class KeyMouse(QObject):
         self._edge_ready = self._portal_tried = False
         self._message = ""
         self._fraction = [0., 0.]
+        self._drop = PhoneDrop(self)
         self.timeout = QTimer(self)
         self.timeout.setSingleShot(True)
         self.timeout.timeout.connect(lambda: self.stop("键鼠连接超时，请检查手机的屏幕协同支持和网络连接"))
 
     available = Property(bool, lambda self: self._owner is not None, notify=changed)
+    drop = Property(QObject, lambda self: self._drop, constant=True)
     running = Property(bool, lambda self: self._running, notify=changed)
     ready = Property(bool, lambda self: self._ready, notify=changed)
     focused = Property(bool, lambda self: self._focused, notify=changed)
@@ -118,6 +121,13 @@ class KeyMouse(QObject):
             self.stop()
             self._owner, self._message = selected, ""
             self.changed.emit()
+        elif self.running and not state.get("file_ready"):
+            self._drop.offline()
+
+    def current(self):
+        state = self.ui.paths.read_json("oplus-connectd-state.json", {})
+        return (self.available and self._owner == owner(state)
+                and self._owner[:2] == (self.ui._active_device, self.ui._selection))
 
     @Slot()
     def start(self):
@@ -126,9 +136,7 @@ class KeyMouse(QObject):
         if self.ui.castActive or self.ui.expandActive or self.ui.cast.pending:
             self.ui.toast.emit("请先结束投屏或屏幕协同")
             return
-        state = self.ui.paths.read_json("oplus-connectd-state.json", {})
-        if (not self.available or self._owner != owner(state)
-                or self._owner[:2] != (self.ui._active_device, self.ui._selection)):
+        if not self.current():
             self.ui.toast.emit("设备已切换或后端不支持键鼠共享")
             return
         ident = secrets.token_hex(8)
@@ -154,7 +162,7 @@ class KeyMouse(QObject):
             wire.deleteLater()
             return
         self._wire = wire
-        wire.setReadBufferSize(8192)
+        wire.setReadBufferSize(32768)
         wire.readyRead.connect(lambda: self._read(wire))
         wire.disconnected.connect(lambda: self._disconnected(wire))
         self._read(wire)
@@ -168,7 +176,7 @@ class KeyMouse(QObject):
             return
         while self._wire is wire and wire.canReadLine():
             try:
-                message = json.loads(bytes(wire.readLine(4096)))
+                message = json.loads(bytes(wire.readLine(16384)))
                 event = message["event"]
                 if event == "connecting":
                     continue
@@ -187,6 +195,8 @@ class KeyMouse(QObject):
                     self.timeout.start(90000)
                 elif event == "returned":
                     self._release(message.get("fraction", .5), inform=False)
+                elif event in ("drop_offer", "drop_accepted", "drop_closed"):
+                    self._drop.handle(message)
                 elif event == "locked":
                     self.stop("手机已锁定或熄屏，键鼠共享已停止")
                     return
@@ -199,7 +209,7 @@ class KeyMouse(QObject):
             except (TypeError, KeyError, ValueError, RecursionError):
                 self.stop("键鼠状态无效，已停止共享")
                 return
-        if wire is self._wire and wire.bytesAvailable() > 4096:
+        if wire is self._wire and wire.bytesAvailable() >= 16384:
             self.stop("键鼠通道异常，已停止共享")
 
     def _send(self, action, **data):
@@ -222,6 +232,7 @@ class KeyMouse(QObject):
         self._running = self._ready = self._focused = self._automatic = self._edge_ready = self._portal_tried = False
         self._activation = None
         self._message = message
+        self._drop.clear()
         if wire := self._wire:
             self._wire = None
             if wire.isOpen() and wire.state() == wire.LocalSocketState.ConnectedState:
@@ -242,7 +253,7 @@ class KeyMouse(QObject):
             self.ui.toast.emit(message)
 
     def _enter(self, side, fraction, automatic):
-        if self._focused or not self.ready:
+        if self._focused or not self.ready or self._drop.pending:
             return False
         if (type(side) is not int or side not in (0, 1, 2, 3)
                 or not (side == self.side or self.side == 4 and side <= 1)

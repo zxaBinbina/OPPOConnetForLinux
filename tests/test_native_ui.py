@@ -370,7 +370,11 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.device()
             self.ctrl._active_device = "aa"
             self.ctrl._selection = 5
-            state = dict(connected=True, device_id="AA", selection=5, multi_device=True, key_mouse_api=1)
+            state = dict(connected=True, device_id="AA", selection=5, multi_device=True, key_mouse_api=1,
+                         file_ready=True, transfer_api=1)
+            self.ctrl._ready_peers.add("aa")
+            self.ctrl._tracked = True
+            self.ctrl.data.update(fileReady=True, multiDevice=True)
             (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
             link = self.ctrl.keyMouse
             link.sync(state)
@@ -412,6 +416,24 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 phone.sendall(b'{"event":"returned","fraction":0.8}\n')
                 QTest.qWait(80)
                 self.assertFalse(link.focused)
+                phone.recv(4096)
+                files = [dict(uri="/storage/emulated/0/Download/样本.txt", name="样本.txt", size=201)]
+                offer = dict(event="drop_offer", task="P45", files=files)
+                phone.sendall((json.dumps(offer) + "\n").encode())
+                QTest.qWait(200)
+                self.screenshot("phone-drop")
+                self.assertFalse(self.ctrl.transfer_queue.jobs)
+                self.click("acceptPhoneDrop")
+                self.assertEqual(json.loads(phone.recv(4096)), dict(action="drop", task="P45", decision="accept"))
+                self.assertFalse(self.ctrl.transfer_queue.jobs)
+                phone.sendall(b'{"event":"drop_accepted","task":"P45"}\n')
+                QTest.qWait(100)
+                job, = self.ctrl.transfer_queue.jobs
+                self.assertEqual((job["path"], job["device"], job["state"]), (files[0]["uri"], "aa", "waiting"))
+                report = dict(id=job["id"], device="AA", state="done", bytes=201, total=201, saved="样本.txt")
+                (self.paths.runtime / ("transfer-" + job["id"] + ".json")).write_text(json.dumps(report))
+                self.ctrl.transfer_queue.tick()
+                self.assertEqual(json.loads(phone.recv(4096)), dict(action="drop", task="P45", decision="saved"))
                 self.click("keyMouseInput")
                 self.click("nav-files")
                 self.assertFalse(link.focused)

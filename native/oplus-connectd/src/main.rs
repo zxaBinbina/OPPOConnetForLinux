@@ -850,6 +850,14 @@ async fn serve_datatrans(
 
             loop {
                 tokio::select! {
+                    Some((epoch, reply)) = key_mouse::Session::next_reply(&mut keyboard) => {
+                        if peers.selected(&oshare_router.peer_device_id) != Some(epoch) { continue; }
+                        let Some(cipher) = app_cipher.as_mut() else { continue; };
+                        let Ok(encrypted) = cipher.encrypt_frame(&reply.encode()) else { return; };
+                        if stream.write_all(&oaf::frame_tl_data(oaf::session_id::DATABUS_8, &encrypted)).await.is_err() {
+                            return;
+                        }
+                    }
                     Some(result) = oshare_router.preparing.join_next(), if !oshare_router.preparing.is_empty() => {
                         let Ok((ticket, prepared)) = result else {
                             warn!("OShare upload preparation worker stopped");
@@ -2221,13 +2229,20 @@ async fn serve_datatrans(
                                                                                 pt.len()
                                                                             );
                                                                             let payload_str = msg.payload_text();
+                                                                            let drag = key_mouse::is_drag(&payload_str);
+                                                                            if drag && Some(msg.local_src) == peer_dev_id {
+                                                                                if let Some(s) = &keyboard {
+                                                                                    s.drag(&payload_str, &oshare_router.peer_device_id,
+                                                                                        peers.selected(&oshare_router.peer_device_id));
+                                                                                }
+                                                                            }
                                                                             if let Some(on) = key_mouse::screen(&payload_str,&oshare_router.peer_device_id) {
                                                                                 phone_display.update(Some(on), None);
                                                                                 if let Some(s) = &keyboard { s.display(phone_display.interactive()); }
                                                                             }
                                                                             cast_apps::receive(&peers, &oshare_router.peer_device_id, &payload_str,
                                                                                 oshare_router.usb.as_deref()).await;
-                                                                            if let Some(tx) = DATABUS_RX_TX.get().filter(|_| peers.selected(&oshare_router.peer_device_id).is_some()) {
+                                                                            if let Some(tx) = DATABUS_RX_TX.get().filter(|_| !drag && peers.selected(&oshare_router.peer_device_id).is_some()) {
                                                                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload_str) {
                                                                                     let topic = v
                                                                                         .get("dbs_msg_topic")

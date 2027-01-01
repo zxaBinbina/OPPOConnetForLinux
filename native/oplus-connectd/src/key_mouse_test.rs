@@ -115,8 +115,19 @@ async fn synthetic_phone_link_and_private_desktop_socket() -> Result<()> {
             width: 1920,
             height: 1080,
         };
+        let (exchange, _events, _replies) = drag::Exchange::channels([0xaa; 6], "desktop");
         let task = tokio::spawn(async move {
-            serve(ui, listener, addr.ip(), "AA", request, codec, &mut updates).await
+            serve(
+                ui,
+                listener,
+                addr.ip(),
+                "AA",
+                request,
+                codec,
+                &mut updates,
+                exchange,
+            )
+            .await
         });
         assert!(rx.next_line().await?.unwrap().contains("connecting"));
         let mut phone = TcpStream::connect(addr).await?;

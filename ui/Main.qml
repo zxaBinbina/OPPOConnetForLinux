@@ -93,6 +93,7 @@ ApplicationWindow {
     }
     function zoom() { maximized ? showNormal() : showMaximized() }
     FilePreview { id: filePreview }
+    PhoneDropPanel {}
     DropWindow { preferences: uiPreferences }
     TrayWindow {
         id: tray

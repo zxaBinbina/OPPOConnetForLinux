@@ -153,7 +153,55 @@ class Keyboard(unittest.TestCase):
 
     def test_broken_pipe_and_oversize_frames_close_the_connection(self):
         self.connect()
-        self.peer.sendall(b"A" * 5000)
+        self.peer.sendall(b"A" * 17000)
         QTest.qWait(25)
         self.assertFalse(self.link.running)
         self.assertFalse(self.link.ready)
+
+    def test_phone_drop_waits_for_consent_and_a_matching_live_ack(self):
+        self.ui.fileReady = self.ui._tracked = True
+        self.ui.active_file_device = MagicMock(return_value="aa")
+        self.ui.format_size = str
+        self.ui.transfer_queue = MagicMock()
+        self.connect()
+        item = dict(uri="/storage/emulated/0/a", name="a", size=12)
+        for bad in (dict(name="b"), dict(size=False), dict(uri="/storage/emulated/0/Android/data/a"),
+                    dict(uri="/storage/emulated/0/../a"), dict(uri="content://test/a")):
+            self.event("drop_offer", task="P1", files=[item | bad])
+            self.assertFalse(self.link.drop.pending)
+            self.assertEqual(self.actions()[0]["decision"], "cancel")
+        self.event("drop_offer", task="P2", files=[item])
+        self.assertTrue(self.link.drop.pending)
+        self.assertFalse(self.link.takeControl())
+        self.event("drop_accepted", task="P2")
+        self.link.drop.accept()
+        self.link.drop.accept()
+        self.assertEqual(self.actions(), [dict(action="drop", task="P2", decision="accept")])
+        self.event("drop_accepted", task="P3")
+        self.write(selection=3)
+        self.event("drop_accepted", task="P2")
+        self.assertEqual(self.actions()[0]["decision"], "cancel")
+        self.ui.transfer_queue.add.assert_not_called()
+
+    def test_drag_replies_track_all_queue_ids_and_propagate_cancel(self):
+        self.ui.fileReady = self.ui._tracked = True
+        self.ui.active_file_device = MagicMock(return_value="aa")
+        self.ui.format_size = str
+        self.ui.transfer_queue = MagicMock()
+        self.ui.transfer_queue.add.side_effect = lambda *args, on_queued, **kwargs: on_queued(["1", "2"])
+        self.connect()
+        files = [dict(uri="/storage/emulated/0/" + name, name=name, size=0) for name in ("空", "b")]
+        self.event("drop_offer", task="P4", files=files)
+        self.link.drop.accept()
+        self.assertEqual(self.actions()[0]["decision"], "accept")
+        self.event("drop_accepted", task="P4")
+        self.ui.transfer_queue.add.assert_called_once()
+        self.link.drop.completed(dict(id="1", state="cancelled"))
+        self.link.drop.completed(dict(id="another", state="failed"))
+        self.link.drop.completed(dict(id="2", state="done", path=files[1]["uri"], saved="b", device="aa"))
+        self.assertEqual(self.actions(), [dict(action="drop", task="P4", decision="cancel")])
+        self.event("drop_offer", task="P5", files=files)
+        self.event("drop_closed", task="P5")
+        self.link.drop.accept()
+        self.event("drop_accepted", task="P5")
+        self.ui.transfer_queue.add.assert_called_once()

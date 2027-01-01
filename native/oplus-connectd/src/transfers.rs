@@ -27,7 +27,7 @@ pub struct Request {
 
 // One confirmation can cover the entire subtree. Match the shared-volume
 // rules of phone_files.storage_path and never accept a volume as the item.
-fn shared_item(path: &str) -> bool {
+pub(crate) fn shared_item(path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     let item = match parts.as_slice() {
         ["", "storage", "emulated", "0", rest @ ..] => rest,

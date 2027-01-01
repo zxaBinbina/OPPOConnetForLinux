@@ -2,6 +2,9 @@
 //! An authenticated phone may return focus or report its display size. It
 //! cannot drive the Linux desktop. All keyboard events come from a dedicated
 //! local UI connection that exists only for the explicitly started session.
+#[path = "key_mouse_drag.rs"]
+mod drag;
+pub(crate) use drag::is_drag;
 #[path = "key_mouse_wire.rs"]
 mod wire;
 
@@ -13,7 +16,7 @@ use std::{collections::BTreeSet, net::IpAddr, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream, UnixStream},
-    sync::watch,
+    sync::{mpsc, watch},
     task::JoinHandle,
     time::{timeout, Instant},
 };
@@ -92,6 +95,9 @@ impl Target<'_> {
 pub struct Session {
     task: JoinHandle<()>,
     interactive: watch::Sender<bool>,
+    selection: u64,
+    events: mpsc::Sender<drag::Message>,
+    replies: mpsc::Receiver<DataBusMsg>,
 }
 
 impl Session {
@@ -119,18 +125,51 @@ impl Session {
         let (codec, password, challenge) = Codec::new()?;
         let offer = target.offer(port, password, challenge);
         let (interactive, state) = watch::channel(target.interactive);
+        let selection = request.selection;
+        let (exchange, events, replies) = drag::Exchange::channels(target.peer, target.name);
         let id = hex::encode_upper(target.peer);
         let task = tokio::spawn(async move {
             let _mapping = mapping;
             // Closing the private UI stream always stops the listener. Failed
             // connections do not keep receiving keystrokes in the background.
             let mut state = state;
-            let result = serve(ui, listener, peer, &id, request, codec, &mut state).await;
+            let result = serve(
+                ui, listener, peer, &id, request, codec, &mut state, exchange,
+            )
+            .await;
             if result.is_err() {
                 tracing::warn!("Keyboard sharing stopped before normal completion");
             }
         });
-        Ok((Self { task, interactive }, offer))
+        Ok((
+            Self {
+                task,
+                interactive,
+                selection,
+                events,
+                replies,
+            },
+            offer,
+        ))
+    }
+
+    pub fn drag(&self, text: &str, source: &str, selection: Option<u64>) {
+        if Some(self.selection) == selection && *self.interactive.borrow() {
+            if let Some(event) = drag::Message::parse(text, source) {
+                let _ = self.events.try_send(event);
+            }
+        }
+    }
+
+    pub async fn next_reply(session: &mut Option<Self>) -> Option<(u64, DataBusMsg)> {
+        let Some(session) = session else {
+            return std::future::pending().await;
+        };
+        session
+            .replies
+            .recv()
+            .await
+            .map(|msg| (session.selection, msg))
     }
 
     pub fn display(&self, ready: bool) {
@@ -184,12 +223,31 @@ pub fn screen(text: &str, device: &str) -> Option<bool> {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
-    Enter { side: u8, fraction: f64 },
+    Enter {
+        side: u8,
+        fraction: f64,
+    },
     Leave,
-    Motion { x: i32, y: i32 },
-    Button { button: u8, down: bool },
-    Key { vk: u8, down: bool },
-    Scroll { x: i32, y: i32 },
+    Motion {
+        x: i32,
+        y: i32,
+    },
+    Button {
+        button: u8,
+        down: bool,
+    },
+    Key {
+        vk: u8,
+        down: bool,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+    },
+    Drop {
+        task: String,
+        decision: drag::Decision,
+    },
     Stop,
 }
 
@@ -291,6 +349,7 @@ async fn serve(
     request: Start,
     mut codec: Codec,
     interactive: &mut watch::Receiver<bool>,
+    mut exchange: drag::Exchange,
 ) -> Result<()> {
     let (reader, mut desktop) = ui.into_split();
     let mut commands = BufReader::new(reader).lines();
@@ -332,6 +391,13 @@ async fn serve(
         tokio::pin!(frame);
         loop {
             tokio::select! {
+                Some(message) = exchange.incoming.recv() => {
+                    if ready && *interactive.borrow() {
+                        if let Some(event) = exchange.receive(message, focus.active && focus.buttons.contains(&0)) {
+                            notify(&mut desktop,event).await?;
+                        }
+                    }
+                }
                 result = interactive.changed() => {
                     result?;
                     ready = *interactive.borrow_and_update();
@@ -355,9 +421,14 @@ async fn serve(
                                 "width":width,"height":height})).await?;
                         }
                         ENTER if focus.active => {
+                            if !*interactive.borrow() { return Ok(()); }
+                            let held = body["left_key"] == 1 && focus.buttons.contains(&0);
                             for event in focus.release() { codec.send(&mut phone,INPUT,event).await?; }
                             let fraction = wire::exit_fraction(&body,focus.side,size.unwrap_or((1,1)));
                             notify(&mut desktop,json!({"event":"returned","fraction":fraction})).await?;
+                            if let Some(event) = exchange.crossing(held) {
+                                notify(&mut desktop,event).await?;
+                            }
                         }
                         PING => {
                             let tag=body["heartbeat_id"].as_i64().ok_or_else(||anyhow!("bad heartbeat"))?;
@@ -372,6 +443,7 @@ async fn serve(
                     break;
                 }
                 _ = heartbeat.tick() => {
+                    if let Some(event) = exchange.expire() { notify(&mut desktop,event).await?; }
                     ensure!(last_response.elapsed()<Duration::from_secs(20),"keyboard heartbeat expired");
                     let tag = wire::millis();
                     last_ping=Some(tag);
@@ -385,12 +457,14 @@ async fn serve(
                     if !*interactive.borrow() && ready { return Ok(()); }
                     match action {
                         Command::Stop | Command::Leave => {
+                            exchange.reset_gesture();
                             for event in focus.release() { codec.send(&mut phone,INPUT,event).await?; }
                             if matches!(action,Command::Stop) {return Ok(());}
                         }
                         Command::Enter {side,fraction} => {
                             if ready && size.is_some() && !focus.active && request.permits(side)
                                 && (0.0..=1.0).contains(&fraction) {
+                                exchange.reset_gesture();
                                 codec.send(&mut phone,SYNC,wire::layout(side)).await?;
                                 codec.send(&mut phone,ENTER,wire::enter(side,fraction)).await?;
                                 focus.side=side;
@@ -398,7 +472,15 @@ async fn serve(
                                 notify(&mut desktop,json!({"event":"entered"})).await?;
                             }
                         }
+                        Command::Drop{task, decision} if ready => {
+                            if let Some(event) = exchange.answer(task,decision) {
+                                notify(&mut desktop,event).await?;
+                            }
+                        }
                         _ if ready => {
+                            if matches!(action, Command::Button{button:0,down:false}) {
+                                exchange.reset_gesture();
+                            }
                             if let Some(event) = focus.translate(action) {
                                 codec.send(&mut phone,INPUT,event).await?;
                             }

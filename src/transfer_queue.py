@@ -98,7 +98,7 @@ class TransferQueue:
     def save(self):
         save_private_json(self.path, self.jobs)
 
-    def add(self, action, paths, target="", *, device=None, folders=(), verify_adb=False):
+    def add(self, action, paths, target="", *, device=None, folders=(), verify_adb=False, on_queued=None):
         if not paths:
             return False
         if action not in ACTIONS or len(paths) > 200:
@@ -140,6 +140,9 @@ class TransferQueue:
                              target=target, state="queued", folder=name in folders, bytes=0, total=0))
         if jobs:
             self.jobs[0:0] = reversed(jobs)
+            if on_queued:
+                # Report the IDs before tick can synchronously fail a command.
+                on_queued([job["id"] for job in jobs])
             # A single explicit retry may consult paired wireless debugging.
             # Never persist this choice or attach it to a subsequent request.
             self.tick(force=True, verify_id=jobs[0]["id"] if verify_adb else None)
