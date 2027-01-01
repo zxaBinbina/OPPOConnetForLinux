@@ -15,6 +15,11 @@ OPanel {
     signal support()
     signal about()
     FolderDialog {
+        id: downloadPicker
+        title: "选择接收目录"
+        onAccepted: backend.setDownloads(selectedFolder)
+    }
+    FolderDialog {
         id: sharePicker
         title: "选择供远控设备浏览和下载的文件夹"
         onAccepted: backend.setRemoteShare(selectedFolder)
@@ -189,7 +194,17 @@ OPanel {
                         artwork: Theme.icon("panel-path-folder"); quiet: true
                         hint: "打开文件夹"; onClicked: backend.openDownloads()
                     }
-                    Link { text: "更改路径"; reason: "当前版本启动时读取接收目录，暂不支持在运行中更改" }
+                    Link {
+                        objectName: "changeDownloads"
+                        text: "更改路径"
+                        reason: backend.downloadsFixed ? "接收目录由 OPPO_DOWNLOAD_DIR 指定"
+                            : backend.activeTransfers || backend.watchedEditCount || backend.remoteActive ||
+                              backend.remoteBusy || backend.noteSearch.busy ? "请先结束传输、回写、便签请求和远控会话" : ""
+                        onClicked: {
+                            downloadPicker.currentFolder = backend.downloadsUrl
+                            downloadPicker.open()
+                        }
+                    }
                 }
                 Setting {
                     label: "客户端版本"

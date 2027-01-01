@@ -1,10 +1,12 @@
 from pathlib import Path
 import json
+import os
 import socket
 import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from native_backend import (
@@ -14,6 +16,37 @@ from native_backend import (
 
 
 class NativeBackendTests(unittest.TestCase):
+    def test_download_directory_persists_and_explicit_env_remains_authoritative(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, OPPO_CONFIG_DIR=str(root), OPPO_DOWNLOAD_DIR="",
+                                     OPPO_DEFAULT_DOWNLOAD_DIR=str(root / "default")))
+        paths = NativePaths.default()
+        self.assertFalse(paths.download_override)
+        self.assertEqual(paths.downloads, root / "default")
+        self.assertNotIn("OPPO_DOWNLOAD_DIR", paths.environment())
+        next_dir = root / "新 目录"
+        next_dir.mkdir()
+        self.assertEqual(paths.with_downloads(next_dir).downloads, next_dir)
+        self.assertEqual(list(next_dir.iterdir()), [])
+        self.assertEqual(NativePaths.default().downloads, next_dir)
+        self.assertEqual(paths.current_downloads(), next_dir)
+        config = root / "download-directory.json"
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        for invalid in [root / "nonexistent", config, Path("relative")]:
+            with self.assertRaises((ValueError, OSError)):
+                paths.with_downloads(invalid)
+            self.assertEqual(paths.current_downloads(), next_dir)
+        with patch.dict(os.environ, OPPO_DOWNLOAD_DIR=str(root / "fixed")):
+            fixed = NativePaths.default()
+            self.assertTrue(fixed.download_override)
+            self.assertEqual(fixed.downloads, root / "fixed")
+            self.assertEqual(fixed.environment()["OPPO_DOWNLOAD_DIR"], str(root / "fixed"))
+            with self.assertRaises(ValueError):
+                fixed.with_downloads(next_dir)
+        for value in ("../tmp", "/a/../b", "/bad\nfolder", {}, [], None):
+            config.write_text(json.dumps(value))
+            self.assertEqual(NativePaths.default().downloads, paths.downloads)
+
     def test_physical_lan_wins_over_vpn_and_loopback(self):
         def interface(name, address, flags=None):
             return {"ifname": name, "flags": flags or ["UP"], "addr_info": [

@@ -1269,8 +1269,11 @@ async fn receive_files(
     };
 
     if files.is_empty() || files.len() > 10000 { return; }
+    // Pin one destination for the entire manifest, including retries and the
+    // final rename of a legacy folder, even when the user changes preferences.
+    let inbox = download_dir();
     let assembly = match ticket.as_ref().and_then(Ticket::take_folder_plan) {
-        Some(plan) => match plan.assemble(&files, &download_dir()) {
+        Some(plan) => match plan.assemble(&files, &inbox) {
             Ok(assembly) => Some(assembly),
             Err(error) => {
                 warn!(%error, "Refused inconsistent legacy folder manifest");
@@ -1333,13 +1336,15 @@ async fn receive_files(
         let task_c = task_id.clone();
 
         let progress = ticket.clone().map(|t| (t, file_id.clone()));
+        let root = inbox.clone();
         handles.spawn(async move {
             let _permit = sem_c.acquire().await.ok()?;
             let path = format!("/download?taskId={task_c}&fileId={file_id}");
             for &port in &ports_c {
                 let start = Instant::now();
                 info!("  OShare HTTPS GET on :{port} (nd_zip={is_folder})");
-                match https_download_file(tls_c.clone(), &ip_c, port, &path, &safe_name, is_folder, advertised, progress.clone(), directory.as_deref()).await {
+                match https_download_file(tls_c.clone(), &ip_c, port, &path, &safe_name, is_folder,
+                    advertised, progress.clone(), &root, directory.as_deref()).await {
                     Ok((dest, bytes)) => {
                         let secs = start.elapsed().as_secs_f64().max(0.001);
                         let mb_s = (bytes as f64 / (1024.0 * 1024.0)) / secs;
@@ -1369,7 +1374,7 @@ async fn receive_files(
     if !task_id.is_empty() && expected_count > 0 && ok_files.len() == expected_count {
         if let (Some(assembly), Some(t)) = (assembly, ticket.as_ref()) {
             let bytes = ok_files.iter().map(|(_,bytes)| *bytes).fold(0u64, u64::saturating_add);
-            let Ok(saved) = assembly.publish(&download_dir(), bytes, t) else { return; };
+            let Ok(saved) = assembly.publish(&inbox, bytes, t) else { return; };
             ok_files = vec![(saved, bytes)];
         }
         if let Some(t) = &ticket {
@@ -1378,10 +1383,10 @@ async fn receive_files(
         let finish = format!(r#"action:0:status?{{"taskId":"{task_id}","type":1}}"#);
         let _ = ws_tx.send(finish);
         if ok_files.len() == 1 {
-            notify_file_received(&ok_files[0].0, ok_files[0].1);
+            notify_file_received(&ok_files[0].0, ok_files[0].1, &inbox);
         } else {
             let total: u64 = ok_files.iter().map(|(_, b)| *b).sum();
-            notify_file_received(&format!("{} files", ok_files.len()), total);
+            notify_file_received(&format!("{} files", ok_files.len()), total, &inbox);
         }
     }
 }
@@ -1492,6 +1497,7 @@ pub async fn https_download_file(
     need_zip: bool,
     expected_size: Option<u64>,
     ticker: Option<(Ticket, String)>,
+    inbox: &std::path::Path,
     directory: Option<&std::path::Path>,
 ) -> Result<(PathBuf, u64)> {
     let connector = TlsConnector::from(tls_cfg);
@@ -1540,7 +1546,7 @@ pub async fn https_download_file(
         lower.strip_prefix("nd_zip:").map(|v| v.trim().to_string())
     });
 
-    let dl_dir = directory.map(|path| path.to_path_buf()).unwrap_or_else(download_dir);
+    let dl_dir = directory.unwrap_or(inbox).to_path_buf();
     if directory.is_none() { fs::create_dir_all(&dl_dir)?; }
     let stage = DownloadStage::new(&dl_dir)?;
     let tmp_path = stage.0.join("payload");
@@ -1832,7 +1838,7 @@ fn download_dir() -> PathBuf {
     crate::paths::download_dir()
 }
 
-fn notify_file_received(file_name: &str, bytes: u64) {
+fn notify_file_received(file_name: &str, bytes: u64, inbox: &std::path::Path) {
     if cfg!(test) { return; }
     let mb = bytes as f64 / (1024.0 * 1024.0);
     let size_str = if mb >= 1.0 {
@@ -1840,7 +1846,7 @@ fn notify_file_received(file_name: &str, bytes: u64) {
     } else {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     };
-    let body = format!("已保存 {file_name}（{size_str}）到 {}", download_dir().display());
+    let body = format!("已保存 {file_name}（{size_str}）到 {}", inbox.display());
     let _ = std::process::Command::new("notify-send")
         .args(["-a", "OPPO 互联", "已接收手机文件", &body])
         .spawn();

@@ -2,10 +2,9 @@
 import json
 from pathlib import Path, PurePosixPath
 import secrets
-import tempfile
 import time
 
-from native_backend import validate_line
+from native_backend import save_private_json, valid_download_directory, validate_line
 from phone_files import storage_path
 
 STATES = {
@@ -43,6 +42,8 @@ class TransferQueue:
                     continue
                 if job["state"] in ACTIVE or job["state"] == "queued":
                     job["state"] = "interrupted"
+                if job.get("saved") and "directory" not in job:
+                    job["directory"] = str(owner.paths.downloads)
                 self.jobs.append(job)
                 if len(self.jobs) == 200:
                     break
@@ -56,6 +57,7 @@ class TransferQueue:
                 and all(isinstance(job.get(k), str) for k in (
                     "id", "action", "state", "path", "target", "device", "time", "name", "label"))
                 and job["action"] in ACTIONS and job["state"] in STATES
+                and ("directory" not in job or valid_download_directory(job["directory"]))
                 and len(job["id"]) == 19 and job["id"].isascii() and job["id"].isdigit()
                 and all(type(job.get(k)) is int and 0 <= job[k] < 2**64 for k in ("total", "bytes"))
                 and Path(job["path"]).is_absolute() and not {"", ".", ".."}.intersection([job["name"]])
@@ -85,19 +87,15 @@ class TransferQueue:
                        activeTransfers=sum(j["state"] in ACTIVE | {"queued"} for j in self.jobs))
         if not save:
             return
-        tmp = None
         try:
-            with tempfile.NamedTemporaryFile("w", dir=self.path.parent, delete=False) as file:
-                tmp = Path(file.name)
-                json.dump(self.jobs, file, ensure_ascii=False)
-            tmp.replace(self.path)
+            self.save()
         except OSError:
             if not self.failure_reported:
                 self.ui.toast.emit("无法保存传输记录，请检查配置目录")
                 self.failure_reported = True
-        finally:
-            if tmp:
-                tmp.unlink(missing_ok=True)
+
+    def save(self):
+        save_private_json(self.path, self.jobs)
 
     def add(self, action, paths, target="", *, device=None, folders=(), verify_adb=False):
         if not paths:
@@ -177,6 +175,7 @@ class TransferQueue:
                     if (j["state"] == "done" and isinstance(saved, str) and Path(saved).name == saved
                             and saved not in ("", ".", "..") and "\0" not in saved):
                         j["saved"] = saved
+                        j["directory"] = str(self.ui.paths.downloads)
                     self.ui.transfer_finished(j)
                     continue
             if now - self.activity.get(ident, now) > (8 if j["state"] == "cancelling" else 120):
@@ -226,7 +225,10 @@ class TransferQueue:
         name = job.get("saved")
         if not isinstance(name, str) or name in ("", ".", "..") or Path(name).name != name or "\0" in name:
             return None
-        path = self.ui.paths.downloads / name
+        directory = job.get("directory", str(self.ui.paths.downloads))
+        if not valid_download_directory(directory):
+            return None
+        path = Path(directory) / name
         return path if not path.is_symlink() and (path.is_file() or allow_folder and path.is_dir()) else None
 
     def lookup(self, remote_path):

@@ -1,5 +1,5 @@
 """Linux-native daemon configuration and its local control/OShare protocols."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 import hashlib
@@ -17,6 +17,22 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 QR_BASE_URL = "https://pc-assistant-cn.allawnfs.com/h5/index.html"
 PHONE_ROOT = "/storage/emulated/0"
 PHONE_INBOX = f"{PHONE_ROOT}/Download/OPPO Connect"
+DOWNLOAD_SETTING = "download-directory.json"
+
+
+def save_private_json(path: Path, data) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=path.stem + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def valid_download_directory(name):
+    return (isinstance(name, str) and name.startswith("/") and ".." not in Path(name).parts
+            and not any(ord(c) < 32 for c in name))
 
 
 def private_directories():
@@ -98,17 +114,46 @@ class NativePaths:
     downloads: Path
     binary: Path
     log: Path
+    download_override: bool = False
 
     @classmethod
     def default(cls) -> "NativePaths":
         config, runtime = private_directories()
-        download_root = command_output(["xdg-user-dir", "DOWNLOAD"])
-        return cls(
-            config, runtime,
-            Path(os.environ.get("OPPO_DOWNLOAD_DIR", Path(download_root or Path.home() / "Downloads") / "O+Connect")),
+        override = os.environ.get("OPPO_DOWNLOAD_DIR")
+        folder = override or os.environ.get("OPPO_DEFAULT_DOWNLOAD_DIR")
+        if not folder:
+            folder = Path(command_output(["xdg-user-dir", "DOWNLOAD"]) or Path.home() / "Downloads") / "O+Connect"
+        paths = cls(
+            config, runtime, Path(folder).absolute(),
             PROJECT_ROOT / "dist/native/oplus-connectd",
             PROJECT_ROOT / "logs/native-backend.log",
+            download_override=bool(override),
         )
+        return replace(paths, downloads=paths.current_downloads())
+
+    def current_downloads(self) -> Path:
+        if not self.download_override:
+            try:
+                name = json.loads((self.config / DOWNLOAD_SETTING).read_text(encoding="utf-8"))
+                if valid_download_directory(name):
+                    return Path(name)
+            except (OSError, ValueError, RecursionError):
+                pass
+        return self.downloads
+
+    def with_downloads(self, directory: Path) -> "NativePaths":
+        if self.download_override:
+            raise ValueError("接收目录由 OPPO_DOWNLOAD_DIR 指定")
+        if not directory.is_absolute():
+            raise ValueError("请选择本地文件夹")
+        directory = directory.resolve(strict=True)
+        if not valid_download_directory(str(directory)) or not directory.is_dir():
+            raise ValueError("请选择有效的接收文件夹")
+        # Validate actual writability before replacing the last known-good path.
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".oppo-write-"):
+            pass
+        save_private_json(self.config / DOWNLOAD_SETTING, str(directory))
+        return replace(self, downloads=directory)
 
     def prepare(self) -> None:
         for directory in (self.config, self.runtime):
@@ -120,7 +165,11 @@ class NativePaths:
 
     def environment(self) -> dict[str, str]:
         env = {**os.environ, "OPPO_CONFIG_DIR": str(self.config), "OPPO_RUNTIME_DIR": str(self.runtime),
-               "OPPO_DOWNLOAD_DIR": str(self.downloads), "RUST_LOG": "oplus_connectd=info"}
+               "RUST_LOG": "oplus_connectd=info"}
+        # Explicit overrides stay fixed. For ordinary starts, downstream workers
+        # read the setting again at the start of each new receive operation.
+        env.pop("OPPO_DOWNLOAD_DIR", None)
+        env["OPPO_DOWNLOAD_DIR" if self.download_override else "OPPO_DEFAULT_DOWNLOAD_DIR"] = str(self.downloads)
         tools = PROJECT_ROOT / "work/android-platform-tools/platform-tools"
         if not shutil.which("adb") and (tools / "adb").is_file() and os.access(tools / "adb", os.X_OK):
             env["PATH"] = os.pathsep.join((env.get("PATH") or os.defpath, str(tools)))
@@ -177,13 +226,7 @@ class NativePaths:
             devices["linux"] = {}
         devices["linux"].update(peerClipboardOn=clipboard, peerNoticeOn=notifications,
                                 isHideNotifications=hide_details)
-        fd, temporary = tempfile.mkstemp(prefix="config.", dir=self.config)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                json.dump(data, stream, ensure_ascii=False)
-            os.replace(temporary, path)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+        save_private_json(path, data)
 
 
 def validate_line(value: str) -> str:

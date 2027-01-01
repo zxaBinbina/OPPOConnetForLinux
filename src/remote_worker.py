@@ -37,7 +37,7 @@ class Worker:
         self.settings_store = RemoteSettingsStore(paths.config)
         self.account_store = AccountSessionStore(paths.config)
         self.sdk = SdkReceiverBackend(
-            lambda: NativeDesktopCapture(paths), downloads=paths.downloads,
+            lambda: NativeDesktopCapture(paths), downloads=paths.current_downloads,
             sound_capture_factory=MonitorAudio if MonitorAudio.available() else None)
         self.receiver = ReceiverSession(backend=self.sdk, history_path=paths.config / "remote-history.json")
         self.actions = queue.Queue(maxsize=64)

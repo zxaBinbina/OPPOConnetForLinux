@@ -29,7 +29,18 @@ pub fn preferences_path() -> PathBuf {
 }
 
 pub fn download_dir() -> PathBuf {
-    std::env::var_os("OPPO_DOWNLOAD_DIR").map(PathBuf::from).unwrap_or_else(|| {
+    if let Some(dir) = std::env::var_os("OPPO_DOWNLOAD_DIR").filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let setting = config_dir().join("download-directory.json");
+    if let Some(name) = std::fs::read(setting).ok()
+        .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
+        .filter(|s| s.starts_with('/') && !s.split('/').any(|c| c == "..")
+            && !s.bytes().any(|b| b < 32))
+    {
+        return PathBuf::from(name);
+    }
+    std::env::var_os("OPPO_DEFAULT_DOWNLOAD_DIR").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads").join("O+Connect")
     })
 }

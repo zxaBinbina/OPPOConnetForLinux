@@ -37,6 +37,15 @@ class WorkerFileTests(unittest.TestCase):
         sdk._business = self.channels.get
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
 
+    def test_only_new_file_channels_resolve_an_updated_receive_folder(self):
+        folder = self.paths.config.parent / "inbox"
+        folder.mkdir()
+        self.paths.with_downloads(folder)
+        self.assertEqual(self.incoming.directory, self.paths.downloads)
+        next_receiver = self.worker.sdk.file_receiver_factory()
+        self.addCleanup(next_receiver.close)
+        self.assertEqual(next_receiver.directory, folder)
+
     def test_stdin_controls_match_session_and_batch_in_both_directions(self):
         sdk = self.worker.sdk
         local = self.paths.downloads / "仅本地.txt"

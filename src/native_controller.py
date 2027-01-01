@@ -52,6 +52,7 @@ class NativeController(QObject):
     connectionChanged = Signal()
     connectionAdded = Signal()
     autostartChanged = Signal()
+    downloadsChanged = Signal()
     deviceSwitched = Signal()
     filesChanged = Signal()
     fileActionsChanged = Signal()
@@ -93,7 +94,9 @@ class NativeController(QObject):
                                notify=connectionChanged)
     deviceName = value_property("deviceName", str, connectionChanged)
     devices = value_property("devices", "QVariantList", connectionChanged)
-    downloadsPath = Property(str, lambda self: str(self.paths.downloads), constant=True)
+    downloadsPath = Property(str, lambda self: str(self.paths.downloads), notify=downloadsChanged)
+    downloadsUrl = Property(QUrl, lambda self: QUrl.fromLocalFile(str(self.paths.downloads)), notify=downloadsChanged)
+    downloadsFixed = Property(bool, lambda self: self.paths.download_override, constant=True)
     uiSettingsUrl = Property(QUrl, lambda self: QUrl.fromLocalFile(str(self.paths.config / "ui.ini")), constant=True)
     peer = value_property("peer", str, connectionChanged)
     computerName = value_property("computerName", str, connectionChanged)
@@ -869,7 +872,7 @@ class NativeController(QObject):
                     raise ValueError("找不到下载副本，文件可能已移动")
                 # Reveal the file without launching any program associated with it.
                 if not QProcess.startDetached("dolphin", ["--select", str(path)])[0]:
-                    self.openDownloads()
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
                 return
             self.transfer_queue.act(ident, action)
         except (OSError, ValueError) as error:
@@ -1089,8 +1092,33 @@ class NativeController(QObject):
 
     @Slot()
     def openDownloads(self):
-        self.paths.downloads.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.paths.downloads)))
+        try:
+            self.paths.downloads.mkdir(parents=True, exist_ok=True)
+            if not QDesktopServices.openUrl(self.downloadsUrl):
+                self.toast.emit("无法打开接收目录")
+        except OSError as error:
+            self.toast.emit(f"无法打开接收目录：{error}")
+
+    @Slot(QUrl, result=bool)
+    def setDownloads(self, url):
+        if (self.activeTransfers or self.pending_edits or self.watched_edits
+                or self.remoteActive or self.remoteBusy or self.noteSearch.busy):
+            self.toast.emit("请先结束文件传输、编辑回写、便签请求和远控会话")
+            return False
+        try:
+            if not url.isLocalFile() or url.host() not in ("", "localhost"):
+                raise ValueError("请选择本地文件夹")
+            # Migrate pre-directory history while it still points at the old folder.
+            if self.transfer_queue.jobs:
+                self.transfer_queue.save()
+            self.paths = self.paths.with_downloads(Path(url.toLocalFile()))
+        except (OSError, ValueError) as error:
+            self.toast.emit(f"无法更改接收目录：{error}")
+            return False
+        self._remote_bridge.paths = self.paths
+        self.downloadsChanged.emit()
+        self.toast.emit("已更改接收目录，原有文件保留在原位置")
+        return True
 
     @staticmethod
     def file_digest(path: Path) -> str:

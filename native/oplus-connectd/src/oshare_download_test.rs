@@ -18,6 +18,24 @@ async fn folder_stream_tls_round_trip() {
 }
 
 #[tokio::test]
+async fn change_download_folder_without_restart() {
+    isolated("change_download_folder_without_restart", async {
+        let original = download_dir();
+        let config = crate::paths::config_dir().join("download-directory.json");
+        for invalid in [r#""../tmp""#, r#""/bad/../path""#, r#""/a\nb""#, "null"] {
+            crate::paths::write_private(&config, invalid)?;
+            assert_eq!(download_dir(), original);
+        }
+        let next = original.with_file_name("文件目录 2");
+        crate::paths::write_private(&config, &serde_json::to_string(&next)?)?;
+        assert_eq!(download_dir(), next);
+        single_verified().await?;
+        assert!(!original.exists());
+        Ok(())
+    }).await;
+}
+
+#[tokio::test]
 async fn single_file_without_preview_requires_confirmation_and_closes_after_one_task() {
     isolated(
         "single_file_without_preview_requires_confirmation_and_closes_after_one_task",
@@ -223,7 +241,8 @@ async fn isolated(test: &str, run: impl std::future::Future<Output = Result<()>>
             .env("OPPO_DOWNLOAD_TEST", &name)
             .env("OPPO_CONFIG_DIR", dir.0.join("config"))
             .env("OPPO_RUNTIME_DIR", dir.0.join("run"))
-            .env("OPPO_DOWNLOAD_DIR", dir.0.join("inbox"))
+            .env_remove("OPPO_DOWNLOAD_DIR")
+            .env("OPPO_DEFAULT_DOWNLOAD_DIR", dir.0.join("inbox"))
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
             .output()
             .unwrap();
@@ -427,6 +446,7 @@ async fn folders() -> Result<()> {
             true,
             None,
             None,
+            &download_dir(),
             None,
         )
         .await?;

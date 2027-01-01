@@ -42,7 +42,8 @@ class SdkReceiverBackend:
         self.sound_sender = None
         if downloads is not None:
             self.file_receiver_factory = lambda: RemoteFileReceiver(
-                downloads, allowed=self.can_transfer, sender=self.sender, resume_owner=self.owner)
+                downloads() if callable(downloads) else downloads,
+                allowed=self.can_transfer, sender=self.sender, resume_owner=self.owner)
         if sound_capture_factory is not None:
             def new_sound_sender():
                 self.sound_sender = RemoteSoundSender(allowed=lambda: self.active, capture=sound_capture_factory())

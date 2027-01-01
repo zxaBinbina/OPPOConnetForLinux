@@ -316,6 +316,50 @@ class QueueTests(unittest.TestCase):
         self.c.upload([QUrl.fromLocalFile(str(local))])
         self.assertFalse(self.queue.jobs)
 
+    def test_change_folder_blocks_active_jobs_and_keeps_old_downloads_after_restart(self):
+        old = self.paths.downloads / "报告.txt"
+        old.write_text("old")
+        new = self.paths.config.parent / "新目录"
+        new.mkdir()
+        new_url = QUrl.fromLocalFile(str(new))
+        self.c.download(0)
+        self.assertFalse(self.c.setDownloads(new_url))
+        self.assertEqual(self.c.downloadsPath, str(old.parent))
+        job = self.queue.jobs[0]
+        self.status(job, "done", 3, saved=old.name)
+        # Read the previous version's history (filename only), then migrate it.
+        job.pop("directory")
+        self.queue.save()
+        self.c.transfer_queue = TransferQueue(self.c)
+        self.assertFalse(self.c.setDownloads(QUrl("file://host/other")))
+        self.assertTrue(self.c.setDownloads(new_url))
+        self.assertEqual(self.c.downloadsPath, str(new))
+        self.assertEqual(self.c._remote_bridge.paths.downloads, new)
+        (new / old.name).write_text("new")
+        reloaded = TransferQueue(self.c)
+        self.assertEqual(reloaded.lookup(job["path"]), old)
+        self.assertNotIn(str(old.parent), repr(self.c.transfers))
+        with patch("native_controller.QProcess.startDetached", return_value=(False, 0)), \
+                patch("native_controller.QDesktopServices.openUrl") as launch:
+            self.c.transferAction(job["id"], "locate")
+            launch.assert_called_once_with(QUrl.fromLocalFile(str(old.parent)))
+        self.c.download(0)
+        self.queue = self.c.transfer_queue
+        self.status(self.queue.jobs[0], "done", 3, saved=old.name)
+        self.assertEqual(self.queue.lookup(job["path"]), new / old.name)
+        self.assertEqual(old.read_text(), "old")
+
+    def test_change_folder_requires_idle_sessions_and_writable_settings(self):
+        url = QUrl.fromLocalFile(str(self.paths.runtime))
+        for attr in ("remoteActive", "remoteBusy"):
+            with patch.dict(self.c.data, {attr: True}):
+                self.assertFalse(self.c.setDownloads(url))
+        with patch.dict(self.c.watched_edits, {"file": {}}):
+            self.assertFalse(self.c.setDownloads(url))
+        with patch("native_backend.save_private_json", side_effect=PermissionError):
+            self.assertFalse(self.c.setDownloads(url))
+        self.assertEqual(self.paths.downloads, self.c.paths.downloads)
+
     def test_locate_uses_saved_name_and_never_executes_download(self):
         self.c.download(0)
         saved = self.paths.downloads / "报告 (1).txt"
