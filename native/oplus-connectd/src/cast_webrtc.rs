@@ -1,11 +1,10 @@
-//! WebRTC media sink (Video H.264 -> `/tmp/oplus-connectd-video.sock` for native GUI,
+//! WebRTC media sink (Video H.264 -> per-user Unix socket for native GUI,
 //! Audio Opus -> PipeWire) and `ReverseControlTransfer` DataChannel for O+ Connect.
 
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use serde_json::{json, Value};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -56,20 +55,13 @@ pub fn rotation_message(value: &Value) -> Option<u32> {
 
 pub fn set_cast_rotation(client_id: u32, rotation: u32) {
     let path = crate::paths::runtime_file(&format!("oplus-connectd-rotation-{client_id}.flag"));
-    let _ = std::fs::write(path, (rotation % 4).to_string());
+    let _ = crate::paths::write_private(&path, &(rotation % 4).to_string());
 }
 
-/// Shared counter of native WebRTC Opus audio packets received during the current cast session.
-static AUDIO_RTP_PKTS: AtomicU64 = AtomicU64::new(0);
-
-/// Number of currently active video cast sessions (ref-counts the shared `scrcpy` ADB audio fallback
-/// so opening/closing additional per-app cast windows never interrupts audio).
-static ACTIVE_CAST_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// Live audio output mode (`"pc"` | `"phone"` | `"both"`) controlled by Electron's audio dropdown.
+/// Only native media is played here. ADB audio requires an explicit
+/// request on the currently selected peer (see cast_audio).
 static AUDIO_MODE_TX: OnceLock<watch::Sender<String>> = OnceLock::new();
 static AUDIO_ACTIVE_TX: OnceLock<watch::Sender<usize>> = OnceLock::new();
-static AUDIO_SUPERVISOR_STARTED: OnceLock<()> = OnceLock::new();
 
 fn audio_mode_channel() -> &'static watch::Sender<String> {
     AUDIO_MODE_TX.get_or_init(|| watch::channel("pc".to_string()).0)
@@ -79,411 +71,7 @@ fn audio_active_channel() -> &'static watch::Sender<usize> {
     AUDIO_ACTIVE_TX.get_or_init(|| watch::channel(0usize).0)
 }
 
-/// Find a paired Bluetooth phone MAC that advertises `Audio Source` (`0000110a`),
-/// preferring one whose name matches a paired O+ Connect device in `paired_devices.json`.
-/// Queries BlueZ directly via `busctl` so active BLE Central scanning never breaks discovery.
-async fn find_paired_bt_audio_source() -> Option<(String, String)> {
-    let out = Command::new("busctl")
-        .args(["tree", "--list", "org.bluez"])
-        .output()
-        .await
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut candidates: Vec<(String, String)> = Vec::new();
-    for line in text.lines() {
-        let p = line.trim();
-        let Some(dev_id) = p.strip_prefix("/org/bluez/hci0/dev_") else {
-            continue;
-        };
-        if dev_id.contains('/') || dev_id.len() != 17 {
-            continue;
-        }
-        let paired_out = Command::new("busctl")
-            .args(["get-property", "org.bluez", p, "org.bluez.Device1", "Paired"])
-            .output()
-            .await
-            .ok();
-        let is_paired = paired_out
-            .as_ref()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("true"))
-            .unwrap_or(false);
-        if !is_paired {
-            continue;
-        }
-        let uuids_out = Command::new("busctl")
-            .args(["get-property", "org.bluez", p, "org.bluez.Device1", "UUIDs"])
-            .output()
-            .await
-            .ok();
-        let has_a2dp_src = uuids_out
-            .as_ref()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("0000110a"))
-            .unwrap_or(false);
-        if !has_a2dp_src {
-            continue;
-        }
-        let name_out = Command::new("busctl")
-            .args(["get-property", "org.bluez", p, "org.bluez.Device1", "Name"])
-            .output()
-            .await
-            .ok();
-        let name = name_out
-            .as_ref()
-            .map(|o| {
-                let s = String::from_utf8_lossy(&o.stdout);
-                s.trim()
-                    .strip_prefix("s \"")
-                    .and_then(|r| r.strip_suffix('"'))
-                    .unwrap_or("")
-                    .to_string()
-            })
-            .unwrap_or_default();
-        let mac = dev_id.replace('_', ":");
-        candidates.push((mac, name));
-    }
-    if candidates.is_empty() {
-        return None;
-    }
-    // Prefer a candidate whose name matches a paired O+ Connect device
-    if let Ok(_home) = std::env::var("HOME") {
-        let path = crate::paths::config_dir().join("paired_devices.json");
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            let raw_lc = raw.to_lowercase();
-            if let Some(matched) = candidates
-                .iter()
-                .find(|(_, name)| !name.is_empty() && raw_lc.contains(&name.to_lowercase()))
-            {
-                return Some(matched.clone());
-            }
-        }
-    }
-    candidates.into_iter().next()
-}
-
-const BT_A2DP_SOURCE_UUID: &str = "0000110a-0000-1000-8000-00805f9b34fb";
-
-fn bt_dev_dbus_path(mac: &str) -> String {
-    format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"))
-}
-
-async fn is_bt_a2dp_connected(mac: &str) -> bool {
-    let dev_prefix = format!("{}/", bt_dev_dbus_path(mac));
-    let Ok(out) = Command::new("busctl")
-        .args(["tree", "--list", "org.bluez"])
-        .output()
-        .await
-    else {
-        return false;
-    };
-    let paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let rest = line.strip_prefix(&dev_prefix)?;
-            // Matches both PC-initiated (`/dev_MAC/sep*/fd*`) and phone-initiated (`/dev_MAC/fd*`)
-            if rest.starts_with("fd") || (rest.starts_with("sep") && rest.contains("/fd")) {
-                Some(line.to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
-    for path in paths {
-        if let Ok(prop) = Command::new("busctl")
-            .args([
-                "get-property",
-                "org.bluez",
-                &path,
-                "org.bluez.MediaTransport1",
-                "UUID",
-            ])
-            .output()
-            .await
-        {
-            let txt = String::from_utf8_lossy(&prop.stdout);
-            if txt.contains("0000110b") || txt.contains("0000110a") {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-async fn bt_connect_a2dp(mac: &str) -> bool {
-    if is_bt_a2dp_connected(mac).await {
-        return true;
-    }
-    let path = bt_dev_dbus_path(mac);
-    for attempt in 0..2 {
-        if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            if is_bt_a2dp_connected(mac).await {
-                return true;
-            }
-        }
-        let ok = Command::new("busctl")
-            .args([
-                "call",
-                "org.bluez",
-                &path,
-                "org.bluez.Device1",
-                "ConnectProfile",
-                "s",
-                BT_A2DP_SOURCE_UUID,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            return true;
-        }
-        if is_bt_a2dp_connected(mac).await {
-            return true;
-        }
-    }
-    // Never fall back to `bluetoothctl connect` — that triggers HFP/SCO reconnect
-    // storms (`Device or resource busy`) which destabilize A2DP audio.
-    false
-}
-
-async fn bt_disconnect_a2dp(mac: &str) {
-    if !is_bt_a2dp_connected(mac).await {
-        return;
-    }
-    let path = bt_dev_dbus_path(mac);
-    let _ = Command::new("busctl")
-        .args([
-            "call",
-            "org.bluez",
-            &path,
-            "org.bluez.Device1",
-            "DisconnectProfile",
-            "s",
-            BT_A2DP_SOURCE_UUID,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-}
-
-fn is_wireless_adb(serial: &str) -> bool {
-    serial.contains(':') || serial.contains("_adb-tls-")
-}
-
-/// Select an online ADB device serial, preferring wired USB over Wireless ADB
-/// when both are attached simultaneously.
-async fn pick_adb_serial() -> Option<String> {
-    let out = Command::new("adb").arg("devices").output().await.ok()?;
-    let mut wireless_fallback: Option<String> = None;
-    for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
-        let mut parts = line.split_whitespace();
-        let Some(serial) = parts.next() else { continue };
-        let Some(state) = parts.next() else { continue };
-        if state != "device" {
-            continue;
-        }
-        if !is_wireless_adb(serial) {
-            return Some(serial.to_string());
-        }
-        if wireless_fallback.is_none() {
-            wireless_fallback = Some(serial.to_string());
-        }
-    }
-    wireless_fallback
-}
-
-fn ensure_audio_supervisor() {
-    AUDIO_SUPERVISOR_STARTED.get_or_init(|| {
-        // Subscribe synchronously BEFORE spawning so receivers exist before any `send_replace`
-        let mut active_rx = audio_active_channel().subscribe();
-        let mut mode_rx = audio_mode_channel().subscribe();
-        tokio::spawn(async move {
-            loop {
-                // Wait until at least one video cast session is active
-                while *active_rx.borrow_and_update() == 0 {
-                    if active_rx.changed().await.is_err() {
-                        return;
-                    }
-                }
-                // Give native WebRTC Opus audio a full 2 seconds to deliver packets first
-                // (even if a second cast window opens during the grace window).
-                let grace_deadline =
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-                loop {
-                    if *active_rx.borrow() == 0 || AUDIO_RTP_PKTS.load(Ordering::Relaxed) > 0 {
-                        break;
-                    }
-                    let now = tokio::time::Instant::now();
-                    if now >= grace_deadline {
-                        break;
-                    }
-                    tokio::select! {
-                        res = active_rx.changed() => {
-                            if res.is_err() { return; }
-                        }
-                        _ = tokio::time::sleep_until(grace_deadline) => {
-                            break;
-                        }
-                    }
-                }
-                if *active_rx.borrow() == 0 || AUDIO_RTP_PKTS.load(Ordering::Relaxed) > 0 {
-                    continue;
-                }
-                let serial = pick_adb_serial().await;
-                let Some(serial) = serial else {
-                    // ADB-free wireless fallback: route audio via Bluetooth A2DP Sink (PipeWire 0000110b)
-                    if let Some((mac, name)) = find_paired_bt_audio_source().await {
-                        info!("  No ADB device — using Bluetooth A2DP Sink fallback with {name} ({mac})");
-                        let mut a2dp_active = false;
-                        while *active_rx.borrow() > 0 {
-                            let mode = mode_rx.borrow_and_update().clone();
-                            if mode == "phone" {
-                                if a2dp_active || is_bt_a2dp_connected(&mac).await {
-                                    bt_disconnect_a2dp(&mac).await;
-                                    a2dp_active = false;
-                                    info!("  Bluetooth A2DP Sink paused (mode=phone, disconnected A2DP on {mac})");
-                                }
-                            } else if !a2dp_active {
-                                if bt_connect_a2dp(&mac).await {
-                                    a2dp_active = true;
-                                    info!("  *** Bluetooth A2DP Sink active ({name} / {mac}, mode={mode}) ***");
-                                } else {
-                                    warn!("  Bluetooth A2DP connect to {name} ({mac}) failed — ensure Bluetooth is ON on phone");
-                                }
-                            }
-                            tokio::select! {
-                                res = active_rx.changed() => { if res.is_err() { return; } }
-                                res = mode_rx.changed() => { if res.is_err() { return; } }
-                            }
-                        }
-                        if a2dp_active || is_bt_a2dp_connected(&mac).await {
-                            bt_disconnect_a2dp(&mac).await;
-                            info!("  Stopped Bluetooth A2DP Sink fallback (all casts ended, disconnected A2DP on {mac})");
-                        }
-                    } else {
-                        info!("  WebRTC native audio inactive, no ADB device, and no paired Bluetooth phone (Audio Source 0000110a) — pair phone in Bluetooth settings for ADB-free wireless audio");
-                        while *active_rx.borrow_and_update() > 0 {
-                            if active_rx.changed().await.is_err() { return; }
-                        }
-                    }
-                    continue;
-                };
-                // Prevent BT A2DP + scrcpy dual-path collision if phone A2DP is currently connected.
-                if let Some((mac, name)) = find_paired_bt_audio_source().await {
-                    if is_bt_a2dp_connected(&mac).await {
-                        bt_disconnect_a2dp(&mac).await;
-                        info!("  Disconnected Bluetooth A2DP Sink on {name} ({mac}) before starting scrcpy ADB audio");
-                    }
-                }
-                let wireless = is_wireless_adb(&serial);
-                let (audio_buf, out_buf) = if wireless { ("40", "10") } else { ("20", "8") };
-                info!(
-                    "  WebRTC native audio inactive — starting shared scrcpy ADB audio supervisor on {serial} (transport={}, buf={audio_buf}ms/{out_buf}ms)",
-                    if wireless { "wireless" } else { "usb" }
-                );
-                while *active_rx.borrow() > 0 {
-                    let mode = mode_rx.borrow_and_update().clone();
-                    if mode == "phone" {
-                        info!("  scrcpy ADB audio fallback paused (mode=phone)");
-                        tokio::select! {
-                            res = active_rx.changed() => { if res.is_err() { return; } }
-                            res = mode_rx.changed() => { if res.is_err() { return; } }
-                        }
-                        continue;
-                    }
-                    let audio_buf_arg = format!("--audio-buffer={audio_buf}");
-                    let out_buf_arg = format!("--audio-output-buffer={out_buf}");
-                    let mut args = vec![
-                        "-s",
-                        serial.as_str(),
-                        "--no-video",
-                        "--no-window",
-                        "--audio-codec=raw",
-                        audio_buf_arg.as_str(),
-                        out_buf_arg.as_str(),
-                    ];
-                    if mode == "both" {
-                        args.push("--audio-source=playback");
-                        args.push("--audio-dup");
-                    } else {
-                        args.push("--audio-source=output");
-                    }
-                    match Command::new("scrcpy")
-                        .args(&args)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::piped())
-                        .kill_on_drop(true)
-                        .spawn()
-                    {
-                        Ok(mut child) => {
-                            // Always drain stderr so scrcpy can never block on a full 64KiB pipe buffer.
-                            if let Some(stderr) = child.stderr.take() {
-                                tokio::spawn(async move {
-                                    let mut lines = BufReader::new(stderr).lines();
-                                    let mut logged = 0usize;
-                                    while let Ok(Some(line)) = lines.next_line().await {
-                                        if logged < 20
-                                            && (line.contains("WARN")
-                                                || line.contains("ERROR")
-                                                || line.contains("underflow")
-                                                || line.contains("buffer"))
-                                        {
-                                            warn!("  [scrcpy-audio] {line}");
-                                            logged += 1;
-                                        }
-                                    }
-                                });
-                            }
-                            info!(
-                                "  *** scrcpy ADB audio fallback active (pid={:?}, serial={serial}, mode={mode}, buf={audio_buf}ms/{out_buf}ms) ***",
-                                child.id()
-                            );
-                            loop {
-                                tokio::select! {
-                                    res = active_rx.changed() => {
-                                        if res.is_err() || *active_rx.borrow() == 0 {
-                                            let _ = child.kill().await;
-                                            let _ = child.wait().await;
-                                            info!("  Stopped scrcpy ADB audio fallback (all casts ended)");
-                                            break;
-                                        }
-                                        // Count changed but still > 0: keep scrcpy running uninterrupted!
-                                    }
-                                    res = mode_rx.changed() => {
-                                        let _ = child.kill().await;
-                                        let _ = child.wait().await;
-                                        if res.is_err() { return; }
-                                        break;
-                                    }
-                                    status = child.wait() => {
-                                        warn!("  scrcpy ADB audio fallback exited early (mode={mode}): {status:?}");
-                                        tokio::select! {
-                                            res = active_rx.changed() => { if res.is_err() { return; } }
-                                            res = mode_rx.changed() => { if res.is_err() { return; } }
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!("  scrcpy ADB audio fallback failed to spawn: {e}");
-                            while *active_rx.borrow_and_update() > 0 {
-                                if active_rx.changed().await.is_err() { return; }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    });
-}
-
-/// Current resolution preset `(width, height, fps)` controlled by Electron's Resolution dropdown.
+/// Current resolution preset `(width, height, fps)` controlled by the Qt cast settings.
 static QUALITY_PRESET_TX: OnceLock<watch::Sender<(u32, u32, u32)>> = OnceLock::new();
 
 fn quality_preset_channel() -> &'static watch::Sender<(u32, u32, u32)> {
@@ -520,22 +108,6 @@ pub fn set_frame_rate(fps: u32) -> Result<()> {
     quality_preset_channel().send_modify(|preset| preset.2 = fps);
     info!("  Cast target frame rate set -> {fps}fps (phone may cap its encoder)");
     Ok(())
-}
-
-/// Notify the shared scrcpy audio supervisor that an external (e.g. USB scrcpy-server) cast started.
-pub fn notify_external_cast_started() {
-    ensure_audio_supervisor();
-    let prev = ACTIVE_CAST_COUNT.fetch_add(1, Ordering::SeqCst);
-    let _ = audio_active_channel().send_replace(prev + 1);
-}
-
-/// Notify the shared scrcpy audio supervisor that an external (e.g. USB scrcpy-server) cast stopped.
-pub fn notify_external_cast_stopped() {
-    let left = ACTIVE_CAST_COUNT
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)))
-        .map(|v| v.saturating_sub(1))
-        .unwrap_or(0);
-    let _ = audio_active_channel().send_replace(left);
 }
 
 /// Return the ColorOS `Oplus_Cast` `pc_vdc_audio_event` value for the current audio mode.
@@ -792,20 +364,11 @@ impl OdmfWebRtcSession {
         let data_channel = Some(dc.clone());
 
         if !is_audio {
-            ensure_audio_supervisor();
-            let prev = ACTIVE_CAST_COUNT.fetch_add(1, Ordering::SeqCst);
-            if prev == 0 {
-                AUDIO_RTP_PKTS.store(0, Ordering::Relaxed);
-            }
-            let _ = audio_active_channel().send_replace(prev + 1);
+            audio_active_channel().send_modify(|count| *count += 1);
             let mut stop_dec = shutdown_rx.clone();
             tokio::spawn(async move {
                 let _ = stop_dec.changed().await;
-                let left = ACTIVE_CAST_COUNT
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(1)))
-                    .map(|v| v.saturating_sub(1))
-                    .unwrap_or(0);
-                let _ = audio_active_channel().send_replace(left);
+                audio_active_channel().send_modify(|count| *count = count.saturating_sub(1));
             });
         }
         let pc_for_state = Arc::downgrade(&pc);
@@ -1182,6 +745,7 @@ impl OdmfWebRtcSession {
                             "pipewiresink",
                             "sync=false",
                         ])
+                        .kill_on_drop(true)
                         .stdin(Stdio::piped())
                         .stdout(Stdio::null())
                         .stderr(Stdio::piped())
@@ -1224,7 +788,6 @@ impl OdmfWebRtcSession {
                                         if let Ok(raw_rtp) = rtp_pkt.marshal() {
                                             if let Ok(len) = u16::try_from(raw_rtp.len()) {
                                                 pkt_count += 1;
-                                                AUDIO_RTP_PKTS.fetch_add(1, Ordering::Relaxed);
                                                 if pkt_count == 1 || pkt_count % 500 == 0 {
                                                     info!("  *** WebRTC Opus AUDIO RX -> PipeWire *** pkts={pkt_count}");
                                                 }

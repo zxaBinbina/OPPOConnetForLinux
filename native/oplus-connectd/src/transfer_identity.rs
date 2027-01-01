@@ -64,7 +64,7 @@ pub(super) async fn paired_wireless(
     port: u16,
     selected: Option<&str>,
 ) -> Result<Arc<ClientConfig>> {
-    let link = Link::for_certificate(selected, peer.parse()?).await?;
+    let link = Link::paired_wireless(selected, peer.parse()?).await?;
     let result = paired_configuration(&link, port).await;
     link.release().await;
     result

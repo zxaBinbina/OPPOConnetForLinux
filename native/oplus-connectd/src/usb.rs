@@ -1,6 +1,6 @@
 //! The USB selector only accepts physical devices. An existing, explicitly
 //! selected wireless debugging connection may separately attest an OShare
-//! certificate. It is never selected as a USB transport.
+//! certificate or carry optional dual audio. It is never a USB transport.
 use anyhow::{ensure, Result};
 use serde::Serialize;
 use std::{
@@ -57,7 +57,7 @@ fn devices(output: &str) -> (Vec<Device>, bool) {
     (found, unauthorized)
 }
 
-async fn adb(program: &Path, serial: Option<&str>, args: &[&str]) -> Result<String> {
+pub(crate) async fn adb(program: &Path, serial: Option<&str>, args: &[&str]) -> Result<String> {
     let mut command = Command::new(program);
     command.kill_on_drop(true);
     if let Some(serial) = serial {
@@ -173,7 +173,7 @@ impl Link {
 
     /// A short-lived forward to an already paired Android wireless-debugging
     /// service. Never pair, connect, change ADB settings or switch data routes.
-    pub(crate) async fn for_certificate(selected: Option<&str>, peer: IpAddr) -> Result<Self> {
+    pub(crate) async fn paired_wireless(selected: Option<&str>, peer: IpAddr) -> Result<Self> {
         let program = PathBuf::from("adb");
         let mut matched = None;
         // A newly started ADB server may still be discovering a paired device.
@@ -190,7 +190,7 @@ impl Link {
         }
         let serial = matched
             .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("No paired ADB target matches OShare peer"))?;
+            .ok_or_else(|| anyhow::anyhow!("No paired ADB target matches connected peer"))?;
         ensure!(
             adb(&program, Some(serial), &["get-state"]).await? == "device",
             "ADB not authorized"

@@ -194,6 +194,18 @@ class CastWindowTest(unittest.TestCase):
         self.assertFalse(self.cast.pending)
         self.assertFalse(self.cast.busy)
 
+    def test_missing_optional_usb_server_produces_actionable_error_before_launch(self):
+        self.state.update(transport="usb", peer="127.0.0.1")
+        self.update({})
+        messages = []
+        self.ui.toast.connect(messages.append)
+        with patch.dict(os.environ, OPPO_SCRCPY_SERVER=str(self.paths.config / "missing")):
+            self.cast.start("", False)
+        self.command.assert_not_called()
+        self.assertIn("prepare_cast_server.py", messages[-1])
+        with patch("cast_controller.server_available", return_value=True):
+            self.launch()
+
     def test_game_requires_exclusive_native_channel(self):
         self.state.update(transport="usb", peer="127.0.0.1")
         self.update({})

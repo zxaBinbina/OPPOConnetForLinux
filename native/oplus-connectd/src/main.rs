@@ -23,6 +23,7 @@ mod expand_cast;
 mod remote_media;
 mod discovery;
 mod usb_cast;
+mod scrcpy;
 mod usb_tun;
 mod usb;
 mod clipboard;
@@ -1010,7 +1011,7 @@ async fn serve_datatrans(
                                         .unwrap_or_else(|_| "192.168.1.138".to_string());
                                     if local_ip == "127.0.0.1" {
                                         let Some(link) = &oshare_router.usb else { warn!("No USB transport for selected peer"); continue; };
-                                        match usb_cast::start_usb_cast(launch, link.serial.clone()).await {
+                                        match usb_cast::start_usb_cast(launch, link.serial.clone()) {
                                             Ok(sess) => {
                                                 info!("  *** USB cast started via scrcpy-server -> {} ***", cast_webrtc::video_stream_sock(client_id_u32));
                                                 usb_casts.insert(client_id_u32, sess);
@@ -1369,7 +1370,9 @@ async fn serve_datatrans(
                             }
                             "wake" => {
                                 let cid = arg.trim().parse::<u32>().unwrap_or(0);
-                                if let Some(srv) = cast_servers.get(&cid) {
+                                if let Some(srv) = usb_casts.get(&cid) {
+                                    srv.display_power(true);
+                                } else if let Some(srv) = cast_servers.get(&cid) {
                                     let scid = srv.client_id as u32;
                                     info!("  <- TX native ReverseControl wake (cid={scid}, kc=338+224)");
                                     for kc in [338u32, 224u32] {
@@ -1382,7 +1385,9 @@ async fn serve_datatrans(
                             }
                             "screen_off" => {
                                 // Non-locking physical screen-off via ColorOS CastManagerService (`PCScreenOff`, cid=0 only).
-                                if let Some(srv) = cast_servers.get(&0) {
+                                if let Some(srv) = usb_casts.get(&0) {
+                                    srv.display_power(false);
+                                } else if let Some(srv) = cast_servers.get(&0) {
                                     if !srv.is_video_ready() {
                                         warn!("  screen_off refused: main cast (cid=0) WebRTC session not ready yet");
                                     } else if !phone_display.can_turn_off() {
@@ -3907,6 +3912,7 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+    scrcpy::shutdown().await;
     if tokio::time::timeout(std::time::Duration::from_secs(2), peers.usb.shutdown()).await.is_err() {
         warn!("Timed out releasing USB port mappings on shutdown");
     }

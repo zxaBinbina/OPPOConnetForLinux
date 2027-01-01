@@ -173,6 +173,9 @@ class NativePaths:
         tools = PROJECT_ROOT / "work/android-platform-tools/platform-tools"
         if not shutil.which("adb") and (tools / "adb").is_file() and os.access(tools / "adb", os.X_OK):
             env["PATH"] = os.pathsep.join((env.get("PATH") or os.defpath, str(tools)))
+        server = PROJECT_ROOT / "work/cast-tools/scrcpy-server-v5.2"
+        if server.is_file():
+            env.setdefault("OPPO_SCRCPY_SERVER", str(server))
         return env
 
     def arguments(self, interface: LanInterface, name: str) -> list[str]:

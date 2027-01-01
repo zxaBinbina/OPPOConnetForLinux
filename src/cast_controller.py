@@ -4,6 +4,7 @@ import contextlib
 from http.client import HTTPConnection, HTTPException
 import ipaddress
 import json
+from pathlib import Path
 import re
 import secrets
 import socket
@@ -88,6 +89,12 @@ def valid_window(entry, epoch):
 
 def viewer_socket(paths, instance):
     return paths.runtime / f"view-{instance}.sock"
+
+
+def server_available(paths):
+    # The backend verifies the pinned digest again before invoking adb.
+    path = Path(paths.environment().get("OPPO_SCRCPY_SERVER", "/usr/share/scrcpy/scrcpy-server"))
+    return path.is_absolute() and path.is_file()
 
 
 class CastController(QObject):
@@ -297,6 +304,10 @@ class CastController(QObject):
         if game and (package or state.get("transport") == "usb" and state.get("peer") == "127.0.0.1"):
             self.ui.toast.emit("电竞投屏需要手机原生投屏通道")
             return
+        usb = state.get("transport") == "usb" and state.get("peer") == "127.0.0.1"
+        if usb and not server_available(self.ui.paths):
+            self.ui.toast.emit("USB 投屏需要先运行 python3 tools/prepare_cast_server.py")
+            return
         if package and not any(a["package"] == package for a in self._rows):
             self.ui.toast.emit("手机应用列表已更改，请重新选择")
             return
@@ -311,4 +322,4 @@ class CastController(QObject):
         if self.ui.command("cast " + json.dumps(payload, separators=(",", ":"))):
             self._waiting[token] = time.monotonic() + 15
             self.changed.emit()
-            self.ui.toast.emit("已请求投屏，请在手机端确认")
+            self.ui.toast.emit("正在通过已授权的 USB 调试启动投屏" if usb else "已请求投屏，请在手机端确认")

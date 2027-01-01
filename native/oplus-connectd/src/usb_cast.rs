@@ -1,38 +1,19 @@
-//! USB ADB cast backend using `scrcpy-server` over TCP (`adb forward`), feeding raw H.264
-//! Annex-B frames into `/tmp/oplus-cast-video-{cid}.sock` so the native GTK4 `oplus-connect-ui`
-//! window renders USB casts identically to Wi-Fi WebRTC casts (with touch + key injection).
-
-use anyhow::{anyhow, Result};
-use std::path::Path;
-use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
-use tokio::sync::{broadcast, mpsc, watch, Mutex};
-use tracing::{info, warn};
-
-const SCRCPY_SERVER_HOST_PATH: &str = "/usr/share/scrcpy/scrcpy-server";
-const SCRCPY_SERVER_DEVICE_PATH: &str = "/data/local/tmp/scrcpy-server.jar";
-const SCRCPY_VERSION: &str = "5.0.1";
-
-#[derive(Debug, Clone)]
-pub enum UsbCtrlCmd {
-    Touch {
-        action: u32,
-        x: u32,
-        y: u32,
-        w: u16,
-        h: u16,
-    },
-    Key {
-        action: u32,
-        keycode: u32,
-        meta: u32,
-    },
-}
+//! scrcpy 5.2 video bridge for USB ADB forwarding. Android controls capture
+//! permissions and blackens protected video. No automatic power or clipboard commands.
+use crate::{cast_apps::Launch, cast_webrtc, paths, scrcpy};
+use anyhow::{ensure, Context, Result};
+use std::{fs, os::unix::fs::MetadataExt, path::PathBuf, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    net::{TcpStream, UnixListener, UnixStream},
+    sync::{mpsc, watch},
+    time::{sleep, timeout},
+};
+use tracing::warn;
 
 pub struct UsbCastSession {
-    pub launch: crate::cast_apps::Launch,
-    ctrl_tx: mpsc::UnboundedSender<UsbCtrlCmd>,
+    pub launch: Launch,
+    ctrl_tx: mpsc::Sender<Vec<u8>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -41,22 +22,33 @@ impl UsbCastSession {
         self.shutdown_tx.is_closed()
     }
 
+    fn send(&self, data: Vec<u8>) {
+        // If a stalled channel cannot deliver a release, close the session
+        // instead of retaining a pressed key indefinitely or accumulating input.
+        if self.ctrl_tx.try_send(data).is_err() {
+            self.stop();
+        }
+    }
+
     pub fn send_touch(&self, action: u32, x: u32, y: u32, w: u16, h: u16) {
-        let _ = self.ctrl_tx.send(UsbCtrlCmd::Touch { action, x, y, w, h });
+        if action <= 2 && x < u32::from(w) && y < u32::from(h) {
+            self.send(encode_scrcpy_touch(action, x, y, w, h).to_vec());
+        }
     }
 
     pub fn send_key(&self, action: u32, keycode: u32, meta: u32) {
-        let _ = self.ctrl_tx.send(UsbCtrlCmd::Key { action, keycode, meta });
+        self.send(encode_scrcpy_key(action, keycode, meta).to_vec());
+    }
+
+    pub fn display_power(&self, on: bool) {
+        if self.launch.cid == 0 {
+            self.send(vec![10, u8::from(on)]);
+        }
     }
 
     pub fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
     }
-}
-
-async fn pick_free_local_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    Ok(listener.local_addr()?.port())
 }
 
 fn encode_scrcpy_touch(action: u32, x: u32, y: u32, w: u16, h: u16) -> [u8; 32] {
@@ -88,305 +80,323 @@ fn encode_scrcpy_key(action: u32, keycode: u32, meta: u32) -> [u8; 14] {
     buf
 }
 
-pub async fn start_usb_cast(launch: crate::cast_apps::Launch, serial: String) -> Result<UsbCastSession> {
-    let client_id = launch.cid;
-    let component = &launch.app;
-    if !Path::new(SCRCPY_SERVER_HOST_PATH).exists() {
-        return Err(anyhow!("scrcpy-server not found at {SCRCPY_SERVER_HOST_PATH}"));
+fn start_app(name: &str) -> Result<Vec<u8>> {
+    ensure!(crate::cast_apps::package(name), "Invalid package name");
+    let mut wire = vec![16, name.len().try_into()?];
+    wire.extend_from_slice(name.as_bytes());
+    Ok(wire)
+}
+
+const SESSION: u64 = 1 << 63;
+const CONFIG: u64 = 1 << 62;
+const KEY: u64 = 1 << 61;
+const MAX_PACKET: usize = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+enum Packet {
+    Format,
+    Frame { flags: u64, data: Vec<u8> },
+}
+
+async fn read_packet(stream: &mut (impl AsyncRead + Unpin)) -> Result<Packet> {
+    let flags = stream.read_u64().await?;
+    let length = stream.read_u32().await?;
+    if flags & SESSION != 0 {
+        let width = flags as u32;
+        let height = length;
+        ensure!(
+            (1..=16384).contains(&width) && (1..=16384).contains(&height),
+            "Invalid display dimensions"
+        );
+        return Ok(Packet::Format);
     }
-    anyhow::ensure!(component.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/$".contains(&b)), "Invalid app component");
-
-    // Push scrcpy-server to device
-    let push = tokio::process::Command::new("adb")
-        .args(["-s", &serial, "push", SCRCPY_SERVER_HOST_PATH, SCRCPY_SERVER_DEVICE_PATH])
-        .output()
-        .await?;
-    if !push.status.success() {
-        return Err(anyhow!(
-            "adb push scrcpy-server failed: {}",
-            String::from_utf8_lossy(&push.stderr)
-        ));
-    }
-
-    let scid = format!("{:08x}", rand::random::<u32>() & 0x7fff_ffff);
-    let sock_name = format!("localabstract:scrcpy_{scid}");
-    let fwd_port = pick_free_local_port().await?;
-
-    let fwd = tokio::process::Command::new("adb")
-        .args(["-s", &serial, "forward", "--no-rebind", &format!("tcp:{fwd_port}"), &sock_name])
-        .output()
-        .await?;
-    if !fwd.status.success() {
-        return Err(anyhow!(
-            "adb forward failed: {}",
-            String::from_utf8_lossy(&fwd.stderr)
-        ));
-    }
-
-    let pkg_only = component.split('/').next().unwrap_or("").trim().to_string();
-    let fps = launch.fps.unwrap_or(60);
-    let mut shell_cmd = format!(
-        "CLASSPATH={SCRCPY_SERVER_DEVICE_PATH} app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} \
-         scid={scid} log_level=warn tunnel_forward=true audio=false control=true \
-         video_codec=h264 max_fps={fps} video_bit_rate=16000000 \
-         send_device_meta=false send_codec_meta=false send_frame_meta=false send_dummy_byte=true"
+    let size = length as usize;
+    ensure!(
+        (1..=MAX_PACKET).contains(&size),
+        "Invalid video frame length"
     );
-    if !pkg_only.is_empty() {
-        shell_cmd.push_str(&format!(
-            " new_display=1080x2400/420 start_app={pkg_only} vd_destroy_content=false"
-        ));
+    let mut data = vec![0; size];
+    stream.read_exact(&mut data).await?;
+    Ok(Packet::Frame { flags, data })
+}
+
+/// Never cut a NAL unit or replay a previous display orientation. Reconnecting
+/// after a long GOP requests a video reset instead of feeding corrupt deltas.
+#[derive(Default)]
+struct Bootstrap {
+    config: Vec<u8>,
+    gop: Vec<u8>,
+}
+
+impl Bootstrap {
+    fn accept(&mut self, packet: &Packet) {
+        match packet {
+            Packet::Format => {
+                self.config.clear();
+                self.gop.clear();
+            }
+            Packet::Frame { flags, data } if flags & CONFIG != 0 => {
+                self.config.clone_from(data);
+                self.gop.clear();
+            }
+            Packet::Frame { flags, data } if flags & KEY != 0 => self.gop.clone_from(data),
+            Packet::Frame { data, .. } if !self.gop.is_empty() => {
+                if self.gop.len() + data.len() <= MAX_PACKET {
+                    self.gop.extend_from_slice(data);
+                } else {
+                    self.gop.clear();
+                }
+            }
+            _ => (),
+        }
     }
+}
 
-    info!("USB scrcpy-server starting (cid={client_id}, serial={serial}, port={fwd_port}, pkg={pkg_only:?})");
-    let mut server_child = tokio::process::Command::new("adb")
-        .args(["-s", &serial, "shell", &shell_cmd])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+struct VideoSocket {
+    listener: UnixListener,
+    path: PathBuf,
+    inode: u64,
+}
 
-    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<UsbCtrlCmd>();
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+impl VideoSocket {
+    fn bind(path: PathBuf) -> Result<Self> {
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path)?;
+        let inode = fs::symlink_metadata(&path)?.ino();
+        Ok(Self {
+            listener,
+            path,
+            inode,
+        })
+    }
+}
 
-    // Notify shared scrcpy audio supervisor so PC/Phone/Both dropdown works seamlessly
-    crate::cast_webrtc::notify_external_cast_started();
-
-    let serial_cleanup = serial.clone();
-    tokio::spawn(async move {
-        struct AudioGuard;
-        impl Drop for AudioGuard {
-            fn drop(&mut self) {
-                crate::cast_webrtc::notify_external_cast_stopped();
-            }
+impl Drop for VideoSocket {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.ino() == self.inode) {
+            let _ = fs::remove_file(&self.path);
         }
-        let _audio_guard = AudioGuard;
+    }
+}
 
-        // 1. Connect video socket (retry until scrcpy-server binds its abstract socket and writes 1 dummy byte)
-        let mut video_sock_opt: Option<TcpStream> = None;
-        for _ in 0..40 {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", fwd_port)).await {
-                let mut dummy = [0u8; 1];
-                match tokio::time::timeout(std::time::Duration::from_millis(400), s.read_exact(&mut dummy)).await {
-                    Ok(Ok(_)) => {
-                        video_sock_opt = Some(s);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
+async fn send_frame(out: &mut UnixStream, bytes: &[u8]) -> bool {
+    matches!(
+        timeout(Duration::from_millis(700), out.write_all(bytes)).await,
+        Ok(Ok(()))
+    )
+}
 
-        let Some(mut video_sock) = video_sock_opt else {
-            warn!("USB scrcpy-server (cid={client_id}) timed out waiting for video socket");
-            let _ = server_child.kill().await;
-            let _ = tokio::process::Command::new("adb")
-                .args(["-s", &serial_cleanup, "forward", "--remove", &format!("tcp:{fwd_port}")])
-                .output()
-                .await;
-            return;
-        };
-        let _ = video_sock.set_nodelay(true);
-
-        // 2. Connect control socket
-        let ctrl_sock = match TcpStream::connect(("127.0.0.1", fwd_port)).await {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                Some(s)
-            }
-            Err(e) => {
-                warn!("USB scrcpy-server (cid={client_id}) control socket connect failed: {e}");
-                None
-            }
-        };
-
-        // 3. Read 16-byte scrcpy 5.0.1 stream header (`h264` + flags + width + height)
-        let mut hdr16 = [0u8; 16];
-        if let Err(e) = video_sock.read_exact(&mut hdr16).await {
-            warn!("USB scrcpy-server (cid={client_id}) failed reading 16B header: {e}");
-            let _ = server_child.kill().await;
-            return;
-        }
-        let vid_w = u32::from_be_bytes([hdr16[8], hdr16[9], hdr16[10], hdr16[11]]);
-        let vid_h = u32::from_be_bytes([hdr16[12], hdr16[13], hdr16[14], hdr16[15]]);
-        info!("*** USB scrcpy-server CONNECTED (cid={client_id}, {vid_w}x{vid_h} H.264 Annex-B ready) ***");
-
-        // 4. Bind `video_stream_sock(client_id)` and broadcast H.264 Annex-B NALs to GTK4 UI
-        let (nal_tx, _) = broadcast::channel::<Vec<u8>>(512);
-        let config_cache: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-        let last_idr: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
-        let sock_path = crate::cast_webrtc::video_stream_sock(client_id);
-        let _ = std::fs::remove_file(&sock_path);
-
-        let mut stop_srv = shutdown_rx.clone();
-        let nal_tx_srv = nal_tx.clone();
-        let cfg_srv = config_cache.clone();
-        let idr_srv = last_idr.clone();
-        let sock_path_srv = sock_path.clone();
-        tokio::spawn(async move {
-            if let Ok(listener) = UnixListener::bind(&sock_path_srv) {
-                info!("  USB H.264 video Unix socket listening on {sock_path_srv}");
-                loop {
-                    tokio::select! {
-                        _ = stop_srv.changed() => break,
-                        res = listener.accept() => {
-                            if let Ok((mut sock, _)) = res {
-                                let mut rx = nal_tx_srv.subscribe();
-                                let cfg_c = cfg_srv.clone();
-                                let idr_c = idr_srv.clone();
-                                let mut stop_c = stop_srv.clone();
-                                tokio::spawn(async move {
-                                    // Replay SPS/PPS config + last IDR for instant first frame
-                                    let cfgs = cfg_c.lock().await.clone();
-                                    for c in cfgs {
-                                        if sock.write_all(&c).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                    if let Some(idr) = idr_c.lock().await.clone() {
-                                        if sock.write_all(&idr).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                    loop {
-                                        tokio::select! {
-                                            _ = stop_c.changed() => break,
-                                            pkt = rx.recv() => {
-                                                match pkt {
-                                                    Ok(data) => {
-                                                        if sock.write_all(&data).await.is_err() {
-                                                            break;
-                                                        }
-                                                    }
-                                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                                    Err(broadcast::error::RecvError::Closed) => break,
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = std::fs::remove_file(&sock_path_srv);
-        });
-
-        // 5. Spawn control writer task
-        let mut stop_ctrl = shutdown_rx.clone();
-        if let Some(mut cs) = ctrl_sock {
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = stop_ctrl.changed() => break,
-                        cmd = ctrl_rx.recv() => {
-                            let Some(cmd) = cmd else { break; };
-                            match cmd {
-                                UsbCtrlCmd::Touch { action, x, y, w, h } => {
-                                    let wire = encode_scrcpy_touch(action, x, y, w, h);
-                                    if cs.write_all(&wire).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                UsbCtrlCmd::Key { action, keycode, meta } => {
-                                    let wire = encode_scrcpy_key(action, keycode, meta);
-                                    if cs.write_all(&wire).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
-        // 5b. Poll focused window for Android FLAG_SECURE so GTK4 UI shows the same privacy overlay on USB as on Wi-Fi
-        let serial_priv = serial_cleanup.clone();
-        let mut stop_priv = shutdown_rx.clone();
-        let priv_flag_path = crate::paths::runtime_file(&format!("privacy-{client_id}.flag"));
-        let _ = crate::paths::write_private(&priv_flag_path, "0");
-        tokio::spawn(async move {
-            let mut last_sec = false;
-            let script = "w=$(dumpsys window displays | grep 'mCurrentFocus=Window{' | tail -n 1 | sed 's/.*Window{\\([^ ]*\\).*/\\1/'); \
-                          if [ -n \"$w\" ] && dumpsys window windows | grep -A 8 \"Window{$w \" | grep -Eq '(^|[[:space:]])SECURE([[:space:]]|$)'; then echo 1; else echo 0; fi";
-            loop {
-                tokio::select! {
-                    _ = stop_priv.changed() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
-                        if let Ok(out) = tokio::process::Command::new("adb")
-                            .args(["-s", &serial_priv, "shell", script])
-                            .output()
-                            .await
-                        {
-                            let is_sec = String::from_utf8_lossy(&out.stdout).trim() == "1";
-                            if is_sec != last_sec {
-                                last_sec = is_sec;
-                                    let _ = crate::paths::write_private(&priv_flag_path, if is_sec { "1" } else { "0" });
-                                info!("  USB privacy cover (cid={client_id}, FLAG_SECURE) -> {}", if is_sec { "SHOW" } else { "HIDE" });
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = std::fs::write(&priv_flag_path, "0");
-        });
-
-        // 6. Stream raw H.264 Annex-B bytes from scrcpy-server directly to `/tmp/oplus-cast-video-{cid}.sock`
-        let mut buf = vec![0u8; 65536];
-        let mut pkt_count: u64 = 0;
-        let mut total_bytes: u64 = 0;
-        let mut init_buf: Vec<u8> = Vec::with_capacity(262144);
-        loop {
+async fn relay(
+    mut stream: impl AsyncRead + Unpin,
+    listener: &UnixListener,
+    tx: mpsc::Sender<Vec<u8>>,
+) -> Result<()> {
+    let mut latest = Bootstrap::default();
+    let mut viewer: Option<UnixStream> = None;
+    loop {
+        // read_exact is not cancel-safe. Keep partial headers alive when the
+        // viewer reconnects while a frame is arriving over the ADB tunnel.
+        let next = read_packet(&mut stream);
+        tokio::pin!(next);
+        let packet = loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    info!("USB scrcpy-server (cid={client_id}) stopping cleanly");
-                    break;
-                }
-                res = video_sock.read(&mut buf) => {
-                    match res {
-                        Ok(0) | Err(_) => {
-                            info!("USB scrcpy-server (cid={client_id}) video stream ended");
-                            break;
-                        }
-                        Ok(n) => {
-                            let chunk = buf[..n].to_vec();
-                            // Cache the initial ~256KB (contains SPS/PPS + first IDR) for late-connecting GTK4 UI
-                            if init_buf.len() < 262144 {
-                                let take = (262144 - init_buf.len()).min(n);
-                                init_buf.extend_from_slice(&chunk[..take]);
-                                *last_idr.lock().await = Some(init_buf.clone());
-                            }
-                            pkt_count += 1;
-                            total_bytes += n as u64;
-                            if pkt_count == 1 || pkt_count % 300 == 0 {
-                                info!(
-                                    "  USB H.264 RX (cid={client_id}): chunks={pkt_count}, bytes={total_bytes}, subscribers={}",
-                                    nal_tx.receiver_count()
-                                );
-                            }
-                            let _ = nal_tx.send(chunk);
-                        }
+                packet = &mut next => break packet?,
+                incoming = listener.accept() => {
+                    let (mut socket, _) = incoming?;
+                    if !latest.config.is_empty() && !latest.gop.is_empty() {
+                        if !send_frame(&mut socket, &latest.config).await ||
+                            !send_frame(&mut socket, &latest.gop).await { continue; }
+                    } else if !latest.config.is_empty() {
+                        // TYPE_RESET_VIDEO restarts the encoder, not the device.
+                        tx.try_send(vec![17]).context("USB control stalled")?;
                     }
+                    viewer = Some(socket);
                 }
             }
+        };
+        latest.accept(&packet);
+        if let (Some(socket), Packet::Frame { data, .. }) = (&mut viewer, packet) {
+            if !send_frame(socket, &data).await {
+                viewer = None;
+            }
         }
+    }
+}
 
-        let _ = server_child.kill().await;
-        let _ = tokio::process::Command::new("adb")
-            .args(["-s", &serial_cleanup, "forward", "--remove", &format!("tcp:{fwd_port}")])
-            .output()
-            .await;
-        let _ = std::fs::remove_file(&sock_path);
+async fn control(stream: TcpStream, package: &str, mut rx: mpsc::Receiver<Vec<u8>>) -> Result<()> {
+    let (mut input, mut out) = stream.into_split();
+    if !package.is_empty() {
+        out.write_all(&start_app(package)?).await?;
+    }
+    let mut ignored = [0; 2048];
+    loop {
+        tokio::select! {
+            event = rx.recv() => match event {
+                Some(data) => out.write_all(&data).await?,
+                None => return Ok(()),
+            },
+            n = input.read(&mut ignored) => ensure!(n? > 0, "USB control disconnected"),
+        }
+    }
+}
+
+async fn watch_cover(serial: &str, path: &std::path::Path) -> Result<()> {
+    // Only the boolean result leaves Android. This is an additional UI cue;
+    // the device's native FLAG_SECURE protection remains in effect.
+    let script = r#"w=$(dumpsys window displays | grep 'mCurrentFocus=Window{' | tail -n 1 | sed 's/.*Window{\([^ ]*\).*/\1/'); if [ -n "$w" ] && dumpsys window windows | grep -F -A 8 "Window{$w " | grep -Eq '(^|[[:space:]])SECURE([[:space:]]|$)'; then echo 1; else echo 0; fi"#;
+    let mut visible = false;
+    loop {
+        sleep(Duration::from_millis(850)).await;
+        if let Ok(out) = crate::usb::adb("adb".as_ref(), Some(serial), &["shell", script]).await {
+            if (out == "1") != visible && matches!(out.as_str(), "1" | "0") {
+                visible = out == "1";
+                paths::write_private(path, &out)?;
+            }
+        }
+    }
+}
+
+pub fn start_usb_cast(launch: Launch, serial: String) -> Result<UsbCastSession> {
+    ensure!(!launch.game, "Game mode requires the native channel");
+    let server = scrcpy::server_path()?;
+    let cid = launch.cid;
+    let app = launch.app.clone();
+    let max_size = match launch.quality.as_deref() {
+        Some("smooth") => 1600,
+        Some("uhd") => 3200,
+        _ => 2400,
+    };
+    let stream = scrcpy::Stream::Video {
+        fps: launch.fps.unwrap_or(60),
+        max_size,
+        app: !app.is_empty(),
+    };
+    let path = paths::runtime_file(&format!("privacy-{cid}.flag"));
+    paths::write_private(&path, "0")?;
+    cast_webrtc::set_cast_rotation(cid, 0);
+    let socket = VideoSocket::bind(cast_webrtc::video_stream_sock(cid).into())?;
+    let (ctrl_tx, ctrl_rx) = mpsc::channel(256);
+    let tx = ctrl_tx.clone();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let target = serial.clone();
+    tokio::spawn(async move {
+        let handler = |media, ctrl: Option<TcpStream>| async move {
+            let ctrl = ctrl.context("No USB cast control socket")?;
+            tokio::select! {
+                result = relay(media, &socket.listener, tx) => result,
+                result = control(ctrl, &app, ctrl_rx) => result,
+                result = watch_cover(&target, &path) => result,
+            }
+        };
+        if let Err(error) = scrcpy::run(serial, server, stream, shutdown_rx, handler).await {
+            warn!("USB cast {cid} ended: {error}");
+        }
     });
-
     Ok(UsbCastSession {
         launch,
         ctrl_tx,
         shutdown_tx,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    fn packet(flags: u64, data: &[u8]) -> Vec<u8> {
+        [
+            flags.to_be_bytes().as_slice(),
+            &(data.len() as u32).to_be_bytes(),
+            data,
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn controls_serialize_as_version_5_binary_messages_without_shell_arguments() {
+        assert_eq!(start_app("org.example").unwrap(), b"\x10\x0borg.example");
+        assert!(start_app("org.a;echo").is_err());
+        assert!(start_app("test/.a").is_err());
+        let key = encode_scrcpy_key(0, 4, 1);
+        assert_eq!(key.len(), 14);
+        assert_eq!(&key[2..6], &4u32.to_be_bytes());
+        let touch = encode_scrcpy_touch(1, 10, 12, 1200, 1920);
+        assert_eq!(&touch[..2], [2, 1]);
+        assert_eq!(&touch[2..10], &(-2i64).to_be_bytes());
+        assert_eq!(&touch[18..20], &1200u16.to_be_bytes());
+        assert_eq!(&touch[22..24], [0, 0]);
+    }
+
+    #[tokio::test]
+    async fn stream_bounds_and_orientation_resets_discard_old_frames() {
+        let mut cache = Bootstrap::default();
+        cache.accept(
+            &read_packet(&mut packet(CONFIG, b"config").as_slice())
+                .await
+                .unwrap(),
+        );
+        cache.accept(
+            &read_packet(&mut packet(KEY | 23, b"idr").as_slice())
+                .await
+                .unwrap(),
+        );
+        cache.accept(&read_packet(&mut packet(26, b"p").as_slice()).await.unwrap());
+        assert_eq!(cache.config, b"config");
+        assert_eq!(cache.gop, b"idrp");
+        let meta = [
+            (SESSION | 1080).to_be_bytes().as_slice(),
+            &2400u32.to_be_bytes(),
+        ]
+        .concat();
+        cache.accept(&read_packet(&mut meta.as_slice()).await.unwrap());
+        assert!(cache.config.is_empty() && cache.gop.is_empty());
+        assert!(read_packet(&mut [0xff; 12].as_slice()).await.is_err());
+        let large = [0u64.to_be_bytes().as_slice(), &u32::MAX.to_be_bytes()].concat();
+        assert!(read_packet(&mut large.as_slice()).await.is_err());
+        assert!(read_packet(&mut packet(CONFIG, b"").as_slice())
+            .await
+            .is_err());
+        assert!(read_packet(&mut &packet(KEY, b"truncated")[..15])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn unix_viewer_reconnect_in_the_middle_of_a_header_preserves_the_live_gop() {
+        let path = std::env::temp_dir().join(format!("oppo-video-{}.sock", rand::random::<u64>()));
+        let socket = VideoSocket::bind(path.clone()).unwrap();
+        let (wire, mut phone) = duplex(2048);
+        let (ctrl, mut reset) = mpsc::channel(2);
+        let feed = async {
+            phone.write_all(&packet(CONFIG, b"SPS")).await.unwrap();
+            phone.write_all(&packet(KEY | 21, b"IDR")).await.unwrap();
+            let delta = packet(32, b"delta");
+            phone.write_all(&delta[..5]).await.unwrap();
+            let mut first = UnixStream::connect(&path).await.unwrap();
+            let mut buffer = [0; 11];
+            first.read_exact(&mut buffer[..6]).await.unwrap();
+            assert_eq!(&buffer[..6], b"SPSIDR");
+            drop(first);
+            let mut second = UnixStream::connect(&path).await.unwrap();
+            second.read_exact(&mut buffer[..6]).await.unwrap();
+            phone.write_all(&delta[5..]).await.unwrap();
+            second.read_exact(&mut buffer[6..]).await.unwrap();
+            assert_eq!(&buffer, b"SPSIDRdelta");
+            assert!(reset.try_recv().is_err());
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = feed => (),
+                result = relay(wire, &socket.listener, ctrl) => panic!("relay exited: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        let replacement = VideoSocket::bind(path.clone()).unwrap();
+        drop(socket);
+        assert!(path.exists());
+        drop(replacement);
+        assert!(!path.exists());
+    }
 }
