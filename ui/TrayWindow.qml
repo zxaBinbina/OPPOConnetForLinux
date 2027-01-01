@@ -170,7 +170,7 @@ Window {
                     contentItem: RowLayout {
                         Image {
                             Layout.preferredWidth: 32; Layout.preferredHeight: 32
-                            source: officialAssets + Theme.fileIcon(file.modelData); fillMode: Image.PreserveAspectFit
+                            source: Qt.resolvedUrl(officialAssets + Theme.fileIcon(file.modelData)); fillMode: Image.PreserveAspectFit
                         }
                         OText { Layout.fillWidth: true; text: file.modelData.name; font.pixelSize: 13 }
                         OText { text: "下载"; color: Theme.blue; font.pixelSize: 12; rightPadding: 8 }
