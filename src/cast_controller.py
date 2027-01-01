@@ -170,6 +170,7 @@ class CastController(QObject):
         if key != self._owner:
             self.clear()
             self._owner = key
+            self._options.select(key[0] if key else "")
         if not key:
             return
         unlock = state.get("cast_unlock")

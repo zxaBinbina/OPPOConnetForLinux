@@ -1,10 +1,12 @@
 """Private desktop casting preferences shared by the Qt client and the viewers."""
+import hashlib
 import json
 import re
 
 from PySide6.QtCore import QObject, Property, Qt, Signal, Slot
 
 from native_backend import save_private_json
+from cast_window import backend as window_backend
 
 CONFIG = "cast-preferences.json"
 DEFAULT_KEYS = {
@@ -14,7 +16,8 @@ DEFAULT_KEYS = {
     "screenshot": "Alt+A",
     "home": "Alt+H",
 }
-DEFAULTS = dict(hardware=True, frameRate=60, qualityMode="standard", audioMode="pc")
+DEFAULTS = dict(hardware=True, frameRate=60, qualityMode="standard", audioMode="pc",
+                keepAbove=False, edgeHide=False)
 SEQUENCE = re.compile(r"(?:Ctrl\+Alt|Alt\+Shift|Alt)\+(?:[A-Z0-9=-]|F(?:[1-9]|1[0-2]))")
 RESERVED = {"Alt+F4", "Alt+F2", "Ctrl+Alt+L", "Ctrl+Alt+T",
             *(f"Ctrl+Alt+F{n}" for n in range(1, 13))}
@@ -42,15 +45,25 @@ def key_sequence(key, modifiers):
     return sequence
 
 
-def load_preferences(paths):
+def config_file(paths, device="", *, fallback=False):
+    if isinstance(device, str) and device:
+        key = hashlib.sha256(device.casefold().encode()).hexdigest()
+        private = paths.config / f"cast-{key}.json"
+        if not fallback or private.is_file():
+            return private
+    return paths.config / CONFIG
+
+
+def load_preferences(paths, device=""):
     try:
-        value = json.loads((paths.config / CONFIG).read_text(encoding="utf-8"))
+        value = json.loads(config_file(paths, device, fallback=True).read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         value = None
     data = value if isinstance(value, dict) else {}
     result = DEFAULTS.copy()
-    if type(data.get("hardware")) is bool:
-        result["hardware"] = data["hardware"]
+    for name in ("hardware", "keepAbove", "edgeHide"):
+        if type(data.get(name)) is bool:
+            result[name] = data[name]
     if type(data.get("frameRate")) is int and 15 <= data["frameRate"] <= 240:
         result["frameRate"] = data["frameRate"]
     for name, choices in (("audioMode", ("pc", "phone", "both")),
@@ -73,18 +86,32 @@ class CastPreferences(QObject):
     def __init__(self, ui):
         super().__init__(ui)
         self.ui = ui
+        self.device = ""
         self.values = load_preferences(ui.paths)
         ui.data.update({k: self.values[k] for k in ("audioMode", "frameRate", "qualityMode")})
 
     keys = Property("QVariantMap", lambda self: self.values["keys"], notify=changed)
     hardware = Property(bool, lambda self: self.values["hardware"], notify=changed)
+    keepAbove = Property(bool, lambda self: self.values["keepAbove"], notify=changed)
+    edgeHide = Property(bool, lambda self: self.values["edgeHide"], notify=changed)
+    windowBackend = Property(str, lambda self: window_backend(), constant=True)
+
+    def select(self, device):
+        device = device.casefold()
+        if self.device == device:
+            return
+        self.device = device
+        self.values = load_preferences(self.ui.paths, device)
+        self.ui.update(self.ui.screenChanged, **{k: self.values[k]
+                       for k in ("audioMode", "frameRate", "qualityMode")})
+        self.changed.emit()
 
     def save(self, **updates):
         changed = self.values | updates
         if changed == self.values:
             return True
         try:
-            save_private_json(self.ui.paths.config / CONFIG, changed)
+            save_private_json(config_file(self.ui.paths, self.device), changed)
         except OSError:
             self.ui.toast.emit("无法保存投屏设置，请检查配置目录权限")
             self.changed.emit()
@@ -96,6 +123,14 @@ class CastPreferences(QObject):
     @Slot(bool)
     def setHardware(self, enabled):
         self.save(hardware=enabled)
+
+    @Slot(bool)
+    def setKeepAbove(self, enabled):
+        self.save(keepAbove=enabled)
+
+    @Slot(bool)
+    def setEdgeHide(self, enabled):
+        self.save(edgeHide=enabled)
 
     @Slot(str, int, int, result=str)
     def setKey(self, action, key, modifiers):

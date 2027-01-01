@@ -221,6 +221,39 @@ OPanel {
                 text: "结束所有投屏、切换设备或修改显隐快捷键后，互联将停止使用全局快捷键。"
                 font.pixelSize: 12; color: Theme.muted
             }
+            Rectangle { width: parent.width; height: 1; color: Theme.line }
+            RowLayout {
+                width: parent.width
+                OText { Layout.fillWidth: true; text: "始终显示在其他窗口前" }
+                OSwitch {
+                    objectName: "castKeepAbove"
+                    checked: panel.options.keepAbove
+                    enabled: panel.options.windowBackend !== ""
+                    onClicked: panel.options.setKeepAbove(checked)
+                }
+            }
+            RowLayout {
+                width: parent.width
+                OText { Layout.fillWidth: true; text: "贴边自动隐藏" }
+                OSwitch {
+                    objectName: "castEdgeHide"
+                    checked: panel.options.edgeHide
+                    enabled: panel.options.windowBackend === "kwin"
+                    onClicked: panel.options.setEdgeHide(checked)
+                }
+            }
+            OText {
+                width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.4
+                font.pixelSize: 12; color: Theme.muted
+                text: panel.options.windowBackend === "kwin"
+                    ? "开启任一选项时，投屏会临时加载 KWin 脚本。贴近屏幕外边缘，切换到其他窗口并移开鼠标即可收起。将鼠标移回边缘可展开。"
+                    : "贴边隐藏需要 KDE Plasma 6 Wayland。置顶也支持 X11。"
+            }
+            OText {
+                width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.4
+                font.pixelSize: 12; color: Theme.muted
+                text: "投屏窗口内按 F11 进入全屏，按 Esc 退出。以上窗口偏好按设备保存。"
+            }
         }
     }
 }

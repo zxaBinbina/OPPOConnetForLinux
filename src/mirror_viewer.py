@@ -32,7 +32,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_backend import NativePaths, PROJECT_ROOT, save_private_json, send_control
 from cast_controller import INSTANCE, viewer_socket
 from cast_decoder import Gst, H264SocketDecoder, HARDWARE
-from cast_preferences import load_preferences, CONFIG
+from cast_preferences import config_file, load_preferences
+from cast_window import WindowPlacement
 import cast_drop
 from cast_drop_dialog import DropDialog
 
@@ -317,6 +318,8 @@ class MirrorWindow(QMainWindow):
 
         self.canvas = MirrorCanvas(paths, cid, self, instance=instance)
         self._state_path = paths.runtime / f"view-state-{instance}.json" if INSTANCE.fullmatch(instance) else None
+        state = paths.read_json("oplus-connectd-state.json", {}) if instance else {}
+        self._device = state.get("device_id", "") if isinstance(state, dict) else ""
         self._notify_close = True
         self._drop_owner = self._drop_review = None
         self.setAcceptDrops(bool(instance))
@@ -351,6 +354,7 @@ class MirrorWindow(QMainWindow):
         rotate_menu.addSeparator()
         rotate_menu.addAction("放大窗口", lambda: self._zoom(1.15))
         rotate_menu.addAction("缩小窗口", lambda: self._zoom(1 / 1.15))
+        rotate_menu.addAction("全屏观看（F11 进入，Esc 退出）", self._toggle_fullscreen)
         rotate_menu.addAction("保存截屏到接收目录", self._screenshot)
         rotate_menu.addSeparator()
         rotate_menu.addAction("亮屏", lambda: self._send_cmd(f"wake {cid}"))
@@ -376,6 +380,15 @@ class MirrorWindow(QMainWindow):
         layout.addWidget(self.canvas, 1)
         layout.addWidget(bar)
         self.setCentralWidget(container)
+        self._bars = top, bar
+        self._maximized_before_full = False
+        self._full = QShortcut(QKeySequence("F11"), self)
+        self._exit_full = QShortcut(QKeySequence("Esc"), self)
+        self._exit_full.setEnabled(False)
+        for shortcut in (self._full, self._exit_full):
+            shortcut.setAutoRepeat(False)
+            shortcut.activated.connect(self._toggle_fullscreen)
+        self.placement = WindowPlacement(self)
 
         sock_name = "oplus-connectd-video.sock" if cid == 0 else f"oplus-connectd-video-{cid}.sock"
         self._config_stamp = None
@@ -468,15 +481,16 @@ class MirrorWindow(QMainWindow):
 
     def _load_options(self):
         try:
-            info = (self.paths.config / CONFIG).stat()
+            info = config_file(self.paths, self._device, fallback=True).stat()
             stamp = (info.st_ino, info.st_mtime_ns)
         except OSError:
             stamp = ()
         if stamp == self._config_stamp:
             return
         self._config_stamp = stamp
-        prefs = load_preferences(self.paths)
+        prefs = load_preferences(self.paths, self._device)
         self.decoder.set_hardware(prefs["hardware"])
+        self.placement.apply(prefs["keepAbove"], prefs["edgeHide"])
         actions = {
             "toggle": self._toggle_all,
             "zoomIn": lambda: self._zoom(1.15),
@@ -490,6 +504,14 @@ class MirrorWindow(QMainWindow):
                 shortcut.setAutoRepeat(name in ("zoomIn", "zoomOut"))
                 shortcut.activated.connect(actions[name])
             self._shortcuts[name].setKey(QKeySequence.fromString(key))
+
+    def _toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showMaximized() if self._maximized_before_full else self.showNormal()
+        else:
+            self._maximized_before_full = self.isMaximized()
+            self.showFullScreen()
+        self.canvas.setFocus()
 
     def _toggle_all(self):
         if self.canvas.instance:
@@ -531,6 +553,10 @@ class MirrorWindow(QMainWindow):
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowStateChange:
             self._record_visibility()
+            if hasattr(self, "_bars"):
+                self._exit_full.setEnabled(self.isFullScreen())
+                for bar in self._bars:
+                    bar.setVisible(not self.isFullScreen())
 
     def accept_command(self, conn):
         # Each instance has its own private socket. Never infer a command from
@@ -551,6 +577,7 @@ class MirrorWindow(QMainWindow):
             if command == b"hide\n":
                 self.showMinimized()
             elif command == b"show\n":
+                self.placement.keep_open()
                 self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
                 self.show()
                 self.raise_()
@@ -562,6 +589,7 @@ class MirrorWindow(QMainWindow):
 
     def _tick(self):
         self._load_options()
+        self.placement.check()
         now, shown = time.monotonic(), self.canvas.presented_frames
         fps = round((shown - self._presented) / max(.01, now - self._stats_time))
         self._stats_time, self._presented = now, shown
@@ -618,6 +646,7 @@ class MirrorWindow(QMainWindow):
             self.status_label.setText(f"发送指令失败：{error}")
 
     def closeEvent(self, event):
+        self.placement.close()
         self.clear_visibility()
         self.decoder.stop()
         try:
@@ -650,6 +679,7 @@ def main():
     paths.prepare()
     app = QApplication([sys.argv[0]])
     app.setApplicationName("oppo-connect-mirror")
+    app.setDesktopFileName("oppo-connect-mirror")
     if args.instance:
         if not INSTANCE.fullmatch(args.instance):
             parser.error("投屏窗口编号无效")

@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QApplication
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from cast_controller import endpoint, fetch_apps, viewer_socket
-from cast_preferences import CONFIG, DEFAULT_KEYS, load_preferences
+from cast_preferences import CONFIG, DEFAULT_KEYS, config_file, load_preferences
 from native_backend import NativePaths, save_private_json
 from native_controller import NativeController
 
@@ -85,13 +85,33 @@ class CastWindowTest(unittest.TestCase):
         self.assertTrue(options.setKey("home", Qt.Key_F4, Qt.AltModifier.value))
         self.assertTrue(options.setKey("home", Qt.Key_L, Qt.ControlModifier.value))
         self.assertFalse(options.setKey("home", Qt.Key_R, Qt.AltModifier.value))
-        self.assertEqual(load_preferences(self.paths), dict(hardware=False, frameRate=144, qualityMode="uhd",
+        self.assertEqual(load_preferences(self.paths, "AA"), dict(hardware=False, frameRate=144, qualityMode="uhd",
+                         keepAbove=False, edgeHide=False,
                          audioMode="phone", keys=DEFAULT_KEYS | {"home": "Alt+R"}))
-        self.assertEqual((self.paths.config / CONFIG).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(config_file(self.paths, "aa").stat().st_mode & 0o777, 0o600)
         save_private_json(self.paths.config / CONFIG, dict(hardware="1", frameRate=480, audioMode=["pc"],
                           keys=DEFAULT_KEYS | {"home": "Alt+W"}))
         self.assertEqual(load_preferences(self.paths), dict(hardware=True, frameRate=60, qualityMode="standard",
+                         keepAbove=False, edgeHide=False,
                          audioMode="pc", keys=DEFAULT_KEYS))
+
+    def test_switching_phones_keeps_independent_defaults_and_window_options(self):
+        save_private_json(self.paths.config / CONFIG, dict(hardware=False, frameRate=96, edgeHide="yes"))
+        opts = self.cast.options
+        opts.setEdgeHide(True)
+        opts.setKeepAbove(True)
+        self.ui.setFrameRate(120)
+        self.state.update(device_id="bb", selection=2)
+        self.update({})
+        self.assertFalse(opts.edgeHide or opts.keepAbove or opts.hardware)
+        self.assertEqual(self.ui.frameRate, 96)
+        self.ui.setAudioMode("phone")
+        self.state.update(device_id="AA", selection=3)
+        self.update({})
+        self.assertTrue(opts.edgeHide and opts.keepAbove and opts.hardware)
+        self.assertEqual((self.ui.frameRate, self.ui.audioMode), (120, "pc"))
+        self.assertEqual(load_preferences(self.paths, "bb")["audioMode"], "phone")
+        self.assertEqual(config_file(self.paths, "../../x").parent, self.paths.config)
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -321,6 +341,29 @@ class CastWindowTest(unittest.TestCase):
         event = QDropEvent(pos, *args)
         viewer.dropEvent(event)
         return event.isAccepted() and event.dropAction() == Qt.CopyAction
+
+    def test_viewer_fullscreen_restore_and_shortcut_toggle(self):
+        from PySide6.QtTest import QTest
+        viewer = self._mirror_drop()
+        QTest.qWait(50)
+        QTest.keyClick(viewer, Qt.Key_F11)
+        self.assertTrue(viewer.isFullScreen())
+        self.assertFalse(any(bar.isVisible() for bar in viewer._bars))
+        QTest.keyClick(viewer, Qt.Key_Escape)
+        self.assertFalse(viewer.isFullScreen())
+        self.assertTrue(all(bar.isVisible() for bar in viewer._bars))
+        viewer.showMaximized()
+        viewer._toggle_fullscreen()
+        viewer._toggle_fullscreen()
+        self.assertTrue(viewer.isMaximized())
+        with socket.socket(socket.AF_UNIX) as main:
+            main.bind(str(self.paths.runtime / "ui.sock"))
+            main.listen()
+            main.settimeout(1)
+            viewer._toggle_all()
+            with main.accept()[0] as sock:
+                self.assertEqual(json.loads(sock.recv(512)),
+                                 dict(action="toggle-cast", instance=viewer.canvas.instance))
 
     def test_viewer_drop_through_private_socket_scales_position_and_never_retries(self):
         from PySide6.QtTest import QTest
