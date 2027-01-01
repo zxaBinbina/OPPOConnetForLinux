@@ -7,7 +7,7 @@ import queue
 import subprocess
 import threading
 
-from remote_input import InputDispatcher
+from remote_input import InputDispatcher, keyboard_indicator
 from remote_protocol import DesktopMessage, ProtocolError
 
 
@@ -30,7 +30,8 @@ class NativeDesktopCapture:
         self.screen_result = None
         self.closing = False
         kde = 'KDE' in os.environ.get('XDG_CURRENT_DESKTOP', '').upper().split(':')
-        self.input = InputDispatcher(self._input, system_action=self.system_action if kde else None)
+        self.input = InputDispatcher(self._input, system_action=self.system_action if kde else None,
+                                     toggle_state=keyboard_indicator)
 
     def _send(self, command):
         data = (json.dumps(command, separators=(",", ":")) + "\n").encode()

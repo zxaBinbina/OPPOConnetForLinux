@@ -392,6 +392,34 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(host.opening_controls['key_forwarded'], 4)
         self.assertFalse(self.capture.input.held_keys)
 
+    def test_lock_sync_never_presses_keys_before_approval_in_view_only_or_during_switch(self):
+        host, hello = self.open_host()
+        self.addCleanup(host.close)
+        self.capture.input.toggle_state = lambda code: False
+        self.capture.begin = lambda **settings: None
+        self.capture.poll_start = lambda: self.capture.start(authorized=True)
+        host.feed_reliable(hello.stream_frame())
+        seq = 0
+        def send(event):
+            nonlocal seq
+            seq += 1
+            msg = SdkSessionData(event.encode()).message()
+            return host.feed_reliable(SdkPeerPacket(0, 0, msg.encode(), seq).stream_frame())
+        lock = DesktopMessage(0xf2, 0x50, struct.pack("<I", 4))
+        send(lock)
+        host.pump(0)
+        self.assertTrue(host.active)
+        self.assertFalse(self.capture.operations)
+        send(DesktopMessage(1, 0x1c, bytes([0, 1, 0, 0])))
+        self.assertEqual(send(lock), 0)
+        send(DesktopMessage(1, 0x1c, bytes([1, 0, 0, 0])))
+        host.screen_switch_deadline = 15
+        self.assertEqual(send(lock), 0)
+        self.assertFalse(self.capture.operations)
+        host.screen_switch_deadline = None
+        self.assertEqual(send(lock), 1)
+        self.assertEqual([op["keycode"] for op in self.capture.operations], [70, 70])
+
     def test_screen_switch_waits_for_capture_and_renegotiates_geometry(self):
         host, hello = self.open_host()
         original = self.capture.start

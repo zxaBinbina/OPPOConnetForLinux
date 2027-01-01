@@ -1,10 +1,11 @@
 from pathlib import Path
 import struct
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from remote_input import InputDispatcher
+from remote_input import InputDispatcher, keyboard_indicator
 from remote_protocol import DesktopMessage, ProtocolError
 
 
@@ -17,6 +18,50 @@ class InputTests(unittest.TestCase):
         self.events = []
         self.input = InputDispatcher(self.events.append)
         self.input.authorize(1920, 1080)
+
+    def test_consensus_keyboard_indicators_ignore_unrelated_and_offline_leds(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assertIsNone(keyboard_indicator(58, root))
+        for name in ("input18", "input3", "device", "inputbad"):
+            led = root / (name + "::capslock")
+            led.mkdir()
+            (led / "brightness").write_bytes(b"1\n" if name in ("input18", "input3") else b"0\n")
+        self.assertIs(keyboard_indicator(58, root), True)
+        self.assertIsNone(keyboard_indicator(69, root))
+        path = root / "input3::capslock/brightness"
+        for value in (b"0", b"2", b"text", b""):
+            path.write_bytes(value)
+            self.assertIsNone(keyboard_indicator(58, root))
+        path.unlink()
+        self.assertIsNone(keyboard_indicator(58, root))
+
+    def test_toggle_requests_sync_only_changed_leds_and_do_not_bounce(self):
+        values = {58: True, 69: False, 70: None}
+        now = 1
+        device = InputDispatcher(self.events.append, toggle_state=values.get, clock=lambda: now)
+        sync = DesktopMessage(0xf2, 0x50, struct.pack("<I", 7))
+        self.assertFalse(device.dispatch(sync))
+        device.authorize(100, 200)
+        self.assertFalse(device.dispatch(DesktopMessage(0xf2, 0x50, struct.pack("<I", 8))))
+        self.assertTrue(device.dispatch(sync))
+        self.assertTrue(device.dispatch(sync))
+        self.assertEqual(self.events, [dict(type="keycode", keycode=69, pressed=down) for down in (True, False)])
+        self.events.clear()
+        values[69] = True
+        self.assertTrue(device.dispatch(sync))
+        self.assertFalse(self.events)
+        now += 1
+        key = lambda vk, flags: DesktopMessage(None, 4, struct.pack("<BBH", vk, 0, flags))
+        self.assertFalse(device.dispatch(key(65, 0x600)))
+        self.assertFalse(device.dispatch(key(0x91, 0x400)))
+        self.assertTrue(device.dispatch(key(0x14, 0x400)))
+        self.assertEqual([op["keycode"] for op in self.events], [58, 58])
+        self.assertTrue(device.dispatch(key(0x10, 0)))
+        values[70] = False
+        self.assertFalse(device.dispatch(key(0x91, 0x600)))
+        device.release()
+        self.assertFalse(device.toggle_pending)
+        self.assertNotIn(70, [op["keycode"] for op in self.events])
 
     def test_wheel_preserves_subnotch_delta_direction_and_separate_axes(self):
         for _ in range(6):

@@ -3,6 +3,7 @@ from pathlib import Path
 import csv
 import math
 import struct
+import time
 
 from remote_protocol import DesktopMessage, ProtocolError, decode_input, normalized_pointer
 
@@ -11,8 +12,29 @@ SHIFT_KEYS = {42, 54}
 ALT_KEYS = {56, 100}
 META_KEYS = {125, 126}
 MODIFIER_KEYS = CONTROL_KEYS | SHIFT_KEYS | ALT_KEYS | META_KEYS
+LOCK_KEYS = {0x90: (69, "numlock"), 0x14: (58, "capslock"), 0x91: (70, "scrolllock")}
 # These evdev positions yield XF86 shortcuts in the default XKB layout.
 FUNCTION_KEYSYMS = {vk: 0xFFBE + vk - 0x70 for vk in (*range(0x7C, 0x82), *range(0x83, 0x86))}
+
+
+def keyboard_indicator(keycode, directory=Path("/sys/class/leds")):
+    """Consult Linux's keyboard LEDs only. Missing or conflicting states are unknown."""
+    label = next((name for code, name in LOCK_KEYS.values() if code == keycode), None)
+    if not label:
+        return None
+    values = set()
+    try:
+        for entry in directory.iterdir():
+            device, _, name = entry.name.partition("::")
+            if name != label or not device.startswith("input") or not device[5:].isdigit():
+                continue
+            level = (entry / "brightness").read_bytes().strip()
+            if level not in (b"0", b"1"):
+                return None
+            values.add(level == b"1")
+    except OSError:
+        return None
+    return values.pop() if len(values) == 1 else None
 
 
 def relative_pointer(x, y, width, height, *, centered=False, origin=(16384, 16384), sensitivity=0):
@@ -54,10 +76,13 @@ class InputDispatcher:
     receiver before authorize() is called.
     """
 
-    def __init__(self, emit, *, width=0, height=0, keymap=None, toggle_state=None, system_action=None):
+    def __init__(self, emit, *, width=0, height=0, keymap=None, toggle_state=None, system_action=None,
+                 clock=time.monotonic):
         self.emit, self.width, self.height = emit, width, height
         self.keymap = load_vk_map() if keymap is None else keymap
         self.toggle_state = toggle_state
+        self.clock = clock
+        self.toggle_pending = {}
         self.system_action = system_action
         self.authorized = False
         self.held_keys = set()
@@ -93,6 +118,7 @@ class InputDispatcher:
             self.pressed_vks.clear()
             self.consumed_vks.clear()
             self.held_keysyms.clear()
+            self.toggle_pending.clear()
             self.held_buttons.clear()
             self.last_pointer_mode = False
             self.wheel_remainder = [0, 0]
@@ -192,14 +218,23 @@ class InputDispatcher:
 
     def _toggle(self, vk: int, target: bool):
         keycode = self.keymap.get(vk)
-        if keycode is None or self.toggle_state is None:
+        if (vk not in LOCK_KEYS or keycode != LOCK_KEYS[vk][0] or self.toggle_state is None
+                or keycode in self.held_keys or self.held_keys & MODIFIER_KEYS):
             return False
         current = self.toggle_state(keycode)
-        if current is None:
+        if type(current) is not bool:
             return False
-        if bool(current) != target:
+        # Portal input completes asynchronously. A repeated state packet may
+        # arrive before the first press reaches the compositor and its LEDs.
+        previous, until = self.toggle_pending.get(keycode, (None, 0))
+        now = self.clock()
+        if current != previous and now < until:
+            return target == previous
+        self.toggle_pending.pop(keycode, None)
+        if current != target:
             self._key(keycode, True)
             self._key(keycode, False)
+            self.toggle_pending[keycode] = target, now + .6
         return True
 
     def dispatch(self, message: DesktopMessage) -> bool:
@@ -212,9 +247,12 @@ class InputDispatcher:
         if kind == "text":
             return self._text(event['text'])
         if kind == "lock_state":
-            for vk, bit in ((0x90, 0), (0x14, 1), (0x91, 2)):
-                self._toggle(vk, bool(event["value"] & (1 << bit)))
-            return self.toggle_state is not None
+            if event["value"] > 7 or len(message.body) != 4:
+                return False
+            handled = False
+            for bit, vk in enumerate(LOCK_KEYS):
+                handled |= self._toggle(vk, bool(event["value"] & (1 << bit)))
+            return handled
         if kind == "pointer_mode":
             self.pointer_mode = bool(event["value"])
             return True

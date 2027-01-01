@@ -13,7 +13,7 @@ from remote_media_session import DesktopMediaSession, FrameFeedbackTimeout
 from remote_desktop_controls import (CONTROL_MODE, KEY_MOUSE_AUTH, PRIVACY, QUALITY, SCREEN_LIST,
                                      SCREEN_SWITCH, desktop_capture_bitrate, desktop_power_action,
                                      keyboard_authorization_reply, screen_catalog, screen_switch_result)
-from remote_protocol import (KEYBOARD_MESSAGE, MAX_MESSAGE, POINTER_MESSAGE, TEXT_MESSAGE,
+from remote_protocol import (KEYBOARD_MESSAGE, LOCK_STATE_MESSAGE, MAX_MESSAGE, POINTER_MESSAGE, TEXT_MESSAGE,
                              DesktopMessage, DesktopStream, ProtocolError, decode_input)
 from remote_sdk_binding import SdkOpeningError
 from remote_sdk_handshake import HostPluginHandshake, PLUGIN_READY, PLUGIN_READY_LEGACY, PluginConnectRequest
@@ -196,7 +196,8 @@ class SdkDesktopHost:
             return message
         if tag in PRIVACY and len(message.body) in (0, 4):
             return message
-        if message.group == 0xF2 and message.kind in (0x4A, 0x4C, 0x50):
+        # A lock LED sync can generate key presses. Never queue it before consent.
+        if message.group == 0xF2 and message.kind in (0x4A, 0x4C):
             decode_input(message)  # Validate the recovered DWORD before retaining it.
             length = 12 if message.kind == 0x4C else 4
             return DesktopMessage(message.group, message.kind, message.body[:length])
@@ -284,6 +285,8 @@ class SdkDesktopHost:
         input_kind = None
         if message.group is None:
             input_kind = {KEYBOARD_MESSAGE: 'key', TEXT_MESSAGE: 'text', POINTER_MESSAGE: 'pointer'}.get(message.kind)
+        elif tag == (0xF2, LOCK_STATE_MESSAGE):
+            input_kind = 'lock_state'
         if input_kind is not None:
             self.opening_controls[input_kind + '_received'] += 1
             if not self.controlling or self.screen_switch_deadline is not None:
