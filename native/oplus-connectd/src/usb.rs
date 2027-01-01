@@ -174,6 +174,10 @@ impl Link {
     /// A short-lived forward to an already paired Android wireless-debugging
     /// service. Never pair, connect, change ADB settings or switch data routes.
     pub(crate) async fn paired_wireless(selected: Option<&str>, peer: IpAddr) -> Result<Self> {
+        ensure!(
+            !peer.is_loopback() && !peer.is_unspecified() && !peer.is_multicast(),
+            "invalid peer"
+        );
         let program = PathBuf::from("adb");
         let mut matched = None;
         // A newly started ADB server may still be discovering a paired device.
@@ -186,6 +190,9 @@ impl Link {
             if let Some(serial) = matching_debugger(&online, &services, selected, peer)? {
                 matched = Some(serial);
                 break;
+            }
+            if attempt == 3 {
+                matched = sleeping_debugger(&online, &services, selected);
             }
         }
         let serial = matched
@@ -202,14 +209,7 @@ impl Link {
         )
         .await?;
         ensure!(
-            addresses.lines().any(|line| {
-                let mut fields = line.split_whitespace().skip(2);
-                matches!(fields.next(), Some("inet" | "inet6"))
-                    && fields
-                        .next()
-                        .and_then(|addr| addr.split('/').next()?.parse::<IpAddr>().ok())
-                        == Some(peer)
-            }),
+            has_peer_address(&addresses, peer),
             "Wireless debugger is on another phone"
         );
         Ok(Self::new(program, serial.to_owned()))
@@ -293,6 +293,42 @@ fn matching_debugger(
     let serial = matches.next();
     ensure!(matches.next().is_none(), "Ambiguous ADB route");
     Ok(serial.map(str::to_owned))
+}
+
+// In Doze an already authenticated, mDNS-named ADB transport may outlive
+// the announcement. Never infer TLS from a bare address, probe a list of
+// phones or ignore a conflicting announcement. The caller must still check
+// the live transport state and its interface address before using the link.
+fn sleeping_debugger(online: &str, services: &str, selected: Option<&str>) -> Option<String> {
+    if services.contains("_adb-tls-connect._tcp") {
+        return None;
+    }
+    let mut ready = online.lines().filter_map(|line| {
+        let mut parts = line.split_whitespace();
+        let serial = parts.next()?;
+        (parts.next() == Some("device")).then_some(serial)
+    });
+    let serial = ready.next()?;
+    if ready.next().is_some() || serial.len() > 200 || selected.is_some_and(|s| s != serial) {
+        return None;
+    }
+    let (id, nonce) = serial
+        .strip_prefix("adb-")?
+        .strip_suffix("._adb-tls-connect._tcp")?
+        .rsplit_once('-')?;
+    let valid = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric());
+    (valid(id) && valid(nonce)).then(|| serial.to_owned())
+}
+
+fn has_peer_address(addresses: &str, peer: IpAddr) -> bool {
+    addresses.lines().any(|line| {
+        let mut fields = line.split_whitespace().skip(2);
+        matches!(fields.next(), Some("inet" | "inet6"))
+            && fields
+                .next()
+                .and_then(|addr| addr.split('/').next()?.parse::<IpAddr>().ok())
+                == Some(peer)
+    })
 }
 
 fn wireless_service_matches(services: &str, serial: &str, peer: IpAddr) -> bool {
@@ -511,6 +547,39 @@ mod tests {
             phone
         )
         .is_err());
+    }
+
+    #[test]
+    fn dozing_peer_requires_a_unique_online_tls_transport_and_exact_live_address() {
+        let serial = "adb-UnitTest-1abc._adb-tls-connect._tcp";
+        let online = format!("List of devices attached\n{serial}\tdevice\n");
+        assert_eq!(
+            sleeping_debugger(&online, "", None).as_deref(),
+            Some(serial)
+        );
+        assert_eq!(sleeping_debugger(&online, "", Some("usb")), None);
+        assert_eq!(
+            sleeping_debugger(&online, "auth _adb-tls-connect._tcp 192.0.2.1:443", None),
+            None
+        );
+        for other in [
+            format!("{online}usb device"),
+            format!("{serial} offline"),
+            format!("{serial} unauthorized"),
+            format!("{online}adb-another-2abc._adb-tls-connect._tcp device"),
+            "192.0.2.9:5555 device".into(),
+            "USB device".into(),
+            "adb-one-1234._adb-tls-pairing._tcp device".into(),
+            "adb--._adb-tls-connect._tcp device".into(),
+        ] {
+            assert_eq!(sleeping_debugger(&other, "", None), None);
+        }
+        let addresses =
+            "9: wlan0    inet 192.0.2.9/24 brd 192.0.2.255\n9: wlan0 inet6 2001:db8::1/64";
+        assert!(has_peer_address(addresses, "192.0.2.9".parse().unwrap()));
+        assert!(has_peer_address(addresses, "2001:db8::1".parse().unwrap()));
+        assert!(!has_peer_address(addresses, "192.0.2.1".parse().unwrap()));
+        assert!(!has_peer_address(addresses, "192.0.2.255".parse().unwrap()));
     }
 
     #[tokio::test]
