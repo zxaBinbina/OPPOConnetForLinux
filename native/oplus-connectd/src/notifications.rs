@@ -6,6 +6,7 @@ mod center;
 #[path = "notification_desktop.rs"]
 mod desktop;
 pub use desktop::NotificationManager;
+pub(crate) use desktop::unlocked;
 
 pub const TOPIC_NOTIF_SUB: &str = "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber";
 pub const TOPIC_MAC: &str = "Oplus_MacConnect";
@@ -101,6 +102,9 @@ pub fn private_topic(payload: &str) -> bool {
         "incallui_reply",
         "clipboard_data",
         "MaterialFlow",
+        "Oplus_HeySynergy_PCConnect_Relay",
+        "Oplus_HeySynergy_ApplicationRelay_00",
+        "Oplus_Wifi_NetShare",
     ]
     .iter()
     .any(|key| payload.contains(key))

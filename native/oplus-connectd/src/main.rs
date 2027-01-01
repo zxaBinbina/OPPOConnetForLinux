@@ -2,6 +2,7 @@ mod paths;
 mod peers;
 mod thumbnails;
 mod material_flow;
+mod handoff;
 #[cfg(test)]
 mod peers_integration;
 mod account;
@@ -835,6 +836,7 @@ async fn serve_datatrans(
             let mut oshare_router = oshare::OShareRouter::default();
             let mut thumbnails = thumbnails::Thumbnails::default();
             let mut new_files = material_flow::Inbox::default();
+            let mut handoffs = handoff::Inbox::default();
             let mut pending_oshare_raw: Vec<String> = Vec::new();
             let clip_bridge = clipboard::ClipboardBridge::new();
             let (clip_tx, mut clip_rx) =
@@ -921,6 +923,8 @@ async fn serve_datatrans(
                         }
                         if connection.is_some() {
                             let selected = peers.selected(&oshare_router.peer_device_id);
+                            handoffs.sync(&oshare_router.peer_device_id, &peers,
+                                cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game));
                             new_files.sync(&oshare_router.peer_device_id,&peers,
                                 databus::DataBusMsg::read_sync_switches().2);
                             notif_mgr.sync(&oshare_router.peer_device_id,
@@ -1088,7 +1092,10 @@ async fn serve_datatrans(
                                                 info!("  *** USB cast started via scrcpy-server -> {} ***", cast_webrtc::video_stream_sock(client_id_u32));
                                                 audio_route.configure(sess.launch.audio.as_deref().unwrap_or("pc"),
                                                     sess.launch.adb_both, Some(link), peer.ip());
-                                                if sess.launch.game { notif_mgr.sync(&oshare_router.peer_device_id, true); }
+                                                if sess.launch.game {
+                                                    notif_mgr.sync(&oshare_router.peer_device_id, true);
+                                                    handoffs.sync(&oshare_router.peer_device_id, &peers, true);
+                                                }
                                                 usb_casts.insert(client_id_u32, sess);
                                                 write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                                             }
@@ -1146,7 +1153,10 @@ async fn serve_datatrans(
                                                     info!("  <- TX Oplus_Cast `{lbl}` (cid={client_id}, port={}, {}B)", srv.port, frame.len());
                                                 }
                                             }
-                                            if srv.launch.game { notif_mgr.sync(&oshare_router.peer_device_id, true); }
+                                            if srv.launch.game {
+                                                notif_mgr.sync(&oshare_router.peer_device_id, true);
+                                                handoffs.sync(&oshare_router.peer_device_id, &peers, true);
+                                            }
                                             cast_servers.insert(client_id_u32, srv);
                                             write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                                         }
@@ -1411,6 +1421,11 @@ async fn serve_datatrans(
                                         }
                                     }
                                 }
+                            }
+                            "handoff" => {
+                                handoffs.sync(&oshare_router.peer_device_id,&peers,
+                                    cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game));
+                                handoffs.command(arg);
                             }
                             "clear_new_files" if arg.parse::<u64>().ok().is_some_and(|v|
                                 peers.selected(&oshare_router.peer_device_id)==Some(v)) => {
@@ -2114,6 +2129,13 @@ async fn serve_datatrans(
                                                                                 pt.len()
                                                                             );
                                                                             let payload_str = msg.payload_text();
+                                                                            if let Some(root) = handoff::envelope(&payload_str) {
+                                                                                if Some(msg.local_src) == peer_dev_id && payload_str.len() <= 512 * 1024 {
+                                                                                    handoffs.accept(&root, &oshare_router.peer_device_id, &peers,
+                                                                                        cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game));
+                                                                                }
+                                                                                continue;
+                                                                            }
                                                                             let drag = key_mouse::is_drag(&payload_str);
                                                                             if drag && Some(msg.local_src) == peer_dev_id {
                                                                                 if let Some(s) = &keyboard {
@@ -2495,100 +2517,15 @@ async fn serve_datatrans(
                                                                                         tokio::spawn(clipboard::notify_desktop("OPPO 互联", "设备有新增文件，可在“内容同步”里查看"));
                                                                                     }
                                                                                 }
-                                                                            } else if msg.payload_text().contains("Oplus_HeySynergy_ApplicationRelay_00") {
-                                                                                let pt_txt = msg.payload_text();
-                                                                                info!("AppRelay handoff received");
-                                                                                // If the handoff payload contains an http(s) URL, open it in the default browser
-                                                                                if let Some(start) = pt_txt.find("https://").or_else(|| pt_txt.find("http://")) {
-                                                                                    let url: String = pt_txt[start..]
-                                                                                        .chars()
-                                                                                        .take_while(|c| !matches!(c, '"' | '\\' | ' ' | '}' | ',' | '\n' | '\r'))
-                                                                                        .collect();
-                                                                                    if url.len() > 10 {
-                                                                                        info!("AppRelay opening web link in browser");
-                                                                                        let _ = tokio::process::Command::new("xdg-open").arg(&url).spawn();
-                                                                                        clipboard::notify_desktop("O+ Connect • App Relay", &format!("Opened {url}")).await;
-                                                                                    }
-                                                                                }
-                                                                            } else if msg.payload_text().contains("Oplus_Wifi_NetShare") {
-                                                                                let pt_txt = msg.payload_text();
-                                                                                info!("Hotspot configuration received");
-                                                                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pt_txt) {
-                                                                                    if let Some(p_str) = v.get("dbs_msg_payload").and_then(|x| x.as_str()) {
-                                                                                        if let Ok(p) = serde_json::from_str::<serde_json::Value>(p_str) {
-                                                                                            let entry = if let Some(arr) = p.as_array() {
-                                                                                                arr.iter()
-                                                                                                    .find(|e| e.get("connect_state").and_then(|s| s.as_i64()) == Some(1))
-                                                                                                    .or_else(|| arr.first())
-                                                                                            } else {
-                                                                                                Some(&p)
-                                                                                            };
-                                                                                            if let Some(e) = entry {
-                                                                                                let strip_q = |s: &str| s.trim().trim_matches('"').to_string();
-                                                                                                let ssid = e
-                                                                                                    .get("SSID")
-                                                                                                    .or_else(|| e.get("ssid"))
-                                                                                                    .or_else(|| e.get("wifiSsid"))
-                                                                                                    .and_then(|x| x.as_str())
-                                                                                                    .map(strip_q)
-                                                                                                    .unwrap_or_default();
-                                                                                                let pwd = e
-                                                                                                    .get("password")
-                                                                                                    .or_else(|| e.get("wifiPwd"))
-                                                                                                    .or_else(|| e.get("presharedKey"))
-                                                                                                    .and_then(|x| x.as_str())
-                                                                                                    .map(strip_q)
-                                                                                                    .unwrap_or_default();
-                                                                                                if !ssid.is_empty() {
-                                                                                                    let already_on = tokio::process::Command::new("nmcli")
-                                                                                                        .args(["-t", "-f", "active,ssid", "dev", "wifi"])
-                                                                                                        .output()
-                                                                                                        .await
-                                                                                                        .ok()
-                                                                                                        .map(|o| {
-                                                                                                            String::from_utf8_lossy(&o.stdout)
-                                                                                                                .lines()
-                                                                                                                .any(|l| l == format!("yes:{ssid}"))
-                                                                                                        })
-                                                                                                        .unwrap_or(false);
-                                                                                                    if already_on {
-                                                                                                        info!("  -> Instant Hotspot SSID={ssid:?} already active on Wi-Fi — skipping nmcli");
-                                                                                                    } else {
-                                                                                                        info!("  -> Instant Hotspot connecting via nmcli to SSID={ssid:?}");
-                                                                                                        let mut cmd = tokio::process::Command::new("nmcli");
-                                                                                                        cmd.args(["dev", "wifi", "connect", &ssid]);
-                                                                                                        if !pwd.is_empty() {
-                                                                                                            cmd.args(["password", &pwd]);
-                                                                                                        }
-                                                                                                        let _ = cmd.spawn();
-                                                                                                        clipboard::notify_desktop(
-                                                                                                            "O+ Connect • Instant Hotspot",
-                                                                                                            &format!("Connecting to phone hotspot \"{ssid}\"..."),
-                                                                                                        )
-                                                                                                        .await;
-                                                                                                    }
-                                                                                                }
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                }
                                                                             }
                                                                         }
-                                                                        Err(e) => {
-                                                                            info!(
-                                                                                "  -> DataBus decrypted (t={t}, {}B) non-DBR ({e}): hex={}",
-                                                                                pt.len(),
-                                                                                hex::encode(&pt[..pt.len().min(128)])
-                                                                            );
+                                                                        Err(_) => {
+                                                                            info!("  -> DataBus non-DBR (t={t}, {}B)", pt.len());
                                                                         }
                                                                     }
                                                                 }
-                                                                Err(e) => {
-                                                                    warn!(
-                                                                        "  DataBus Session 8 decrypt failed: {e} ({}B) hex={}",
-                                                                        full_msg.len(),
-                                                                        hex::encode(&full_msg[..full_msg.len().min(64)])
-                                                                    );
+                                                                Err(_) => {
+                                                                    warn!("  DataBus Session 8 decrypt failed ({}B)", full_msg.len());
                                                                 }
                                                             }
                                                         } else {

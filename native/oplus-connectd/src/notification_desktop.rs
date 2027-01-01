@@ -492,7 +492,7 @@ async fn listen(conn: Connection, tx: mpsc::Sender<Signal>) {
     }
 }
 
-async fn unlocked(conn: Option<&Connection>) -> bool {
+pub(crate) async fn unlocked(conn: Option<&Connection>) -> bool {
     let Some(conn) = conn else {
         return false;
     };

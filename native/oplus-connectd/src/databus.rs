@@ -332,10 +332,11 @@ impl DataBusMsg {
         let sub_entries: Vec<serde_json::Value> = topics
             .iter()
             .filter(|topic| **topic != "Oplus_HeySynergy_PcConnect_SyncNotification_Subscriber")
-            .map(|t| {
+            .flat_map(|&t| (0..=u8::from(t == crate::handoff::APP)).map(move |tag| (t,tag)))
+            .map(|(t,tag)| {
                 serde_json::json!({
                     "dbs_topic_name": t,
-                    "dbs_topic_tag": 0,
+                    "dbs_topic_tag": tag,
                     "dbs_topic_qos": { "single_device_single_sub": "false" }
                 })
             })
