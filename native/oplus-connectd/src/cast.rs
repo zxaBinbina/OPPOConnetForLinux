@@ -255,16 +255,17 @@ pub fn build_cast_send_parameters(
     local_dev_id: [u8; 6],
     peer_dev_id: [u8; 6],
     cast_component: &str,
+    game: bool,
     seq: u64,
 ) -> DataBusMsg {
     let body = json!({
         "castComponent": cast_component,
         "device_type": "Mac",
         "pc_support_odmf": true,
-        "mirageFrom": 0,
+        "mirageFrom": 1,
         "notifyKey": "",
         "audioPath": cast_webrtc::current_audio_path_code(),
-        "castMode": 0,
+        "castMode": if game { 1 } else { 0 },
         "version": "17.100.15",
     })
     .to_string();
@@ -423,7 +424,7 @@ pub struct OdmfSignalingServer {
     pub port: u16,
     pub auth_info: OdmfAuthInfo,
     pub client_id: i32,
-    pub component_name: String,
+    pub launch: crate::cast_apps::Launch,
     pub reverse_ctrl_tx: broadcast::Sender<Vec<u8>>,
     video_ready_rx: watch::Receiver<bool>,
     unlock_prompt_sent: Arc<AtomicBool>,
@@ -433,11 +434,13 @@ pub struct OdmfSignalingServer {
 
 impl OdmfSignalingServer {
     /// Start an Odmf TCP signaling server on `0.0.0.0:0` ready for the phone to connect.
-    pub async fn start(client_id: i32, component_name: String) -> Result<Self> {
+    pub async fn start(launch: crate::cast_apps::Launch) -> Result<Self> {
+        let client_id = launch.cid as i32;
         let listener = TcpListener::bind("0.0.0.0:0").await?;
         let port = listener.local_addr()?.port();
         let auth_info = OdmfAuthInfo::generate();
         crate::cast_webrtc::set_cast_rotation(client_id.max(0) as u32, 0);
+        crate::paths::write_private(&crate::paths::runtime_file(&format!("privacy-{client_id}.flag")), "0")?;
         let (reverse_ctrl_tx, _) = broadcast::channel::<Vec<u8>>(256);
         let (video_ready_tx, video_ready_rx) = watch::channel(false);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -445,8 +448,7 @@ impl OdmfSignalingServer {
         let auth_clone = auth_info.clone();
         let ctrl_tx_clone = reverse_ctrl_tx.clone();
         info!(
-            "OdmfSignalingServer listening on 0.0.0.0:{port} (odmf_id={}, component={:?})",
-            auth_info.odmf_id, component_name
+            "OdmfSignalingServer ready on :{port} (cid={client_id})"
         );
 
         tokio::spawn(async move {
@@ -484,7 +486,7 @@ impl OdmfSignalingServer {
             port,
             auth_info,
             client_id,
-            component_name,
+            launch,
             reverse_ctrl_tx,
             video_ready_rx,
             unlock_prompt_sent: Arc::new(AtomicBool::new(false)),

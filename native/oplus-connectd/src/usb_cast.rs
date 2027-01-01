@@ -31,12 +31,16 @@ pub enum UsbCtrlCmd {
 }
 
 pub struct UsbCastSession {
-    pub client_id: u32,
+    pub launch: crate::cast_apps::Launch,
     ctrl_tx: mpsc::UnboundedSender<UsbCtrlCmd>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl UsbCastSession {
+    pub fn finished(&self) -> bool {
+        self.shutdown_tx.is_closed()
+    }
+
     pub fn send_touch(&self, action: u32, x: u32, y: u32, w: u16, h: u16) {
         let _ = self.ctrl_tx.send(UsbCtrlCmd::Touch { action, x, y, w, h });
     }
@@ -84,7 +88,9 @@ fn encode_scrcpy_key(action: u32, keycode: u32, meta: u32) -> [u8; 14] {
     buf
 }
 
-pub async fn start_usb_cast(client_id: u32, component: &str, serial: String) -> Result<UsbCastSession> {
+pub async fn start_usb_cast(launch: crate::cast_apps::Launch, serial: String) -> Result<UsbCastSession> {
+    let client_id = launch.cid;
+    let component = &launch.app;
     if !Path::new(SCRCPY_SERVER_HOST_PATH).exists() {
         return Err(anyhow!("scrcpy-server not found at {SCRCPY_SERVER_HOST_PATH}"));
     }
@@ -118,10 +124,11 @@ pub async fn start_usb_cast(client_id: u32, component: &str, serial: String) -> 
     }
 
     let pkg_only = component.split('/').next().unwrap_or("").trim().to_string();
+    let fps = launch.fps.unwrap_or(60);
     let mut shell_cmd = format!(
         "CLASSPATH={SCRCPY_SERVER_DEVICE_PATH} app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} \
          scid={scid} log_level=warn tunnel_forward=true audio=false control=true \
-         video_codec=h264 max_fps=60 video_bit_rate=16000000 \
+         video_codec=h264 max_fps={fps} video_bit_rate=16000000 \
          send_device_meta=false send_codec_meta=false send_frame_meta=false send_dummy_byte=true"
     );
     if !pkg_only.is_empty() {
@@ -301,8 +308,8 @@ pub async fn start_usb_cast(client_id: u32, component: &str, serial: String) -> 
         // 5b. Poll focused window for Android FLAG_SECURE so GTK4 UI shows the same privacy overlay on USB as on Wi-Fi
         let serial_priv = serial_cleanup.clone();
         let mut stop_priv = shutdown_rx.clone();
-        let priv_flag_path = format!("/tmp/oplus-connect-privacy-{client_id}.flag");
-        let _ = std::fs::write(&priv_flag_path, "0");
+        let priv_flag_path = crate::paths::runtime_file(&format!("privacy-{client_id}.flag"));
+        let _ = crate::paths::write_private(&priv_flag_path, "0");
         tokio::spawn(async move {
             let mut last_sec = false;
             let script = "w=$(dumpsys window displays | grep 'mCurrentFocus=Window{' | tail -n 1 | sed 's/.*Window{\\([^ ]*\\).*/\\1/'); \
@@ -319,7 +326,7 @@ pub async fn start_usb_cast(client_id: u32, component: &str, serial: String) -> 
                             let is_sec = String::from_utf8_lossy(&out.stdout).trim() == "1";
                             if is_sec != last_sec {
                                 last_sec = is_sec;
-                                let _ = std::fs::write(&priv_flag_path, if is_sec { "1" } else { "0" });
+                                    let _ = crate::paths::write_private(&priv_flag_path, if is_sec { "1" } else { "0" });
                                 info!("  USB privacy cover (cid={client_id}, FLAG_SECURE) -> {}", if is_sec { "SHOW" } else { "HIDE" });
                             }
                         }
@@ -378,7 +385,7 @@ pub async fn start_usb_cast(client_id: u32, component: &str, serial: String) -> 
     });
 
     Ok(UsbCastSession {
-        client_id,
+        launch,
         ctrl_tx,
         shutdown_tx,
     })

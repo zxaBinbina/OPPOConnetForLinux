@@ -8,7 +8,17 @@ Item {
     property bool sharing: false
     property int mode: backend.expandActive ? backend.expandMode : 2
     readonly property string offline: backend.connected ? "" : "请先连接手机"
-    readonly property bool active: sharing ? backend.expandActive : backend.castActive
+    readonly property bool active: sharing ? backend.expandActive : backend.cast.mirror
+    property bool gaming: backend.cast.game
+    readonly property string blocked: offline || (backend.cast.pending ? "正在建立投屏窗口" :
+        sharing && backend.castActive ? "请先结束手机投屏" : !sharing && backend.expandActive ? "请先结束屏幕协同" : "")
+    CastApps { id: appPicker }
+    Connections {
+        target: backend.cast
+        function onChanged() {
+            if (backend.cast.mirror) pane.gaming = backend.cast.game
+        }
+    }
 
     component Display: Rectangle {
         required property string wallpaper
@@ -39,8 +49,15 @@ Item {
     Row {
         visible: !pane.sharing
         spacing: 14
-        OText { text: "手机投屏"; height: 36; font.pixelSize: 24; font.weight: Font.DemiBold }
-        OButton { text: "电竞投屏"; quiet: true; reason: "Linux 版暂不支持电竞投屏模式" }
+        OText { text: pane.gaming ? "电竞投屏" : "手机投屏"; height: 36; font.pixelSize: 24; font.weight: Font.DemiBold }
+        OButton {
+            objectName: "gameCast"
+            text: pane.gaming ? "手机投屏" : "电竞投屏"
+            quiet: true
+            reason: backend.castActive || backend.cast.pending ? "请先结束当前投屏" :
+                backend.transport === "usb" && backend.peer === "127.0.0.1" ? "电竞投屏需要手机原生投屏通道" : ""
+            onClicked: pane.gaming = !pane.gaming
+        }
     }
     RowLayout {
         anchors.fill: parent
@@ -51,7 +68,7 @@ Item {
             Layout.preferredWidth: parent.width * 0.43
             spacing: 16
             OText {
-                text: pane.sharing ? "屏幕协同" : "投屏手机画面"
+                text: pane.sharing ? "屏幕协同" : pane.gaming ? "投屏游戏画面" : "投屏手机画面"
                 font.pixelSize: 24; font.weight: Font.DemiBold
             }
             OText {
@@ -59,6 +76,7 @@ Item {
                 wrapMode: Text.Wrap; lineHeight: 1.45; color: Theme.muted
                 font.pixelSize: pane.sharing ? 12 : 14
                 text: pane.sharing ? "可将电脑屏幕镜像到手机，或将手机用作副屏。"
+                    : pane.gaming ? "使用手机的电竞投屏模式。请在手机上打开支持的游戏并确认投屏。"
                     : "在电脑上操作 " + backend.deviceName + " 的屏幕"
             }
             Row {
@@ -69,13 +87,15 @@ Item {
                     implicitHeight: 40
                     text: pane.sharing ? pane.active ? "结束协同" : "开始协同" : pane.active ? "结束投屏" : "开始投屏"
                     primary: !pane.active
-                    reason: pane.offline
+                    reason: pane.blocked
                     onClicked: {
                         if (pane.sharing) {
                             if (pane.active) backend.stopExpand()
                             else backend.startExpand(pane.mode)
-                        } else if (pane.active) backend.stopMirror()
-                        else backend.startMirror()
+                        } else if (pane.active) {
+                            const mirror = backend.cast.windows.find(w => w.cid === 0)
+                            if (mirror) backend.cast.stop(mirror.instance)
+                        } else backend.cast.start("", pane.gaming)
                     }
                 }
                 OButton {
@@ -83,11 +103,6 @@ Item {
                     quiet: true; implicitHeight: 40; iconSize: 22
                     hint: pane.sharing ? "屏幕协同设置" : "手机投屏设置"
                     onClicked: pane.sharing ? shareOptions.open() : settings.open()
-                }
-                OButton {
-                    visible: !pane.sharing && pane.active
-                    text: "重新打开投屏窗口"; quiet: true
-                    onClicked: backend.startMirror()
                 }
             }
         }
@@ -125,12 +140,50 @@ Item {
         anchors.bottom: parent.bottom
         width: parent.width; height: 100
         radius: 16; color: Theme.card
-        Column {
-            x: 24; y: 18; spacing: 10
-            OText { text: "其他可投屏应用"; font.weight: Font.Medium }
+        RowLayout {
+            anchors.fill: parent; anchors.leftMargin: 22; anchors.rightMargin: 22
+            spacing: 14
+            ColumnLayout {
+                Layout.fillWidth: true; spacing: 8
+                OText {
+                    Layout.fillWidth: true; font.weight: Font.Medium
+                    text: backend.cast.pending ? "正在建立投屏窗口…" : backend.cast.windows.length ?
+                        "投屏窗口 " + backend.cast.windows.length : pane.gaming ? "电竞模式" : "其他可投屏应用"
+                }
+                OText {
+                    visible: !backend.cast.windows.length
+                    Layout.fillWidth: true; color: Theme.muted; font.pixelSize: 13
+                    text: pane.gaming ? "电竞投屏与普通投屏、屏幕协同互斥" : "选择手机应用，在电脑上单独打开"
+                }
+                ListView {
+                    Layout.fillWidth: true; Layout.preferredHeight: 40
+                    visible: count > 0
+                    orientation: ListView.Horizontal; clip: true; spacing: 8
+                    model: backend.cast.windows
+                    ScrollBar.horizontal: ScrollBar {}
+                    delegate: Row {
+                        required property var modelData
+                        spacing: 2
+                        OButton {
+                            text: modelData.name.length > 10 ? modelData.name.slice(0, 9) + "…" : modelData.name
+                            objectName: "showCast-" + modelData.cid; hint: "显示 " + modelData.name
+                            onClicked: backend.cast.show(modelData.instance)
+                        }
+                        OButton {
+                            objectName: "stopCast-" + modelData.cid; artwork: Theme.icon("close-line")
+                            quiet: true; hint: "结束 " + modelData.name
+                            onClicked: backend.cast.stop(modelData.instance)
+                        }
+                    }
+                }
+            }
             OButton {
-                text: "投屏手机应用"
-                reason: "Linux 版暂未接入手机应用列表，可使用“开始投屏”操作手机"
+                objectName: "castAppPicker"; text: "投屏手机应用"; visible: !pane.gaming
+                reason: pane.blocked; onClicked: appPicker.open()
+            }
+            OButton {
+                text: "全部结束"; visible: backend.cast.windows.length > 1; quiet: true
+                onClicked: backend.stopMirror()
             }
         }
     }

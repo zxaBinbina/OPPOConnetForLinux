@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
@@ -41,6 +42,30 @@ class MirrorPlaybackTests(unittest.TestCase):
             canvas.reset_rotation()
             self.assertEqual(canvas.rotation, 3)
             canvas.deleteLater()
+
+    def test_privacy_cover_discards_old_frames_and_input_until_phone_lifts_it(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = NativePaths(root, root, root, root / "binary", root / "log")
+        canvas = MirrorCanvas(paths, 2, instance="0123456789abcdef")
+        image = QImage(100, 100, QImage.Format.Format_RGB32)
+        image.fill(0xff112233)
+        canvas.submit_frame(image)
+        canvas._present_latest()
+        self.assertIsNotNone(canvas.image)
+        with patch("mirror_viewer.send_control") as send:
+            (root / "privacy-2.flag").write_text("1")
+            canvas._read_rotation()
+            canvas.submit_frame(image)
+            canvas._present_latest()
+            self.assertIsNone(canvas.image)
+            canvas.send("key 3 0 tap 2")
+            send.assert_not_called()
+            (root / "privacy-2.flag").write_text("0")
+            canvas._read_rotation()
+            self.assertIsNone(canvas.image)
+            canvas.send("key 3 0 tap 2")
+            send.assert_called_once_with(paths, "window 0123456789abcdef key 3 0 tap 2")
+        canvas.deleteLater()
 
     def test_realtime_h264_with_slow_consumer_drops_decoded_frames_without_backlog(self):
         with tempfile.TemporaryDirectory() as directory:

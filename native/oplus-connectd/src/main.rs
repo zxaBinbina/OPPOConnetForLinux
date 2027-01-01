@@ -16,6 +16,7 @@ use scp_connect::read_one_scp_frame;
 mod seamless;
 mod ble_adv;
 mod cast;
+mod cast_apps;
 mod cast_webrtc;
 mod expand_cast;
 mod remote_media;
@@ -867,6 +868,10 @@ async fn serve_datatrans(
                     }
                     _ = account_tick.tick() => {
                         oshare_router.expire_requests();
+                        if usb_casts.values().any(|s| s.finished()) {
+                            usb_casts.retain(|_, s| !s.finished());
+                            write_screen_state(&cast_servers, &usb_casts, &expand_session);
+                        }
                         if connection.is_some() {
                             let selected = peers.selected(&oshare_router.peer_device_id);
                             if selected != foreground {
@@ -892,6 +897,8 @@ async fn serve_datatrans(
                     Ok(cmdline) = cmd_rx.recv() => {
                         if connection.is_none() { continue; }
                         let Some(line) = peers.command(&oshare_router.peer_device_id, cmdline.trim()) else { continue; };
+                        let Some(line) = cast_apps::scoped(line, cast_servers.values()
+                            .map(|s| &s.launch).chain(usb_casts.values().map(|s| &s.launch))) else { continue; };
                         if line.is_empty() {
                             continue;
                         }
@@ -938,6 +945,7 @@ async fn serve_datatrans(
                             "cast" => {
                                 if arg == "stop" || arg.starts_with("stop ") {
                                     let stop_cid = arg.strip_prefix("stop").unwrap_or("").trim().parse::<u32>().ok();
+                                    if arg != "stop" && stop_cid.is_none() { continue; }
                                     let usb_stopped: Vec<usb_cast::UsbCastSession> = match stop_cid {
                                         Some(cid) => usb_casts.remove(&cid).into_iter().collect(),
                                         None => usb_casts.drain().map(|(_, v)| v).collect(),
@@ -983,21 +991,20 @@ async fn serve_datatrans(
                                     }
                                     write_screen_state(&cast_servers, &usb_casts, &expand_session);
                                 } else if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
-                                    // Parse optional `--cid <N>` prefix: `cast [--cid N] [component]`
-                                    let (client_id_u32, component) = if let Some(rest) = arg.strip_prefix("--cid ") {
-                                        let mut sp = rest.splitn(2, ' ');
-                                        let cid = sp.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-                                        let comp = sp.next().unwrap_or("").trim().to_string();
-                                        (cid, comp)
-                                    } else {
-                                        (0u32, arg.to_string())
+                                    let epoch = peers.selected(&oshare_router.peer_device_id);
+                                    let Some(launch) = cast_apps::Launch::parse(arg, epoch) else {
+                                        warn!("Invalid or stale cast request"); continue;
                                     };
-                                    if let Some(old) = cast_servers.remove(&client_id_u32) {
-                                        old.stop();
+                                    if expand_session.is_some() || !launch.compatible(
+                                        cast_servers.values().map(|s| &s.launch).chain(usb_casts.values().map(|s| &s.launch))
+                                    ) {
+                                        warn!("Requested cast conflicts with an existing session"); continue;
                                     }
-                                    if let Some(old_usb) = usb_casts.remove(&client_id_u32) {
-                                        old_usb.stop();
-                                    }
+                                    let client_id_u32 = launch.cid;
+                                    let component = launch.app.clone();
+                                    if let Some(audio) = &launch.audio { cast_webrtc::set_audio_output_mode(audio); }
+                                    if let Some(quality) = &launch.quality { cast_webrtc::set_image_quality(quality); }
+                                    if let Some(fps) = launch.fps { let _ = cast_webrtc::set_frame_rate(fps); }
                                     let client_id = client_id_u32 as i32;
                                     let local_ip = stream
                                         .local_addr()
@@ -1005,7 +1012,7 @@ async fn serve_datatrans(
                                         .unwrap_or_else(|_| "192.168.1.138".to_string());
                                     if local_ip == "127.0.0.1" {
                                         let Some(link) = &oshare_router.usb else { warn!("No USB transport for selected peer"); continue; };
-                                        match usb_cast::start_usb_cast(client_id_u32, &component, link.serial.clone()).await {
+                                        match usb_cast::start_usb_cast(launch, link.serial.clone()).await {
                                             Ok(sess) => {
                                                 info!("  *** USB cast started via scrcpy-server -> {} ***", cast_webrtc::video_stream_sock(client_id_u32));
                                                 usb_casts.insert(client_id_u32, sess);
@@ -1015,7 +1022,7 @@ async fn serve_datatrans(
                                         }
                                         continue;
                                     }
-                                    match cast::OdmfSignalingServer::start(client_id, component.clone()).await {
+                                    match cast::OdmfSignalingServer::start(launch).await {
                                         Ok(srv) => {
                                             if let Some(link) = &oshare_router.usb {
                                                     if let Err(error) = link.reverse(srv.port).await {
@@ -1027,7 +1034,7 @@ async fn serve_datatrans(
                                                 .duration_since(std::time::UNIX_EPOCH)
                                                 .map(|d| d.as_millis() as u64)
                                                 .unwrap_or(1);
-                                            let m1 = cast::build_cast_send_parameters(pc_id, peer_id, &component, now_ms);
+                                            let m1 = cast::build_cast_send_parameters(pc_id, peer_id, &component, srv.launch.game, now_ms);
                                             let m2 = cast::build_cast_rsp_odmf_key(
                                                 pc_id,
                                                 peer_id,
@@ -1088,6 +1095,9 @@ async fn serve_datatrans(
                                 let sub = toks.next().unwrap_or("status");
                                 match sub {
                                     "start" => {
+                                        if !cast_servers.is_empty() || !usb_casts.is_empty() {
+                                            warn!("End phone casts before starting desktop sharing"); continue;
+                                        }
                                         let mode = toks
                                             .next()
                                             .and_then(|s| s.parse::<u8>().ok())
@@ -1320,7 +1330,7 @@ async fn serve_datatrans(
                                             }
                                         }
                                         if !ptrs.is_empty() {
-                                            if let Some(srv) = cast_servers.get(&cid).or_else(|| cast_servers.values().next()) {
+                                            if let Some(srv) = cast_servers.get(&cid) {
                                                 let pkt = cast_webrtc::encode_multitouch_event(
                                                     action,
                                                     &ptrs,
@@ -1338,7 +1348,7 @@ async fn serve_datatrans(
                                 // Format: touch <down|up|move> <x> <y> [w] [h] [cid]
                                 let toks: Vec<&str> = arg.split_whitespace().collect();
                                 let cid = toks.get(5).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-                                if let Some(usrv) = usb_casts.get(&cid).or_else(|| usb_casts.values().next()) {
+                                if let Some(usrv) = usb_casts.get(&cid) {
                                     if toks.len() >= 3 {
                                         let action = match toks[0] {
                                             "down" | "0" => 0u32,
@@ -1351,7 +1361,7 @@ async fn serve_datatrans(
                                             usrv.send_touch(action, x, y, w, h);
                                         }
                                     }
-                                } else if let Some(srv) = cast_servers.get(&cid).or_else(|| cast_servers.values().next()) {
+                                } else if let Some(srv) = cast_servers.get(&cid) {
                                     if toks.len() >= 3 {
                                         let action = match toks[0] {
                                             "down" | "0" => 0u32,
@@ -1372,7 +1382,7 @@ async fn serve_datatrans(
                             }
                             "wake" => {
                                 let cid = arg.trim().parse::<u32>().unwrap_or(0);
-                                if let Some(srv) = cast_servers.get(&cid).or_else(|| cast_servers.values().next()) {
+                                if let Some(srv) = cast_servers.get(&cid) {
                                     let scid = srv.client_id as u32;
                                     info!("  <- TX native ReverseControl wake (cid={scid}, kc=338+224)");
                                     for kc in [338u32, 224u32] {
@@ -1402,7 +1412,7 @@ async fn serve_datatrans(
                                 let toks: Vec<&str> = arg.split_whitespace().collect();
                                 let cid = toks.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
                                 if let (Some(usrv), Some(kc)) = (
-                                    usb_casts.get(&cid).or_else(|| usb_casts.values().next()),
+                                    usb_casts.get(&cid),
                                     toks.first().and_then(|s| s.parse::<u32>().ok()),
                                 ) {
                                     let meta = toks.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
@@ -1415,7 +1425,7 @@ async fn serve_datatrans(
                                         }
                                     }
                                 } else if let (Some(srv), Some(kc)) = (
-                                    cast_servers.get(&cid).or_else(|| cast_servers.values().next()),
+                                    cast_servers.get(&cid),
                                     toks.first().and_then(|s| s.parse::<u32>().ok()),
                                 ) {
                                     let meta = toks.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
@@ -2160,8 +2170,10 @@ async fn serve_datatrans(
                                                                                 hex::encode(msg.local_des).to_uppercase(),
                                                                                 pt.len()
                                                                             );
+                                                                            let payload_str = msg.payload_text();
+                                                                            cast_apps::receive(&peers, &oshare_router.peer_device_id, &payload_str,
+                                                                                oshare_router.usb.as_deref()).await;
                                                                             if let Some(tx) = DATABUS_RX_TX.get().filter(|_| peers.selected(&oshare_router.peer_device_id).is_some()) {
-                                                                                let payload_str = msg.payload_text();
                                                                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload_str) {
                                                                                     let topic = v
                                                                                         .get("dbs_msg_topic")
@@ -2562,41 +2574,16 @@ async fn serve_datatrans(
                                                                                         }
                                                                                     }
                                                                                 }
-                                                                            } else if msg.payload_text().contains("close_all_window") {
-                                                                                let drained: Vec<_> = cast_servers.drain().map(|(_, v)| v).collect();
-                                                                                pending_unlock_screen_off = false;
-                                                                                info!("  -> Phone ended all casts (close_all_window) — stopping {} Odmf server(s)", drained.len());
-                                                                                for srv in drained {
-                                                                                    srv.stop();
-                                                                                }
-                                                                                if let Some(mut exp) = expand_session.take() {
-                                                                                    exp.stop();
-                                                                                }
-                                                                            } else if msg.payload_text().contains("cast_disconnect")
-                                                                                || msg.payload_text().contains("stop_mirage_cast")
+                                                                            } else if payload_str.contains("close_all_window") || payload_str.contains("cast_disconnect")
+                                                                                || payload_str.contains("stop_mirage_cast") || payload_str.contains("not_in_whitelist")
                                                                             {
-                                                                                let pt_txt = msg.payload_text();
-                                                                                let mut stop_cid = 0u32;
-                                                                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pt_txt) {
-                                                                                    if let Some(p_str) = v.get("dbs_msg_payload").and_then(|x| x.as_str()) {
-                                                                                        if let Ok(p) = serde_json::from_str::<serde_json::Value>(p_str) {
-                                                                                            if let Some(val_str) = p.get("value").and_then(|x| x.as_str()) {
-                                                                                                if let Ok(val) = serde_json::from_str::<serde_json::Value>(val_str) {
-                                                                                                    if let Some(c) = val.get("client_id").and_then(|x| x.as_u64()) {
-                                                                                                        stop_cid = c as u32;
-                                                                                                    }
-                                                                                                }
-                                                                                            }
-                                                                                        }
+                                                                                for cid in cast_apps::stopped(&payload_str, cast_servers.values().map(|s| &s.launch)) {
+                                                                                    if let Some(srv) = cast_servers.remove(&cid) {
+                                                                                        if cid == 0 { pending_unlock_screen_off = false; }
+                                                                                        srv.stop();
                                                                                     }
                                                                                 }
-                                                                                if let Some(srv) = cast_servers.remove(&stop_cid) {
-                                                                                    if stop_cid == 0 {
-                                                                                        pending_unlock_screen_off = false;
-                                                                                    }
-                                                                                    info!("  -> Phone ended cast (cast_disconnect, cid={stop_cid}) — stopping Odmf server & closing video socket");
-                                                                                    srv.stop();
-                                                                                }
+                                                                                write_screen_state(&cast_servers, &usb_casts, &expand_session);
                                                                             } else if msg.payload_text().contains("SyncLockStatus") {
                                                                                 let text = msg.payload_text();
                                                                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -2655,8 +2642,10 @@ async fn serve_datatrans(
                                                                                                         if let Ok(body) = serde_json::from_str::<serde_json::Value>(body_str) {
                                                                                                             let scid = body.get("security_client_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
                                                                                                             let show = body.get("security_show_cover").and_then(|x| x.as_bool()).unwrap_or(false);
-                                                                                                            let path = format!("/tmp/oplus-connect-privacy-{scid}.flag");
-                                                                                                            let _ = std::fs::write(&path, if show { "1" } else { "0" });
+                                                                                                            let path = paths::runtime_file(&format!("privacy-{scid}.flag"));
+                                                                                                            if cast_servers.contains_key(&scid) {
+                                                                                                                let _ = paths::write_private(&path, if show { "1" } else { "0" });
+                                                                                                            }
                                                                                                             info!("  Privacy cover state (cid={scid}) -> {show}");
                                                                                                         }
                                                                                                     }
@@ -3479,14 +3468,13 @@ fn write_screen_state(
     let payload = serde_json::json!({
         "cast_active": !cast_cids.is_empty(),
         "cast_cids": cast_cids,
+        "windows": cast_servers.values().map(|s| &s.launch)
+            .chain(usb_casts.values().map(|s| &s.launch)).collect::<Vec<_>>(),
         "expand_active": expand_session.is_some(),
         "expand_mode": expand_session.as_ref().map(|s| s.mode()).unwrap_or(0),
         "video_socket": cast_webrtc::video_stream_sock(0),
     });
-    let _ = std::fs::write(
-        paths::runtime_file("oplus-connectd-screen.json"),
-        payload.to_string(),
-    );
+    let _ = paths::write_private(&paths::runtime_file("oplus-connectd-screen.json"), &payload.to_string());
 }
 
 #[tokio::main]

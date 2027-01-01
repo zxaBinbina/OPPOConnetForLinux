@@ -4,8 +4,6 @@ import hashlib
 import json
 import os
 import socket
-import subprocess
-import sys
 import time
 
 from PySide6.QtCore import QObject, Property, QProcess, QProcessEnvironment, QRect, QTimer, QUrl, Signal, Slot
@@ -15,7 +13,6 @@ from PySide6.QtNetwork import QLocalSocket
 from native_backend import (
     NativePaths,
     LanInterface,
-    PROJECT_ROOT,
     PHONE_ROOT,
     FILE_CATEGORIES,
     PHONE_INBOX,
@@ -42,6 +39,7 @@ from transfer_queue import TransferQueue
 from device_search import SearchController
 from notes_search import NotesSearch
 from client_support import ClientSupport
+from cast_controller import CastController
 import desktop_integration
 
 
@@ -82,6 +80,7 @@ class NativeController(QObject):
     search = Property(QObject, lambda self: self._search, constant=True)
     noteSearch = Property(QObject, lambda self: self._note_search, constant=True)
     support = Property(QObject, lambda self: self._support, constant=True)
+    cast = Property(QObject, lambda self: self._cast, constant=True)
     multiDevice = value_property("multiDevice", bool, connectionChanged)
     connectionHint = value_property("connectionHint", str, connectionChanged)
     usbChoices = value_property("usbChoices", "QVariantList", connectionChanged)
@@ -235,6 +234,7 @@ class NativeController(QObject):
         self._search = SearchController(self)
         self._note_search = NotesSearch(self)
         self._support = ClientSupport(self)
+        self._cast = CastController(self)
         self.connectionAdded.connect(lambda: self._support.record("connected"))
         self.thumbnails = PhoneThumbnails(self)
         self._tracked = False
@@ -458,6 +458,7 @@ class NativeController(QObject):
         self.update(self.screenChanged, castActive=bool(screen_state.get("cast_active")),
                     expandActive=bool(screen_state.get("expand_active")),
                     expandMode=int(screen_state.get("expand_mode", 0) or 0))
+        self._cast.sync(state, screen_state)
         self._sync_account_state()
         seamless = self.paths.read_json("oplus-connectd-seamless.json", {}) if running else {}
         if not self.data["autoConnect"]:
@@ -1411,17 +1412,7 @@ class NativeController(QObject):
 
     @Slot()
     def startMirror(self):
-        if not self.data["connected"]:
-            self.toast.emit("请先连接手机后再启动投屏")
-            return
-        if self.command("cast"):
-            viewer = PROJECT_ROOT / "src/mirror_viewer.py"
-            try:
-                subprocess.Popen([sys.executable, str(viewer)], start_new_session=True)
-            except OSError as error:
-                self.toast.emit(f"投屏查看窗口启动失败：{error}")
-                return
-            self.toast.emit("已发起手机投屏，请在手机端确认")
+        self._cast.start()
 
     @Slot()
     def stopMirror(self):
@@ -1456,6 +1447,9 @@ class NativeController(QObject):
     def startExpand(self, mode):
         if not self.data["connected"]:
             self.toast.emit("请先连接手机后再启动屏幕镜像或扩展")
+            return
+        if self.castActive or self.cast.pending:
+            self.toast.emit("请先结束手机投屏")
             return
         target = 1 if int(mode) == 1 else 2
         if self.command(f"expand start {target}"):
@@ -1596,6 +1590,7 @@ class NativeController(QObject):
         self.timer.stop()
         self._search.clear()
         self._note_search.clear()
+        self._cast.clear()
         self.transfer_queue.interrupt()
         self._recent_timeout.stop()
         self._notes_bridge.close()

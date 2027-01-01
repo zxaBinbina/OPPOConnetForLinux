@@ -1,0 +1,279 @@
+"""Phone-advertised cast apps and independently owned mirror windows."""
+import base64
+import contextlib
+from http.client import HTTPConnection, HTTPException
+import ipaddress
+import json
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+
+from PySide6.QtCore import QObject, Property, Signal, Slot
+
+from native_backend import PROJECT_ROOT
+from phone_thumbnails import safe_image
+
+CATALOG_LIMIT = 16 * 1024 * 1024
+PACKAGE = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+")
+INSTANCE = re.compile("[0-9a-f]{16}")
+
+
+def valid_app(package):
+    return isinstance(package, str) and len(package) <= 255 and PACKAGE.fullmatch(package)
+
+
+def session(state):
+    if state.get("connected") and isinstance(state.get("device_id"), str):
+        return (state["device_id"].casefold(), state.get("selection"))
+
+
+def endpoint(state):
+    port = state.get("cast_app_port")
+    if type(port) is not int or not 1024 <= port <= 65535 or not session(state):
+        return None
+    try:
+        host = ipaddress.ip_address(state.get("peer"))
+    except ValueError:
+        return None
+    if host.is_loopback and state.get("transport") != "usb" or host.is_unspecified or host.is_multicast:
+        return None
+    return str(host), port
+
+
+def clean_name(info, package):
+    try:
+        name = base64.b64decode(info.get("name64", ""), validate=True).decode()
+    except (ValueError, TypeError):
+        name = ""
+    original = name or info.get("name")
+    if not isinstance(original, str):
+        return package
+    return "".join(c for c in original[:80] if not unicodedata.category(c).startswith("C")).strip() or package
+
+
+def fetch_apps(host, port):
+    # This endpoint is the Android app's local catalog. Ignore supplied IPs and
+    # redirects, use only the current peer connection and the advertised port.
+    with contextlib.closing(HTTPConnection(host, port, timeout=7)) as conn:
+        conn.request("GET", "/data/all_white_app", headers={"Connection": "close"})
+        response = conn.getresponse()
+        if response.status != 200 or response.headers.get_content_type() != "application/json":
+            raise ValueError("bad response")
+        raw = response.read(CATALOG_LIMIT + 1)
+    if len(raw) > CATALOG_LIMIT:
+        raise ValueError("catalog is too large")
+    reply = json.loads(raw)
+    if not isinstance(reply, dict) or str(reply.get("code")) != "200":
+        raise ValueError("unavailable")
+    payload = json.loads(reply["data"]) if isinstance(reply.get("data"), str) else reply.get("data")
+    catalog = payload.get("all_white_app") if isinstance(payload, dict) else None
+    if not isinstance(catalog, dict) or len(catalog) > 2048:
+        raise ValueError("invalid app list")
+    return {key: dict(package=key, name=clean_name(info, key), icon=safe_image(info.get("icon")))
+            for key, info in catalog.items() if valid_app(key) and isinstance(info, dict)}
+
+
+def valid_window(entry, epoch):
+    return (isinstance(entry, dict) and entry.get("selection") == epoch
+            and type(entry.get("cid")) is int and 0 <= entry["cid"] <= 255
+            and type(entry.get("game")) is bool and isinstance(entry.get("instance"), str)
+            and INSTANCE.fullmatch(entry["instance"]) and (entry.get("app") == "" or valid_app(entry.get("app"))))
+
+
+def viewer_socket(paths, instance):
+    return paths.runtime / f"view-{instance}.sock"
+
+
+class CastController(QObject):
+    changed = Signal()
+    _received = Signal(object, object)
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.ui = owner
+        self._owner = self._endpoint = self._job = None
+        self._catalog = None
+        self._recent = []
+        self._rows = []
+        self._windows = []
+        self._waiting = {}
+        self._hint = ""
+        self._received.connect(self._finish)
+
+    apps = Property("QVariantList", lambda self: self._rows, notify=changed)
+    hint = Property(str, lambda self: self._hint, notify=changed)
+    busy = Property(bool, lambda self: self._job is not None, notify=changed)
+    pending = Property(bool, lambda self: bool(self._waiting), notify=changed)
+    windows = Property("QVariantList", lambda self: self._windows, notify=changed)
+    game = Property(bool, lambda self: any(w["game"] for w in self._windows), notify=changed)
+    mirror = Property(bool, lambda self: any(w["cid"] == 0 for w in self._windows), notify=changed)
+
+    def clear(self):
+        self._owner = self._endpoint = self._job = self._catalog = None
+        self._recent, self._rows, self._windows = [], [], []
+        self._waiting.clear()
+        self._hint = ""
+        self.changed.emit()
+
+    def _order(self):
+        catalog = self._catalog or {}
+        apps = list(catalog) if self._catalog is not None else self._recent
+        rank = {key: i for i, key in enumerate(self._recent)}
+        apps.sort(key=lambda k: (rank.get(k, len(rank)), catalog.get(k, {}).get("name", k).casefold()))
+        self._rows = [dict(catalog.get(k, dict(name=k, package=k, icon="")), recent=k in rank) for k in apps]
+        for window in self._windows:
+            if window["app"]:
+                window["name"] = catalog.get(window["app"], {}).get("name", window["app"])
+        self.changed.emit()
+
+    def sync(self, state, screen):
+        key = session(state)
+        if key != self._owner:
+            self.clear()
+            self._owner = key
+        if not key:
+            return
+        address = endpoint(state)
+        if address != self._endpoint:
+            self._catalog = self._job = None
+            self._endpoint = address
+            self._hint = ""
+            self._order()
+        recent = state.get("recent_apps")
+        recent = list(dict.fromkeys(k for k in recent if valid_app(k)))[:32] if isinstance(recent, list) else []
+        if recent != self._recent:
+            self._recent = recent
+            self._order()
+        windows = []
+        for w in screen.get("windows") or []:
+            if not valid_window(w, key[1]):
+                continue
+            label = "电竞投屏" if w["game"] else "手机投屏"
+            if w["app"]:
+                label = (self._catalog or {}).get(w["app"], {}).get("name", w["app"])
+            windows.append(dict(w, name=label))
+        windows.sort(key=lambda w: w["cid"])
+        dirty = windows != self._windows
+        self._windows = windows
+        for w in windows:
+            if self._waiting.pop(w["instance"], None):
+                self._open(w)
+                dirty = True
+        for token, deadline in list(self._waiting.items()):
+            if time.monotonic() > deadline:
+                del self._waiting[token]
+                dirty = True
+                self.ui.toast.emit("投屏请求未建立，请检查设备或连接服务")
+        if dirty:
+            self.changed.emit()
+
+    def _current(self):
+        state = self.ui.paths.read_json("oplus-connectd-state.json", {})
+        return state if self._owner and self._owner == session(state) else {}
+
+    @Slot()
+    def refresh(self):
+        if self.busy:
+            return
+        state = self._current()
+        address = endpoint(state)
+        if not address or address != self._endpoint:
+            self._hint = "手机尚未发布应用列表" + ("，仅显示最近使用" if self._recent else "，请稍后刷新")
+            self.changed.emit()
+            return
+        self._job = job = object()
+        self._hint = "正在获取手机应用…"
+        self.changed.emit()
+
+        def run():
+            try:
+                items = fetch_apps(*address)
+            except (HTTPException, OSError, KeyError, TypeError, ValueError, RecursionError):
+                items = None
+            try:
+                self._received.emit(job, items)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=run, daemon=True, name="cast-catalog").start()
+
+    @Slot(object, object)
+    def _finish(self, job, items):
+        if job is not self._job:
+            return
+        self._job = None
+        if endpoint(self._current()) != self._endpoint:
+            self.clear()
+            return
+        if items is None:
+            self._hint = "未能刷新，请检查手机互联服务"
+        else:
+            self._catalog = items
+            self._hint = f"可投屏应用 {len(items)} 个"
+        self._order()
+
+    def _open(self, window):
+        token = window["instance"]
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(.2)
+                conn.connect(str(viewer_socket(self.ui.paths, token)))
+                conn.sendall(b"show\n")
+            return
+        except OSError:
+            pass
+        try:
+            subprocess.Popen([sys.executable, str(PROJECT_ROOT / "src/mirror_viewer.py"),
+                              "--cid", str(window["cid"]), "--instance", token],
+                             env=self.ui.paths.environment(), start_new_session=True)
+        except OSError:
+            self.ui.toast.emit("投屏查看窗口启动失败，可从投屏页重试")
+
+    @Slot(str)
+    def show(self, token):
+        current = next((w for w in self._windows if w["instance"] == token), None)
+        if current and self._current():
+            self._open(current)
+
+    @Slot(str)
+    def stop(self, token):
+        current = next((w for w in self._windows if w["instance"] == token), None)
+        if current and self._current():
+            self.ui.command(f"window {token} cast stop {current['cid']}")
+
+    @Slot(str, bool)
+    def start(self, package="", game=False):
+        state = self._current()
+        if not self.ui.connected or not state:
+            self.ui.toast.emit("设备已断开或切换，请重新选择")
+            return
+        existing = next((w for w in self._windows if w["app"] == package and w["game"] == game), None)
+        if existing:
+            self._open(existing)
+            return
+        if self.pending or self.ui.expandActive or self.game or (game and self._windows):
+            self.ui.toast.emit("请先结束冲突的投屏或屏幕协同")
+            return
+        if game and (package or state.get("transport") == "usb" and state.get("peer") == "127.0.0.1"):
+            self.ui.toast.emit("电竞投屏需要手机原生投屏通道")
+            return
+        if package and not any(a["package"] == package for a in self._rows):
+            self.ui.toast.emit("手机应用列表已更改，请重新选择")
+            return
+        used = {w["cid"] for w in self._windows}
+        cid = next((n for n in range(1, 256) if n not in used), None) if package else 0
+        if cid is None or cid in used:
+            self.ui.toast.emit("请先关闭一个投屏窗口")
+            return
+        token = secrets.token_hex(8)
+        payload = dict(cid=cid, instance=token, selection=state.get("selection"), app=package, game=game,
+                       audio=self.ui.audioMode, quality=self.ui.qualityMode, fps=self.ui.frameRate)
+        if self.ui.command("cast " + json.dumps(payload, separators=(",", ":"))):
+            self._waiting[token] = time.monotonic() + 15
+            self.changed.emit()
+            self.ui.toast.emit("已请求投屏，请在手机端确认")

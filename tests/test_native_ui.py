@@ -364,6 +364,49 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertEqual(self.win.property("section"), "devices")
             self.assertFalse(self.win.grabWindow().isNull())
 
+        def test_application_cast_and_game_modes(self):
+            self.win.resize(880, 620)
+            self.device()
+            self.ctrl._active_device = "aa"
+            self.ctrl._selection = 5
+            state = dict(connected=True, device_id="aa", selection=5, cast_app_port=12345, transport="lan",
+                         peer="192.0.2.1", recent_apps=["org.example.notes"])
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            self.ctrl.cast.sync(state, {})
+            self.click("nav-mirror", wait=200)
+            self.click("gameCast")
+            self.screenshot("game-cast")
+            self.click("beginScreen")
+            self.assertTrue(json.loads(self.command.call_args.args[0].split(" ", 1)[1])["game"])
+            self.ctrl.cast.clear()
+            self.ctrl.cast.sync(state, {})
+            self.click("gameCast")
+            data = {key: dict(package=key, name=name, icon="") for key, name in
+                    (("org.example.read", "阅读"), ("org.example.notes", "记事本"))}
+            with patch("cast_controller.fetch_apps", return_value=data) as fetch:
+                self.click("castAppPicker", wait=230)
+                for _ in range(60):
+                    if not self.ctrl.cast.busy:
+                        break
+                    QTest.qWait(15)
+                fetch.assert_called_once_with("192.0.2.1", 12345)
+            self.screenshot("cast-apps")
+            self.item("castSearch").setProperty("text", "阅读")
+            QTest.qWait(80)
+            self.click("castApp-0")
+            window = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+            self.assertEqual(window["app"], "org.example.read")
+            with patch.object(self.ctrl.cast, "_open") as opened:
+                self.ctrl.cast.sync(state, {"windows": [window]})
+                self.ctrl.update(self.ctrl.screenChanged, castActive=True)
+                self.assertFalse(self.item("gameCast").isEnabled())
+                QTest.qWait(120)
+                self.screenshot("cast-windows")
+                self.click("showCast-1")
+                self.assertEqual(opened.call_count, 2)
+                self.click("stopCast-1")
+                self.command.assert_called_with("window " + window["instance"] + " cast stop 1")
+
         def test_tray_window_while_main_window_hidden(self):
             self.win.hide()
             self.device()

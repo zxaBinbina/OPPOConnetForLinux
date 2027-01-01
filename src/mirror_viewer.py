@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import argparse
+import fcntl
 import json
 import signal
 import socket
@@ -18,6 +19,7 @@ from gi.repository import Gst, GstVideo
 
 from PySide6.QtCore import Qt, QTimer, Signal, QRectF
 from PySide6.QtGui import QIcon, QImage, QPainter
+from PySide6.QtNetwork import QLocalServer
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -31,6 +33,7 @@ from PySide6.QtWidgets import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_backend import NativePaths, PROJECT_ROOT, send_control
+from cast_controller import INSTANCE, viewer_socket
 
 KEY_MAP = {
     Qt.Key.Key_Return: 66,
@@ -81,10 +84,12 @@ class MirrorCanvas(QWidget):
     frameReady = Signal(QImage)
     orientationChanged = Signal(int)
 
-    def __init__(self, paths: NativePaths, cid: int = 0, parent=None):
+    def __init__(self, paths: NativePaths, cid: int = 0, parent=None, *, instance=""):
         super().__init__(parent)
         self.paths = paths
         self.cid = cid
+        self.instance = instance
+        self.covered = False
         self.image: QImage | None = None
         self.frame_w = 1220
         self.frame_h = 2712
@@ -126,6 +131,17 @@ class MirrorCanvas(QWidget):
 
     def _read_rotation(self):
         try:
+            covered = (self.paths.runtime / f"privacy-{self.cid}.flag").read_text() == "1"
+        except OSError:
+            covered = False
+        if covered != self.covered:
+            self.covered = covered
+            self.dragging = False
+            self.image = None
+            with self._frame_lock:
+                self._pending_frame = None
+            self.update()
+        try:
             path = self.paths.runtime / f"oplus-connectd-rotation-{self.cid}.flag"
             # Compatibility with the running backend before its next restart.
             if not path.exists():
@@ -154,6 +170,8 @@ class MirrorCanvas(QWidget):
         self._apply_rotation()
 
     def _on_frame(self, img: QImage):
+        if self.covered:
+            return
         self.image = img
         self.frame_w = img.width()
         self.frame_h = img.height()
@@ -162,9 +180,10 @@ class MirrorCanvas(QWidget):
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
-        if not self.image or self.image.isNull():
+        if self.covered or not self.image or self.image.isNull():
             painter.setPen(Qt.GlobalColor.lightGray)
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "等待手机投屏视频流...\n请在手机端确认允许投屏")
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                             "手机已保护当前内容" if self.covered else "等待手机投屏视频流...\n请在手机端确认允许投屏")
             return
         display_w, display_h = (self.frame_h, self.frame_w) if self.rotation % 2 else (self.frame_w, self.frame_h)
         scale = min(self.width() / display_w, self.height() / display_h)
@@ -173,6 +192,11 @@ class MirrorCanvas(QWidget):
         painter.rotate(90 * self.rotation)
         painter.scale(scale, scale)
         painter.drawImage(QRectF(-self.frame_w / 2, -self.frame_h / 2, self.frame_w, self.frame_h), self.image)
+
+    def send(self, command):
+        if self.covered and command.startswith(("touch ", "key ", "mtouch ")):
+            return
+        send_control(self.paths, f"window {self.instance} {command}" if self.instance else command)
 
     def _send_touch(self, action: str, pos):
         if self.image is None:
@@ -187,7 +211,7 @@ class MirrorCanvas(QWidget):
         else:
             px, py = mapped
         try:
-            send_control(self.paths, f"touch {action} {px} {py} {w} {h} {self.cid}")
+            self.send(f"touch {action} {px} {py} {w} {h} {self.cid}")
             self._last_touch = None if action == "up" else (px, py, w, h)
             return True
         except OSError:
@@ -199,7 +223,7 @@ class MirrorCanvas(QWidget):
             self.dragging = self._send_touch("down", event.position())
         elif event.button() == Qt.MouseButton.RightButton:
             try:
-                send_control(self.paths, f"key 4 0 tap {self.cid}")
+                self.send(f"key 4 0 tap {self.cid}")
             except OSError:
                 pass
 
@@ -234,9 +258,9 @@ class MirrorCanvas(QWidget):
         y2 = max(20, min(h - 20, py + dy))
         ym = (y1 + y2) // 2
         try:
-            send_control(self.paths, f"touch down {px} {y1} {w} {h} {self.cid}")
-            send_control(self.paths, f"touch move {px} {ym} {w} {h} {self.cid}")
-            send_control(self.paths, f"touch up {px} {y2} {w} {h} {self.cid}")
+            self.send(f"touch down {px} {y1} {w} {h} {self.cid}")
+            self.send(f"touch move {px} {ym} {w} {h} {self.cid}")
+            self.send(f"touch up {px} {y2} {w} {h} {self.cid}")
         except OSError:
             pass
 
@@ -244,7 +268,7 @@ class MirrorCanvas(QWidget):
         code = KEY_MAP.get(event.key())
         if code is not None:
             try:
-                send_control(self.paths, f"key {code} 0 tap {self.cid}")
+                self.send(f"key {code} 0 tap {self.cid}")
             except OSError:
                 pass
             return
@@ -359,7 +383,7 @@ class H264SocketDecoder:
 class MirrorWindow(QMainWindow):
     statusChanged = Signal(str)
 
-    def __init__(self, paths: NativePaths, cid: int = 0):
+    def __init__(self, paths: NativePaths, cid: int = 0, *, instance=""):
         super().__init__()
         self.paths = paths
         self.cid = cid
@@ -369,7 +393,8 @@ class MirrorWindow(QMainWindow):
         if icon_path.is_file():
             self.setWindowIcon(QIcon(str(icon_path)))
 
-        self.canvas = MirrorCanvas(paths, cid, self)
+        self.canvas = MirrorCanvas(paths, cid, self, instance=instance)
+        self._notify_close = True
         self.canvas.orientationChanged.connect(self._resize_for_rotation)
         self.status_label = QLabel("正在连接投屏流...", self)
         self.status_label.setStyleSheet("color: #666; font-size: 12px;")
@@ -388,6 +413,8 @@ class MirrorWindow(QMainWindow):
             ("熄屏投屏", "screen_off"),
             ("结束投屏", f"cast stop {cid}"),
         ]:
+            if cid and cmd == "screen_off":
+                continue
             btn = QPushButton(label, bar)
             btn.setStyleSheet(
                 "QPushButton { background: #f2f3f5; color: #222; border: none; border-radius: 6px; padding: 5px 10px; font-size: 12px; }"
@@ -422,7 +449,17 @@ class MirrorWindow(QMainWindow):
             self.canvas.submit_frame,
             self.statusChanged.emit,
         )
+        if instance:
+            self._watch = QTimer(self)
+            self._watch.timeout.connect(self._check_owner)
+            self._watch.start(350)
         self.decoder.start()
+
+    def _check_owner(self):
+        current = owned_window(self.paths, self.cid, self.canvas.instance)
+        if not current or not self.paths.backend_available():
+            self._notify_close = False
+            self.close()
 
     def _resize_for_rotation(self, rotation):
         if not self.isMaximized() and not self.isFullScreen():
@@ -430,24 +467,34 @@ class MirrorWindow(QMainWindow):
 
     def _send_cmd(self, cmd: str):
         try:
-            send_control(self.paths, cmd)
             if cmd.startswith("cast stop"):
                 self.close()
+            else:
+                self.canvas.send(cmd)
         except OSError as error:
             self.status_label.setText(f"发送指令失败：{error}")
 
     def closeEvent(self, event):
         self.decoder.stop()
         try:
-            send_control(self.paths, f"cast stop {self.cid}")
+            if self._notify_close:
+                self.canvas.send(f"cast stop {self.cid}")
+                self._notify_close = False
         except OSError:
             pass
         super().closeEvent(event)
 
 
+def owned_window(paths, cid, instance):
+    screen = paths.read_json("oplus-connectd-screen.json", {})
+    return next((w for w in screen.get("windows", []) if w.get("cid") == cid
+                 and w.get("instance") == instance), None)
+
+
 def main():
     parser = argparse.ArgumentParser(description="OPPO 互联手机投屏查看窗口")
     parser.add_argument("--cid", type=int, default=0)
+    parser.add_argument("--instance", default="")
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--metrics", type=Path)
     parser.add_argument("--screenshot", type=Path)
@@ -457,7 +504,34 @@ def main():
     paths.prepare()
     app = QApplication([sys.argv[0]])
     app.setApplicationName("oppo-connect-mirror")
-    window = MirrorWindow(paths, cid=args.cid)
+    if args.instance:
+        if not INSTANCE.fullmatch(args.instance):
+            parser.error("投屏窗口编号无效")
+        lock = (paths.runtime / f"viewer-{args.cid}.lock").open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        owner = owned_window(paths, args.cid, args.instance)
+        if not owner:
+            return
+    window = MirrorWindow(paths, cid=args.cid, instance=args.instance)
+    if args.instance:
+        window.setWindowTitle("OPPO 互联 · " + (owner["app"] or ("电竞投屏" if owner["game"] else "手机投屏")))
+        server = QLocalServer(window)
+        address = str(viewer_socket(paths, args.instance))
+        QLocalServer.removeServer(address)
+        def activate():
+            conn = server.nextPendingConnection()
+            conn.disconnectFromServer()
+            conn.deleteLater()
+            if window.isMinimized():
+                window.showNormal()
+            window.raise_()
+            window.activateWindow()
+        server.newConnection.connect(activate)
+        server.listen(address)
+        app.aboutToQuit.connect(server.close)
     window.show()
     app.aboutToQuit.connect(window.decoder.stop)
     signal.signal(signal.SIGTERM, lambda *_: app.quit())

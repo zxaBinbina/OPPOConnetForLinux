@@ -1,0 +1,208 @@
+"""Exercise local HTTP catalog, private viewer control and per-phone routing."""
+import base64
+import http.server
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtCore import QCoreApplication
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from cast_controller import endpoint, fetch_apps, viewer_socket
+from native_backend import NativePaths, save_private_json
+from native_controller import NativeController
+
+
+class CatalogTest(unittest.TestCase):
+    def test_parser_uses_only_the_catalog_path_and_filters_entries(self):
+        requests = []
+        catalog = {"org.example.reader": dict(name="fallback", name64=base64.b64encode("阅读".encode()).decode(),
+                                               icon="file:///tmp/example.png"),
+                   "a.b": dict(name="示例\u202e", name64="bad!"),
+                   "../../invalid": {}, "app;test": {}, "app.name\n": {}, "org.blank": None}
+        class Server(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(200 if len(requests) == 1 else 302)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Location", "http://invalid.example.invalid")
+                self.end_headers()
+                if len(requests) == 1:
+                    body = json.dumps({"all_white_app": catalog})
+                    self.wfile.write(json.dumps(dict(code=200, data=body)).encode())
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Server) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(.05,), daemon=True)
+            thread.start()
+            try:
+                rows = fetch_apps(*server.server_address)
+                self.assertEqual(set(rows), {"org.example.reader", "a.b"})
+                self.assertEqual(rows["org.example.reader"]["name"], "阅读")
+                self.assertFalse(rows["org.example.reader"]["icon"])
+                self.assertEqual(rows["a.b"]["name"], "示例")
+                with self.assertRaises(ValueError):
+                    fetch_apps(*server.server_address)
+                self.assertEqual(requests, ["/data/all_white_app"] * 2)
+            finally:
+                server.shutdown()
+                thread.join(1)
+
+    def test_requires_connected_transport_and_numeric_address(self):
+        state = dict(connected=True, device_id="aa", peer="192.0.2.1", transport="lan", cast_app_port=12345)
+        self.assertEqual(endpoint(state), ("192.0.2.1", 12345))
+        for invalid in (dict(connected=False), dict(peer="http://example.org"), dict(cast_app_port=0),
+                        dict(peer="127.0.0.1"), dict(peer="224.0.0.1"), dict(cast_app_port=65536)):
+            self.assertIsNone(endpoint(state | invalid))
+        self.assertEqual(endpoint(state | dict(peer="127.0.0.1", transport="usb")), ("127.0.0.1", 12345))
+
+
+class CastWindowTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QCoreApplication.instance() or QCoreApplication([])
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.paths = NativePaths(*(root / k for k in ("config", "run", "dl", "bin", "log")))
+        self.paths.prepare()
+        with patch("native_controller.detect_interfaces", return_value=[]):
+            self.ui = NativeController(self.paths, attach=True)
+        self.addCleanup(self.ui.shutdown)
+        self.ui.timer.stop()
+        self.command = self.enterContext(patch.object(self.ui, "command", return_value=True))
+        self.viewer = self.enterContext(patch("cast_controller.subprocess.Popen"))
+        self.ui.data.update(connected=True, multiDevice=True)
+        self.ui._active_device = "aa"
+        self.ui._selection = 1
+        self.cast = self.ui.cast
+        self.state = dict(connected=True, device_id="aa", selection=1, cast_app_port=12345, transport="lan",
+                          peer="192.0.2.1", recent_apps=["org.test.reader", "org.test.notes", "bad entry"])
+        self.update({})
+
+    def update(self, screen):
+        save_private_json(self.paths.runtime / "oplus-connectd-state.json", self.state)
+        self.cast.sync(self.state, screen)
+
+    def launch(self, package="", game=False, screen=None):
+        self.cast.start(package, game)
+        command = self.command.call_args.args[0]
+        self.assertTrue(command.startswith("cast {"))
+        req = json.loads(command.split(" ", 1)[1])
+        self.assertTrue(self.cast.pending)
+        self.assertEqual((req["app"], req["game"]), (package, game))
+        self.update(dict(windows=[*(screen or []), req]))
+        self.assertFalse(self.cast.pending)
+        self.viewer.assert_called()
+        args = self.viewer.call_args.args[0]
+        self.assertEqual(args[-4:], ["--cid", str(req["cid"]), "--instance", req["instance"]])
+        return req
+
+    def test_app_windows_coexist_and_old_viewer_cannot_control_a_reused_slot(self):
+        self.assertEqual(len(self.cast.apps), 2)
+        self.cast.start("x.unknown", False)
+        self.command.assert_not_called()
+        one = self.launch("org.test.reader")
+        two = self.launch("org.test.notes", screen=[one])
+        three = self.launch(screen=[two, one])
+        self.assertEqual([w["cid"] for w in self.cast.windows], [0, 1, 2])
+        self.assertTrue(self.cast.mirror)
+        self.assertFalse(self.cast.game)
+        self.command.reset_mock()
+        self.cast.start("", True)
+        self.command.assert_not_called()
+        self.viewer.reset_mock()
+        with self.enterContext(socket.socket(socket.AF_UNIX)) as sock:
+            sock.bind(str(viewer_socket(self.paths, one["instance"])))
+            sock.listen()
+            sock.settimeout(1)
+            self.cast.start(one["app"], False)
+            with sock.accept()[0] as conn:
+                self.assertEqual(conn.recv(100), b"show\n")
+            self.command.assert_not_called()
+            self.viewer.assert_not_called()
+        self.cast.stop(one["instance"])
+        self.command.assert_called_once_with(f"window {one['instance']} cast stop 1")
+        self.update(dict(windows=[two, three]))
+        self.command.reset_mock()
+        self.cast.stop(one["instance"])
+        self.command.assert_not_called()
+
+    def test_device_change_drops_late_catalog_and_screen(self):
+        self.cast._job = job = object()
+        self.cast.start("org.test.reader", False)
+        request = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+        self.state.update(device_id="bb", selection=2, recent_apps=[])
+        self.update(dict(windows=[request]))
+        self.cast._finish(job, {"org.test.notes": {}})
+        self.assertEqual(self.cast.apps, [])
+        self.assertEqual(self.cast.windows, [])
+        self.viewer.assert_not_called()
+        self.assertFalse(self.cast.pending)
+        self.assertFalse(self.cast.busy)
+
+    def test_game_requires_exclusive_native_channel(self):
+        self.state.update(transport="usb", peer="127.0.0.1")
+        self.update({})
+        self.cast.start("", True)
+        self.command.assert_not_called()
+        self.state.update(transport="lan", peer="192.0.2.1")
+        self.update({})
+        self.launch("", True)
+        self.assertTrue(self.cast.game)
+        self.command.reset_mock()
+        self.cast.start("org.test.reader", False)
+        self.command.assert_not_called()
+
+
+class RealViewerTest(unittest.TestCase):
+    def test_real_window_is_closed_when_instance_replaced_without_sending_stop(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = NativePaths(*(root / k for k in ("config", "run", "dl", "bin", "log")))
+        paths.prepare()
+        token = "0123456789abcdef"
+        path = paths.runtime / "oplus-connectd-screen.json"
+        window = dict(cid=2, instance=token, app="org.example.reader", game=False, selection=3)
+        save_private_json(path, {"windows": [window]})
+        with self.enterContext(socket.socket(socket.AF_UNIX)) as fake:
+            fake.bind(str(paths.runtime / "oplus-connectd.sock"))
+            fake.listen()
+            fake.settimeout(.2)
+            env = paths.environment() | dict(QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=str(root),
+                                             XDG_RUNTIME_DIR=str(paths.runtime))
+            proc = subprocess.Popen([sys.executable, str(ROOT / "src/mirror_viewer.py"),
+                                    "--cid", "2", "--instance", token], env=env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                address = viewer_socket(paths, token)
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline and proc.poll() is None and not address.is_socket():
+                    time.sleep(.05)
+                self.assertTrue(address.is_socket(), proc.stderr.read() if proc.poll() is not None else "")
+                with socket.socket(socket.AF_UNIX) as ctrl:
+                    ctrl.connect(str(address))
+                    ctrl.sendall(b"show\n")
+                save_private_json(path, {"windows": [window | {"instance": "a" * 16}]})
+                self.assertEqual(proc.wait(timeout=5), 0)
+                while True:
+                    try:
+                        with fake.accept()[0] as conn:
+                            self.assertFalse(conn.recv(256))
+                    except TimeoutError:
+                        break
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                proc.stderr.close()
