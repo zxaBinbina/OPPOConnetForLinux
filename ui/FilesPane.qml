@@ -541,6 +541,15 @@ Item {
                 text: "文件传输尚未就绪"
                 color: Theme.muted; font.pixelSize: 12
             }
+            OButton {
+                visible: backend.managementReady && !backend.fileReady
+                text: "重试"; quiet: true
+                hint: "重新请求传输信息，已中断的任务不会自动重发"
+                enabled: !fileRetry.running
+                onClicked: { backend.retryFileService(); fileRetry.start() }
+                Timer { id: fileRetry; interval: 10000 }
+                Connections { target: backend; function onDeviceSwitched() { fileRetry.stop() } }
+            }
             OButton { text: "上一页"; quiet: true; visible: backend.pageNumber > 1; enabled: !backend.loading; onClicked: backend.nextPage(-1) }
             OText { text: "第 " + backend.pageNumber + " 页"; font.pixelSize: 12; visible: backend.hasNextPage || backend.pageNumber > 1 }
             OButton { text: "下一页"; quiet: true; visible: backend.hasNextPage; enabled: !backend.loading; onClicked: backend.nextPage(1) }

@@ -881,9 +881,9 @@ async fn serve_datatrans(
                             return;
                         }
                         if let (Some(_), Some(cipher)) = (&connection, app_cipher.as_mut()) {
-                            if let Some((sid, request)) = oshare_router.management_query(std::time::Instant::now()) {
+                            if let Some((sid, request)) = oshare_router.bootstrap_packet(std::time::Instant::now()) {
                                 if let Ok(enc) = cipher.encrypt_frame_compact(&request) {
-                                    info!("OShare initialization delayed, checking file management permissions");
+                                    info!("OShare file service negotiation on channel {sid}");
                                     if stream.write_all(&oaf::frame_tl_data(sid, &enc)).await.is_err() { return; }
                                 }
                             }
@@ -1522,6 +1522,14 @@ async fn serve_datatrans(
                                     }
                                 } else {
                                     warn!("OShare not ready yet (wait for '*** OSHARE READY! ***')");
+                                }
+                            }
+                            "retry_files" => {
+                                if let (Some(cipher), Some((sid, request))) = (app_cipher.as_mut(),
+                                    oshare_router.retry_initialization(std::time::Instant::now())) {
+                                    if let Ok(enc) = cipher.encrypt_frame_compact(&request) {
+                                        if stream.write_all(&oaf::frame_tl_data(sid, &enc)).await.is_err() { return; }
+                                    }
                                 }
                             }
                             "thumbnail" => thumbnails.request(arg, &oshare_router, &peers, peer.ip()),

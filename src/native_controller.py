@@ -713,6 +713,11 @@ class NativeController(QObject):
             return False
 
     @Slot()
+    def retryFileService(self):
+        if self.managementReady and not self.fileReady and self.command("retry_files"):
+            self.toast.emit("正在等待手机返回传输信息，可继续浏览文件")
+
+    @Slot()
     def reconnect(self):
         self.command("connect")
 

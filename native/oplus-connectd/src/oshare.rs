@@ -36,6 +36,7 @@ pub struct OShareRouter {
     /// Primary OShare control session ID (channel 104)
     pub ctrl_sid: Option<u16>,
     management_check: ManagementCheck,
+    bootstrap: Bootstrap,
     /// Phone device ID (e.g. "04810748FDFF")
     pub peer_device_id: String,
     pub peer_address: Option<std::net::IpAddr>,
@@ -69,6 +70,16 @@ enum ManagementCheck {
     Denied,
     Disabled,
     Ready,
+}
+
+/// Only re-request connection metadata. Never resubmit file operations or
+/// infer transfer readiness from a capability/permission acknowledgement.
+#[derive(Default)]
+struct Bootstrap {
+    advertised: bool,
+    permitted_at: Option<std::time::Instant>,
+    requested_at: Option<std::time::Instant>,
+    attempts: u8,
 }
 
 struct PendingFolder {
@@ -133,7 +144,42 @@ impl OShareRouter {
         self.init_info.is_some() || matches!(self.management_check, ManagementCheck::Ready)
     }
 
+    pub fn bootstrap_packet(&mut self, now: std::time::Instant) -> Option<(u16, Vec<u8>)> {
+        let sid = self.ctrl_sid?;
+        if !self.bootstrap.advertised && matches!(self.management_check, ManagementCheck::Waiting(_)) {
+            self.bootstrap.advertised = true;
+            return Some((sid, self.build_capability_sync()));
+        }
+        if let Some(query) = self.management_query(now) {
+            return Some(query);
+        }
+        let delay = *[3, 30].get(self.bootstrap.attempts as usize)?;
+        if now.saturating_duration_since(self.bootstrap.permitted_at?).as_secs() < delay {
+            return None;
+        }
+        self.retry_initialization(now)
+    }
+
+    pub fn retry_initialization(&mut self, now: std::time::Instant) -> Option<(u16, Vec<u8>)> {
+        if self.init_info.is_some() || !matches!(self.management_check, ManagementCheck::Ready)
+            || self.bootstrap.requested_at.is_some_and(|last| now.saturating_duration_since(last).as_secs() < 10)
+        {
+            return None;
+        }
+        let device = crate::discovery::normalize_protocol_device_id(&self.peer_device_id)?;
+        let sid = self.ctrl_sid?;
+        self.bootstrap.requested_at = Some(now);
+        self.bootstrap.attempts = self.bootstrap.attempts.saturating_add(1);
+        let request = serde_json::json!({
+            "api":"init.connected", "sessionId":format!("init-{:032x}", rand::random::<u128>()),
+            "deviceId": device, "body":{"deviceId":device},
+            "header":{"clientVersion":"1.0.0","apilevel":"1"}
+        });
+        Some((sid, request.to_string().into_bytes()))
+    }
+
     fn stop_file_access(&mut self, state: ManagementCheck) {
+        self.bootstrap = Bootstrap::default();
         self.management_check = state;
         self.init_info = None;
         self.transfers.close();
@@ -514,7 +560,10 @@ impl OShareRouter {
                 let value = val["result"]["result"].as_i64();
                 self.management_check = match (status, cross_file, value) {
                     (0, false, Some(3)) => return self.permission_request(true).into_iter().collect(),
-                    (0, true, Some(1)) => ManagementCheck::Ready,
+                    (0, true, Some(1)) => {
+                        self.bootstrap.permitted_at = Some(std::time::Instant::now());
+                        ManagementCheck::Ready
+                    }
                     (0, true, Some(0)) => ManagementCheck::Disabled,
                     _ => ManagementCheck::Denied,
                 };
@@ -599,10 +648,13 @@ impl OShareRouter {
                     self.management_check = ManagementCheck::Ready;
                     self.ctrl_sid = Some(sid);
                     info!("  Interactive CLI ready! Type: root | ls [path] | recent | get <phone_path> | put <local_path> | help");
-                    return vec![
-                        self.build_capability_sync(),
-                        self.build_file_root_req("oplus-linux-root-1"),
-                    ];
+                    let mut replies = Vec::new();
+                    if !self.bootstrap.advertised {
+                        self.bootstrap.advertised = true;
+                        replies.push(self.build_capability_sync());
+                    }
+                    replies.push(self.build_file_root_req("oplus-linux-root-1"));
+                    return replies;
                 }
             }
             "file.root" if self.management_ready() && std::io::stdout().is_terminal() => {
@@ -921,6 +973,48 @@ mod management_tests {
             router.handle_data(10, ok.to_string().as_bytes());
             assert!(!router.management_ready());
             assert!(router.init_info.is_none());
+        }
+    }
+
+    #[test]
+    fn bootstrap_retries_are_bounded_authorized_and_stop_on_initialization_or_revocation() {
+        for revoked in [false, true] {
+            let mut router = channel();
+            let now = Instant::now();
+            assert!(router.bootstrap_packet(now).is_none());
+            router.service_accepted(PROFILE, &[10, 11]);
+            let (sid, bytes) = router.bootstrap_packet(now).unwrap();
+            assert_eq!(sid, 10);
+            let capability: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(capability["api"], "init.capability.sync");
+            assert!(!router.management_ready());
+            let reply = delayed(&mut router);
+            let switch = switch_reply(&mut router, &reply);
+            assert!(router.retry_initialization(now).is_none());
+            router.handle_data(10, switch.to_string().as_bytes());
+            let step = |s| now + Duration::from_secs(s);
+            let mut previous = Value::Null;
+            for seconds in [5, 35] {
+                let (sid, bytes) = router.bootstrap_packet(step(seconds)).unwrap();
+                assert_eq!(sid, 10);
+                let request: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(request["api"], "init.connected");
+                assert_eq!(request["body"], json!({"deviceId":DEVICE}));
+                assert_ne!(request["sessionId"], previous);
+                previous = request["sessionId"].clone();
+                assert!(router.retry_initialization(step(seconds + 1)).is_none());
+                assert!(router.init_info.is_none());
+            }
+            assert!(router.bootstrap_packet(step(90)).is_none());
+            assert!(router.retry_initialization(step(91)).is_some());
+            if revoked {
+                router.handle_data(10, br#"{"api":"push.cross.switch","result":{"state":0}}"#);
+            }
+            let replies = router.handle_data(10, initialization().to_string().as_bytes());
+            assert_eq!(router.init_info.is_some(), !revoked);
+            assert_eq!(replies.len(), usize::from(!revoked));
+            assert!(router.retry_initialization(step(110)).is_none());
+            assert!(router.bootstrap_packet(step(110)).is_none());
         }
     }
 
