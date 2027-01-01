@@ -23,6 +23,13 @@ from phone_thumbnails import safe_image
 CATALOG_LIMIT = 16 * 1024 * 1024
 PACKAGE = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+")
 INSTANCE = re.compile("[0-9a-f]{16}")
+AUDIO_STATUS = {
+    "connecting": "正在连接此设备的调试音频通道…",
+    "receiving": "正在接收电脑端音频，部分应用可能不允许采集",
+    "failed": "未收到可用音频，请检查手机系统支持和电脑声音输出",
+    "missing_device": "没有找到与当前手机匹配的已授权调试连接",
+    "missing_server": "请先运行 python3 tools/prepare_cast_server.py 并重启客户端",
+}
 
 
 def valid_app(package):
@@ -110,6 +117,8 @@ class CastController(QObject):
         self._recent = []
         self._rows = []
         self._windows = []
+        self._adb_both = False
+        self._audio_status = ""
         self._waiting = {}
         self._unlock = self._unlock_request = None
         self._hint = ""
@@ -126,11 +135,14 @@ class CastController(QObject):
     unlockAvailable = Property(bool, lambda self: self._unlock is not None, notify=changed)
     autoUnlock = Property(bool, lambda self: self._unlock == "auto", notify=changed)
     unlockPending = Property(bool, lambda self: self._unlock_request is not None, notify=changed)
+    adbBoth = Property(bool, lambda self: self._adb_both, notify=changed)
+    audioHint = Property(str, lambda self: self._audio_status, notify=changed)
 
     def clear(self):
         self._owner = self._endpoint = self._job = self._catalog = None
         self._recent, self._rows, self._windows = [], [], []
         self._waiting.clear()
+        self._adb_both, self._audio_status = False, ""
         self._unlock = self._unlock_request = None
         self._hint = ""
         self.changed.emit()
@@ -186,6 +198,13 @@ class CastController(QObject):
         windows.sort(key=lambda w: w["cid"])
         dirty = windows != self._windows
         self._windows = windows
+        status = screen.get("adb_audio") if windows else None
+        hint = AUDIO_STATUS.get(status, "") if isinstance(status, str) else ""
+        if hint != self._audio_status:
+            self._audio_status = hint
+            dirty = True
+            if hint and status not in ("connecting", "receiving"):
+                self.ui.toast.emit(hint)
         for w in windows:
             if self._waiting.pop(w["instance"], None):
                 self._open(w)
@@ -206,6 +225,32 @@ class CastController(QObject):
     def showFirst(self):
         if self._windows:
             self.show(self._windows[0]["instance"])
+
+    def update_audio(self, mode):
+        if mode != "both" and self._adb_both:
+            self._adb_both = False
+            self.changed.emit()
+        if self._adb_both:
+            state = self._current()
+            if not state:
+                return False
+            return self.ui.command(f"audio both adb {state['selection']}")
+        return self.ui.command(f"audio {mode}")
+
+    @Slot(bool)
+    def setAdbBoth(self, enabled):
+        state = self._current()
+        if (self.pending or self.ui.audioMode != "both" or type(state.get("selection")) is not int
+                or state.get("transport") not in ("lan", "usb")):
+            self.ui.toast.emit("设备或投屏状态已改变，请重新选择")
+        elif enabled and not server_available(self.ui.paths):
+            self.ui.toast.emit(AUDIO_STATUS["missing_server"])
+        else:
+            previous = self._adb_both
+            self._adb_both = enabled
+            if self._windows and not self.update_audio("both"):
+                self._adb_both = previous
+        self.changed.emit()
 
     @Slot(bool)
     def setAutoUnlock(self, enabled):
@@ -318,7 +363,8 @@ class CastController(QObject):
             return
         token = secrets.token_hex(8)
         payload = dict(cid=cid, instance=token, selection=state.get("selection"), app=package, game=game,
-                       audio=self.ui.audioMode, quality=self.ui.qualityMode, fps=self.ui.frameRate)
+                       audio=self.ui.audioMode, quality=self.ui.qualityMode, fps=self.ui.frameRate,
+                       adb_both=self._adb_both and self.ui.audioMode == "both")
         if self.ui.command("cast " + json.dumps(payload, separators=(",", ":"))):
             self._waiting[token] = time.monotonic() + 15
             self.changed.emit()

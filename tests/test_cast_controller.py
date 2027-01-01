@@ -194,6 +194,33 @@ class CastWindowTest(unittest.TestCase):
         self.assertFalse(self.cast.pending)
         self.assertFalse(self.cast.busy)
 
+    def test_duplicate_audio_is_opt_in_and_only_valid_for_the_current_selection(self):
+        self.ui.setAudioMode("both")
+        self.command.assert_called_with("audio both")
+        with patch("cast_controller.server_available", return_value=True):
+            self.cast.setAdbBoth(True)
+        request = self.launch()
+        self.assertTrue(request["adb_both"])
+        self.update(dict(windows=[request], adb_audio="receiving"))
+        self.assertIn("正在接收", self.cast.audioHint)
+        messages = []
+        self.ui.toast.connect(messages.append)
+        self.update(dict(windows=[request], adb_audio="missing_device"))
+        self.assertIn("匹配", messages[-1])
+        self.ui.setAudioMode("both")
+        self.command.assert_called_with("audio both adb 1")
+        self.ui.setAudioMode("phone")
+        self.assertFalse(self.cast.adbBoth)
+        self.command.assert_called_with("audio phone")
+        self.ui.setAudioMode("both")
+        with patch("cast_controller.server_available", return_value=True):
+            self.cast.setAdbBoth(True)
+        self.command.assert_called_with("audio both adb 1")
+        self.state.update(selection=2, device_id="bb")
+        self.update(dict(windows=[request], adb_audio="receiving"))
+        self.assertFalse(self.cast.adbBoth or self.cast.audioHint)
+        self.assertFalse(self.launch()["adb_both"])
+
     def test_missing_optional_usb_server_produces_actionable_error_before_launch(self):
         self.state.update(transport="usb", peer="127.0.0.1")
         self.update({})

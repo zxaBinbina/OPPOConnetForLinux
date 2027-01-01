@@ -14,6 +14,8 @@ pub struct Launch {
     #[serde(default, skip_serializing)]
     pub audio: Option<String>,
     #[serde(default, skip_serializing)]
+    pub adb_both: bool,
+    #[serde(default, skip_serializing)]
     pub quality: Option<String>,
     #[serde(default, skip_serializing)]
     pub fps: Option<u32>,
@@ -24,6 +26,7 @@ impl Launch {
         if arg.starts_with('{') {
             let req: Self = serde_json::from_str(arg).ok()?;
             if req.selection != epoch
+                || (req.adb_both && (epoch.is_none() || req.audio.as_deref() != Some("both")))
                 || req.instance.len() != 16
                 || !req.instance.bytes().all(|c| c.is_ascii_hexdigit())
                 || (req.cid == 0) != req.app.is_empty()
@@ -62,6 +65,7 @@ impl Launch {
             instance: format!("{:016x}", rand::random::<u64>()),
             selection: epoch,
             audio: None,
+            adb_both: false,
             quality: None,
             fps: None,
         })
@@ -270,6 +274,10 @@ mod tests {
             "instance":"1234567890abcdef","selection":3,"fps":144});
         let parse = |v: &Value| Launch::parse(&v.to_string(), Some(3));
         let one = parse(&value).unwrap();
+        value["adb_both"] = json!(true);
+        assert!(parse(&value).is_none());
+        value["audio"] = json!("both");
+        assert!(parse(&value).unwrap().adb_both);
         assert!(Launch::parse(&value.to_string(), Some(4)).is_none());
         assert!(Launch::parse("--cid bad org.example.app", None).is_none());
         assert!(!one.compatible([&one].into_iter()));

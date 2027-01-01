@@ -12,6 +12,7 @@ OPanel {
     property string editing: ""
     property string problem: ""
     readonly property var options: backend.cast.options
+    readonly property bool usbBridge: backend.transport === "usb" && backend.peer === "127.0.0.1"
     function resetEdit() {
         editing = ""
         problem = ""
@@ -103,10 +104,25 @@ OPanel {
                     onClicked: backend.cast.setAutoUnlock(checked)
                 }
             }
+            RowLayout {
+                width: parent.width
+                visible: !panel.usbBridge && backend.audioMode === "both"
+                OText { Layout.fillWidth: true; text: "双端兼容模式（仅本次连接）" }
+                OSwitch {
+                    objectName: "castAdbBoth"
+                    enabled: backend.connected && !backend.cast.pending
+                    checked: backend.cast.adbBoth
+                    onClicked: backend.cast.setAdbBoth(checked)
+                }
+            }
             OText {
                 width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.3
                 font.pixelSize: 12; color: Theme.muted
-                text: "实际帧率和音频输出取决于手机支持情况。部分机型选择双端播放后仅电脑有声音。"
+                text: backend.cast.audioHint || (panel.usbBridge
+                    ? "USB 投屏使用已授权的调试服务。画质和帧率在下次启动投屏时生效。"
+                    : backend.audioMode === "both"
+                    ? "若只有电脑有声音，可以启用兼容模式。它通过本机已配对的 ADB 连接临时运行 scrcpy 服务，接收手机允许采集的播放音频。"
+                    : "实际帧率和音频输出取决于手机支持情况。")
             }
         }
         Column {

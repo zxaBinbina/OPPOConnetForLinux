@@ -17,6 +17,7 @@ mod seamless;
 mod ble_adv;
 mod cast;
 mod cast_apps;
+mod cast_audio;
 mod cast_unlock;
 mod cast_webrtc;
 mod expand_cast;
@@ -836,6 +837,7 @@ async fn serve_datatrans(
             let mut usb_casts: std::collections::HashMap<u32, usb_cast::UsbCastSession> =
                 std::collections::HashMap::new();
             let mut expand_session: Option<expand_cast::ExpandCastSession> = None;
+            let mut audio_route = cast_audio::Route::default();
             let mut phone_display = cast_unlock::DisplayState::default();
             let mut clip_watcher_started = false;
             let mut reassembler = oaf::TlReassembler::default();
@@ -870,9 +872,9 @@ async fn serve_datatrans(
                     }
                     _ = account_tick.tick() => {
                         oshare_router.expire_requests();
-                        if usb_casts.values().any(|s| s.finished()) {
+                        if audio_route.changed() || usb_casts.values().any(|s| s.finished()) {
                             usb_casts.retain(|_, s| !s.finished());
-                            write_screen_state(&cast_servers, &usb_casts, &expand_session);
+                            write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                         }
                         if connection.is_some() {
                             let selected = peers.selected(&oshare_router.peer_device_id);
@@ -988,7 +990,7 @@ async fn serve_datatrans(
                                             }
                                         }
                                     }
-                                    write_screen_state(&cast_servers, &usb_casts, &expand_session);
+                                    write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                                 } else if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
                                     let epoch = peers.selected(&oshare_router.peer_device_id);
                                     let Some(launch) = cast_apps::Launch::parse(arg, epoch) else {
@@ -1001,7 +1003,6 @@ async fn serve_datatrans(
                                     }
                                     let client_id_u32 = launch.cid;
                                     let component = launch.app.clone();
-                                    if let Some(audio) = &launch.audio { cast_webrtc::set_audio_output_mode(audio); }
                                     if let Some(quality) = &launch.quality { cast_webrtc::set_image_quality(quality); }
                                     if let Some(fps) = launch.fps { let _ = cast_webrtc::set_frame_rate(fps); }
                                     let client_id = client_id_u32 as i32;
@@ -1014,8 +1015,10 @@ async fn serve_datatrans(
                                         match usb_cast::start_usb_cast(launch, link.serial.clone()) {
                                             Ok(sess) => {
                                                 info!("  *** USB cast started via scrcpy-server -> {} ***", cast_webrtc::video_stream_sock(client_id_u32));
+                                                audio_route.configure(sess.launch.audio.as_deref().unwrap_or("pc"),
+                                                    sess.launch.adb_both, Some(link), peer.ip());
                                                 usb_casts.insert(client_id_u32, sess);
-                                                write_screen_state(&cast_servers, &usb_casts, &expand_session);
+                                                write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                                             }
                                             Err(e) => warn!("Failed to start USB scrcpy-server cast: {e}"),
                                         }
@@ -1028,6 +1031,8 @@ async fn serve_datatrans(
                                                         warn!("USB reverse mapping failed: {error}"); continue;
                                                     }
                                                 }
+                                            audio_route.configure(srv.launch.audio.as_deref().unwrap_or("pc"),
+                                                srv.launch.adb_both, oshare_router.usb.as_deref(), peer.ip());
                                             let pc_id = paths::device_id_bytes();
                                             let now_ms = std::time::SystemTime::now()
                                                 .duration_since(std::time::UNIX_EPOCH)
@@ -1070,7 +1075,7 @@ async fn serve_datatrans(
                                                 }
                                             }
                                             cast_servers.insert(client_id_u32, srv);
-                                            write_screen_state(&cast_servers, &usb_casts, &expand_session);
+                                            write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                                         }
                                         Err(e) => warn!("Failed to start OdmfSignalingServer: {e}"),
                                     }
@@ -1200,7 +1205,7 @@ async fn serve_datatrans(
                                                         expand_cast::EXPAND_CAST_PORT
                                                     );
                                                     expand_session = Some(sess);
-                                                    write_screen_state(&cast_servers, &usb_casts, &expand_session);
+                                                    write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                                                 }
                                                 Err(e) => {
                                                     warn!("Failed to start ExpandCast: {e}");
@@ -1253,7 +1258,7 @@ async fn serve_datatrans(
                                                     }
                                                 }
                                             }
-                                            write_screen_state(&cast_servers, &usb_casts, &expand_session);
+                                            write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                                         } else {
                                             info!("No active ExpandCast session");
                                         }
@@ -1267,12 +1272,13 @@ async fn serve_datatrans(
                                 }
                             }
                             "audio" => {
-                                cast_webrtc::set_audio_output_mode(arg);
-                                let mode = match arg {
-                                    "phone" => "phone_audio_output",
-                                    "both" => "both_audio_output",
-                                    _ => "pc_audio_output",
-                                };
+                                if usb_casts.is_empty() && cast_servers.is_empty() { continue; }
+                                let epoch = peers.selected(&oshare_router.peer_device_id);
+                                let Some((output, duplicate)) = cast_audio::request(arg, epoch) else { continue; };
+                                audio_route.configure(output, duplicate, oshare_router.usb.as_deref(), peer.ip());
+                                write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
+                                if cast_servers.is_empty() { continue; }
+                                let mode = cast_webrtc::current_audio_output_path();
                                 if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
                                     let pc_id = paths::device_id_bytes();
                                     let now_ms = std::time::SystemTime::now()
@@ -2577,7 +2583,7 @@ async fn serve_datatrans(
                                                                                         srv.stop();
                                                                                     }
                                                                                 }
-                                                                                write_screen_state(&cast_servers, &usb_casts, &expand_session);
+                                                                                write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                                                                             } else if msg.payload_text().contains("SyncLockStatus") {
                                                                                 let text = msg.payload_text();
                                                                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -3417,6 +3423,7 @@ fn write_screen_state(
     cast_servers: &std::collections::HashMap<u32, cast::OdmfSignalingServer>,
     usb_casts: &std::collections::HashMap<u32, usb_cast::UsbCastSession>,
     expand_session: &Option<expand_cast::ExpandCastSession>,
+    audio_route: &mut cast_audio::Route,
 ) {
     let mut cast_cids: Vec<u32> = cast_servers.keys().copied().collect();
     for cid in usb_casts.keys() {
@@ -3427,6 +3434,7 @@ fn write_screen_state(
     cast_cids.sort_unstable();
     let payload = serde_json::json!({
         "cast_active": !cast_cids.is_empty(),
+        "adb_audio": audio_route.status(!cast_cids.is_empty()),
         "cast_cids": cast_cids,
         "windows": cast_servers.values().map(|s| &s.launch)
             .chain(usb_casts.values().map(|s| &s.launch)).collect::<Vec<_>>(),

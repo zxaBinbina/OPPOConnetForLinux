@@ -76,6 +76,8 @@ Item {
                 wrapMode: Text.Wrap; lineHeight: 1.45; color: Theme.muted
                 font.pixelSize: pane.sharing ? 12 : 14
                 text: pane.sharing ? "可将电脑屏幕镜像到手机，或将手机用作副屏。"
+                    : backend.transport === "usb" && backend.peer === "127.0.0.1" ?
+                        "通过已授权的 USB 调试在手机临时运行 scrcpy 服务，接收画面和所选音频。"
                     : pane.gaming ? "使用手机的电竞投屏模式。请在手机上打开支持的游戏并确认投屏。"
                     : "在电脑上操作 " + backend.deviceName + " 的屏幕"
             }
@@ -147,8 +149,11 @@ Item {
                 Layout.fillWidth: true; spacing: 8
                 OText {
                     Layout.fillWidth: true; font.weight: Font.Medium
-                    text: backend.cast.pending ? "正在建立投屏窗口…" : backend.cast.windows.length ?
-                        "投屏窗口 " + backend.cast.windows.length : pane.gaming ? "电竞模式" : "其他可投屏应用"
+                    text: backend.cast.audioHint || (backend.cast.pending ? "正在建立投屏窗口…" : backend.cast.windows.length ?
+                        "投屏窗口 " + backend.cast.windows.length : pane.gaming ? "电竞模式" : "其他可投屏应用")
+                    ToolTip.visible: audioHover.hovered && backend.cast.audioHint.length > 0
+                    ToolTip.text: backend.cast.audioHint
+                    HoverHandler { id: audioHover }
                 }
                 OText {
                     visible: !backend.cast.windows.length

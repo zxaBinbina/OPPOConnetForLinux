@@ -1425,7 +1425,7 @@ class NativeController(QObject):
             return
         self.update(self.screenChanged, audioMode=mode)
         if self.data["connected"]:
-            self.command(f"audio {mode}")
+            self._cast.update_audio(mode)
 
     @Slot(str)
     def setQualityMode(self, mode):
