@@ -21,6 +21,7 @@ mod cast_audio;
 mod cast_unlock;
 mod cast_webrtc;
 mod expand_cast;
+mod key_mouse;
 mod remote_media;
 mod discovery;
 mod usb_cast;
@@ -839,6 +840,7 @@ async fn serve_datatrans(
             let mut expand_session: Option<expand_cast::ExpandCastSession> = None;
             let mut audio_route = cast_audio::Route::default();
             let mut phone_display = cast_unlock::DisplayState::default();
+            let mut keyboard: Option<key_mouse::Session> = None;
             let mut clip_watcher_started = false;
             let mut reassembler = oaf::TlReassembler::default();
             let mut rx_buf = Vec::with_capacity(65536);
@@ -879,6 +881,7 @@ async fn serve_datatrans(
                         if connection.is_some() {
                             let selected = peers.selected(&oshare_router.peer_device_id);
                             if selected != foreground {
+                                if selected.is_none() { keyboard = None; }
                                 foreground = selected;
                                 pending_oshare_raw.clear();
                                 if selected.is_some() { notif_mgr.dump_state().await; }
@@ -921,7 +924,8 @@ async fn serve_datatrans(
                                 }
                             }
                             "select" => {
-                                if cast_servers.is_empty() && usb_casts.is_empty() && expand_session.is_none() {
+                                if cast_servers.is_empty() && usb_casts.is_empty() && expand_session.is_none()
+                                    && !keyboard.as_ref().is_some_and(|s| s.running()) {
                                     peers.select(arg);
                                 } else {
                                     warn!("Stop casting or screen extension before changing device");
@@ -945,6 +949,28 @@ async fn serve_datatrans(
                                 }
                                 let _ = stream.shutdown().await;
                                 break;
+                            }
+                            "kms" => {
+                                if !cast_servers.is_empty() || !usb_casts.is_empty() || expand_session.is_some()
+                                    || keyboard.as_ref().is_some_and(|s| s.running()) { continue; }
+                                let (Some(cipher), Some(peer_id), Ok(local)) =
+                                    (app_cipher.as_mut(), peer_dev_id, stream.local_addr()) else { continue; };
+                                let target = key_mouse::Target {
+                                    selection: peers.selected(&oshare_router.peer_device_id),
+                                    peer: peer_id, local_ip: local.ip(), phone_ip: peer.ip(),
+                                    name: &friendly_name, usb: oshare_router.usb.as_deref(),
+                                    interactive: phone_display.interactive(),
+                                };
+                                match key_mouse::Session::start(arg, target).await {
+                                    Ok((session, offer)) => {
+                                        let Ok(enc) = cipher.encrypt_frame(&offer.encode()) else { continue; };
+                                        if stream.write_all(&oaf::frame_tl_data(oaf::session_id::DATABUS_8, &enc)).await.is_err() {
+                                            return;
+                                        }
+                                        keyboard = Some(session);
+                                    }
+                                    Err(_) => warn!("Keyboard sharing request was unavailable or stale"),
+                                }
                             }
                             "cast" => {
                                 if arg == "stop" || arg.starts_with("stop ") {
@@ -996,7 +1022,7 @@ async fn serve_datatrans(
                                     let Some(launch) = cast_apps::Launch::parse(arg, epoch) else {
                                         warn!("Invalid or stale cast request"); continue;
                                     };
-                                    if expand_session.is_some() || !launch.compatible(
+                                    if expand_session.is_some() || keyboard.as_ref().is_some_and(|s| s.running()) || !launch.compatible(
                                         cast_servers.values().map(|s| &s.launch).chain(usb_casts.values().map(|s| &s.launch))
                                     ) {
                                         warn!("Requested cast conflicts with an existing session"); continue;
@@ -1088,7 +1114,7 @@ async fn serve_datatrans(
                                 let sub = toks.next().unwrap_or("status");
                                 match sub {
                                     "start" => {
-                                        if !cast_servers.is_empty() || !usb_casts.is_empty() {
+                                        if !cast_servers.is_empty() || !usb_casts.is_empty() || keyboard.as_ref().is_some_and(|s| s.running()) {
                                             warn!("End phone casts before starting desktop sharing"); continue;
                                         }
                                         let mode = toks
@@ -1135,6 +1161,7 @@ async fn serve_datatrans(
                                                             "Oplus_PcConnect",
                                                             "Oplus_Cast",
                                                             "Oplus_ExpandCast",
+                                                            "Oplus_KeyMouseLink",
                                                             "Oplus_HeySynergy_PCConnect_Relay",
                                                             "Oplus_HeySynergy_ApplicationRelay_00",
                                                             "MaterialFlowTopic",
@@ -2194,6 +2221,10 @@ async fn serve_datatrans(
                                                                                 pt.len()
                                                                             );
                                                                             let payload_str = msg.payload_text();
+                                                                            if let Some(on) = key_mouse::screen(&payload_str,&oshare_router.peer_device_id) {
+                                                                                phone_display.update(Some(on), None);
+                                                                                if let Some(s) = &keyboard { s.display(phone_display.interactive()); }
+                                                                            }
                                                                             cast_apps::receive(&peers, &oshare_router.peer_device_id, &payload_str,
                                                                                 oshare_router.usb.as_deref()).await;
                                                                             if let Some(tx) = DATABUS_RX_TX.get().filter(|_| peers.selected(&oshare_router.peer_device_id).is_some()) {
@@ -2234,6 +2265,7 @@ async fn serve_datatrans(
                                                                                                 let screen_on = ds_val.get("device_screen_status").and_then(|x| x.as_bool());
                                                                                                 let locked = ds_val.get("device_screen_locked_status").and_then(|x| x.as_bool());
                                                                                                 phone_display.update(screen_on, locked);
+                                                                                                if let Some(s) = &keyboard { s.display(phone_display.interactive()); }
                                                                                                 if let Some(bat) = ds_val.get("batteryInfo") {
                                                                                                     let level = bat.get("batteryLevel").and_then(|x| x.as_i64()).unwrap_or(0);
                                                                                                     let charging = bat.get("batteryCharging").and_then(|x| x.as_i64()).unwrap_or(0);
@@ -2293,6 +2325,7 @@ async fn serve_datatrans(
                                                                                         "Oplus_PcConnect",
                                                                                         "Oplus_Cast",
                                                                                         "Oplus_ExpandCast",
+                                                                                        "Oplus_KeyMouseLink",
                                                                                         "Oplus_HeySynergy_PCConnect_Relay",
                                                                                         "Oplus_HeySynergy_ApplicationRelay_00",
                                                                                         "MaterialFlowTopic",
@@ -2330,6 +2363,7 @@ async fn serve_datatrans(
                                                                                         "Oplus_PcConnect",
                                                                                         "Oplus_Cast",
                                                                                         "Oplus_ExpandCast",
+                                                                                        "Oplus_KeyMouseLink",
                                                                                         "Oplus_HeySynergy_PCConnect_Relay",
                                                                                         "Oplus_HeySynergy_ApplicationRelay_00",
                                                                                         "MaterialFlowTopic",
@@ -2592,6 +2626,7 @@ async fn serve_datatrans(
                                                                                             if let Some(val_str) = p.get("value").and_then(|x| x.as_str()) {
                                                                                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(val_str) {
                                                                                                     phone_display.sync_lock(&val);
+                                                                                                    if let Some(s) = &keyboard { s.display(phone_display.interactive()); }
                                                                                                 }
                                                                                             }
                                                                                         }

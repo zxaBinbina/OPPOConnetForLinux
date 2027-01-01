@@ -109,8 +109,11 @@ impl DisplayState {
     pub fn update(&mut self, on: Option<bool>, locked: Option<bool>) {
         if let Some(value) = on {
             self.on = Some(value);
+            if !value {
+                self.locked = None;
+            }
         }
-        if let Some(value) = locked {
+        if let Some(value) = locked.filter(|v| *v || on != Some(false)) {
             self.locked = Some(value);
         }
     }
@@ -125,6 +128,10 @@ impl DisplayState {
     }
 
     pub fn can_turn_off(&self) -> bool {
+        self.interactive()
+    }
+
+    pub fn interactive(&self) -> bool {
         self.on == Some(true) && self.locked == Some(false) && !self.covered
     }
 }
@@ -142,6 +149,11 @@ mod tests {
         assert!(!state.can_turn_off());
         state.sync_lock(&serde_json::json!({"Lock_Status":"0"}));
         assert!(state.can_turn_off());
+        state.update(Some(false), Some(false));
+        state.update(Some(true), None);
+        assert!(!state.interactive());
+        state.update(None, Some(false));
+        assert!(state.interactive());
         state.sync_lock(&serde_json::json!({"Lock_Cover":"1"}));
         state.update(Some(true), Some(false));
         assert!(!state.can_turn_off());

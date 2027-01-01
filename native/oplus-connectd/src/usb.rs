@@ -248,6 +248,16 @@ impl Link {
         Ok(port)
     }
 
+    /// A transient service must not keep its reverse port open for the
+    /// lifetime of the phone connection. Dropping this link only releases
+    /// the new mapping, never the parent route.
+    pub(crate) async fn temporary_reverse(&self, port: u16) -> Result<Self> {
+        ensure!(self.loopback() && self.owner.get().is_some(), "unbound USB service");
+        let transient = Self::new(self.lease.program.clone(), self.serial.clone());
+        transient.reverse(port).await?;
+        Ok(transient)
+    }
+
     pub async fn reverse(&self, port: u16) -> Result<()> {
         if !self.loopback() {
             return Ok(());

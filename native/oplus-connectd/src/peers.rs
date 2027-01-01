@@ -111,7 +111,8 @@ impl Peers {
         state
             .devices
             .push(json!({"device_id":id, "peer":peer.to_string(),
-            "transport":if usb {"usb"} else {"lan"}, "file_ready":false, "management_ready":false}));
+            "transport":if usb {"usb"} else {"lan"}, "file_ready":false, "management_ready":false,
+            "key_mouse_api":1}));
         self.publish(&mut state, first);
         Some(Connection {
             peers: self.clone(),
