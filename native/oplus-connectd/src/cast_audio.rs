@@ -203,13 +203,19 @@ async fn play(
     let mut output = child.stdin.take().context("No audio sink")?;
     let mut buf = [0u8; 4096];
     let mut started = false;
+    let mut accepted = 0usize;
     loop {
         let n = tokio::select! {
             _ = child.wait() => anyhow::bail!("Local audio sink exited"),
             n = timeout(Duration::from_secs(8), socket.read(&mut buf)) => n??,
         };
         ensure!(n > 0, "Audio stream closed");
-        timeout(Duration::from_secs(2), output.write_all(&buf[..n])).await??;
+        // On the first launch GStreamer may be building its plugin registry,
+        // especially with an empty XDG cache. Do not mistake the initial pipe
+        // fill for a stalled audio device. Keep the short steady-state limit.
+        let write_budget = if accepted < 128 * 1024 { 8 } else { 2 };
+        timeout(Duration::from_secs(write_budget), output.write_all(&buf[..n])).await??;
+        accepted += n;
         if !started {
             status.send_replace("receiving");
             started = true;
@@ -281,7 +287,7 @@ mod tests {
             reader.changed().await.unwrap();
             assert_eq!(*reader.borrow(), "receiving");
         };
-        timeout(Duration::from_secs(4), async {
+        timeout(Duration::from_secs(12), async {
             tokio::select! {
                 _ = test => (),
                 result = pump => panic!("audio pipeline exited early: {result:?}"),

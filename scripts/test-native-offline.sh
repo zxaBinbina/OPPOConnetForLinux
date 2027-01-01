@@ -13,6 +13,9 @@ unset DISPLAY WAYLAND_DISPLAY
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$test_dir/no-session-bus"
 export PULSE_SERVER="unix:/dev/null" PIPEWIRE_REMOTE="oppo-invalid-test-remote"
 export QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software
+# A clean XDG cache makes every concurrent media fixture race the first
+# registry scan. Initialize the same real registry once before timing streams.
+gst-inspect-1.0 fakesink >/dev/null
 export CARGO_TARGET_DIR="$project_dir/work/native-target"
 native_sysroot="$project_dir/work/native-sysroot"
 if [[ -d "$native_sysroot/usr/lib64/pkgconfig" ]]; then
