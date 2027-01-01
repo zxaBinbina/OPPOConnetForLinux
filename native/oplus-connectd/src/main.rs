@@ -839,7 +839,7 @@ async fn serve_datatrans(
                 tokio::sync::mpsc::unbounded_channel::<clipboard::Change>();
             let (notif_out_tx, mut notif_out_rx) =
                 tokio::sync::mpsc::unbounded_channel::<notifications::OutboundNotifMsg>();
-            let notif_mgr = notifications::NotificationManager::new(notif_out_tx).await;
+            let mut notif_mgr = notifications::NotificationManager::new(peers.clone(), clip_bridge.clone(), notif_out_tx);
             let mut cast_servers: std::collections::HashMap<u32, cast::OdmfSignalingServer> =
                 std::collections::HashMap::new();
             let mut usb_casts: std::collections::HashMap<u32, usb_cast::UsbCastSession> =
@@ -919,11 +919,12 @@ async fn serve_datatrans(
                         }
                         if connection.is_some() {
                             let selected = peers.selected(&oshare_router.peer_device_id);
+                            notif_mgr.sync(&oshare_router.peer_device_id,
+                                cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game));
                             if selected != foreground {
                                 if selected.is_none() { keyboard = None; }
                                 foreground = selected;
                                 pending_oshare_raw.clear();
-                                if selected.is_some() { notif_mgr.dump_state().await; }
                             }
                         }
                         if oob_account_binding.as_ref().is_some_and(|session| account::read_session().as_ref() != Some(session)) {
@@ -1083,6 +1084,7 @@ async fn serve_datatrans(
                                                 info!("  *** USB cast started via scrcpy-server -> {} ***", cast_webrtc::video_stream_sock(client_id_u32));
                                                 audio_route.configure(sess.launch.audio.as_deref().unwrap_or("pc"),
                                                     sess.launch.adb_both, Some(link), peer.ip());
+                                                if sess.launch.game { notif_mgr.sync(&oshare_router.peer_device_id, true); }
                                                 usb_casts.insert(client_id_u32, sess);
                                                 write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                                             }
@@ -1140,6 +1142,7 @@ async fn serve_datatrans(
                                                     info!("  <- TX Oplus_Cast `{lbl}` (cid={client_id}, port={}, {}B)", srv.port, frame.len());
                                                 }
                                             }
+                                            if srv.launch.game { notif_mgr.sync(&oshare_router.peer_device_id, true); }
                                             cast_servers.insert(client_id_u32, srv);
                                             write_screen_state(&cast_servers, &usb_casts, &expand_session, &mut audio_route);
                                         }
@@ -1405,39 +1408,10 @@ async fn serve_datatrans(
                                     }
                                 }
                             }
-                            "notifs" => {
-                                let list = notif_mgr.list_active().await;
-                                if list.is_empty() {
-                                    info!("No active synced notifications.");
-                                } else {
-                                    info!("Active synced notifications ({}):", list.len());
-                                    for n in list {
-                                        let preview: String = n.body.lines().next().unwrap_or("").chars().take(80).collect();
-                                        info!("  [id={}] {} | {}: {}", n.dbus_id, n.app_label, n.title, preview);
-                                    }
-                                }
-                            }
-                            "dismiss" => {
-                                if arg.is_empty() || arg == "all" {
-                                    notif_mgr.dismiss_cli(None).await;
-                                } else if let Ok(id) = arg.parse::<u32>() {
-                                    notif_mgr.dismiss_cli(Some(id)).await;
-                                    notif_mgr.dump_state().await;
-                                } else {
-                                    warn!("Usage: dismiss <id|all>");
-                                }
-                            }
-                            "reply" => {
-                                let mut rp = arg.splitn(2, ' ');
-                                if let (Some(id_s), Some(text)) = (rp.next(), rp.next()) {
-                                    if let Ok(id) = id_s.parse::<u32>() {
-                                        notif_mgr.reply_cli(id, text.trim()).await;
-                                    } else {
-                                        warn!("Usage: reply <id> <message>");
-                                    }
-                                } else {
-                                    warn!("Usage: reply <id> <message>");
-                                }
+                            "notifs" | "notice" | "dismiss" | "reply" => {
+                                notif_mgr.sync(&oshare_router.peer_device_id,
+                                    cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game));
+                                notif_mgr.command(verb, arg);
                             }
                             "root" | "ls" | "recent" => {
                                 if !oshare_router.management_ready() { continue; }
@@ -1708,7 +1682,9 @@ async fn serve_datatrans(
                         }
                     }
                     Some(out_notif) = notif_out_rx.recv() => {
-                        if connection.is_none() || peers.selected(&oshare_router.peer_device_id).is_none() { continue; }
+                        if connection.is_none() || peers.selected(&oshare_router.peer_device_id) != Some(out_notif.selection)
+                            || cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game)
+                            || !databus::DataBusMsg::read_sync_switches().1 { continue; }
                         if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
                             let now_ms = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -1724,7 +1700,7 @@ async fn serve_datatrans(
                             );
                             if let Ok(enc) = cipher.encrypt_frame(&dbs_msg.encode()) {
                                 let frame = oaf::frame_tl_data(oaf::session_id::DATABUS_8, &enc);
-                                info!("  <- TX {} ({}B)", out_notif.label, frame.len());
+                                info!("  <- TX {} ({}B)", out_notif.key, frame.len());
                                 let _ = stream.write_all(&frame).await;
                             }
                         }
@@ -2138,7 +2114,8 @@ async fn serve_datatrans(
                                                                             }
                                                                             cast_apps::receive(&peers, &oshare_router.peer_device_id, &payload_str,
                                                                                 oshare_router.usb.as_deref()).await;
-                                                                            if let Some(tx) = DATABUS_RX_TX.get().filter(|_| !drag && peers.selected(&oshare_router.peer_device_id).is_some()) {
+                                                                            if let Some(tx) = DATABUS_RX_TX.get().filter(|_| !drag && !notifications::private_topic(&payload_str)
+                                                                                && peers.selected(&oshare_router.peer_device_id).is_some()) {
                                                                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload_str) {
                                                                                     let topic = v
                                                                                         .get("dbs_msg_topic")
@@ -2369,6 +2346,12 @@ async fn serve_datatrans(
                                                                                 info!("  Wayland clipboard watcher started (bidirectional sync active)");
                                                                             } else if peers.selected(&oshare_router.peer_device_id).is_none() {
                                                                                 // Continue service negotiation on background phones without desktop side effects.
+                                                                            } else if let Some(ev) = notifications::parse_notification_event(&payload_str) {
+                                                                                if Some(msg.local_src) == peer_dev_id {
+                                                                                    notif_mgr.sync(&oshare_router.peer_device_id,
+                                                                                        cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game));
+                                                                                    notif_mgr.event(ev);
+                                                                                }
                                                                             } else if msg.payload_text().contains("vdc_phone_init") {
                                                                                 let pc_id = paths::device_id_bytes();
                                                                                 let now_ms = std::time::SystemTime::now()
@@ -2469,8 +2452,6 @@ async fn serve_datatrans(
                                                                                     databus::PhoneClipboard::Text(t) => clip_bridge.set_text_from_phone(&t).await,
                                                                                     databus::PhoneClipboard::Image(png) => clip_bridge.set_image_from_phone(&png).await,
                                                                                 }
-                                                                            } else if let Some(ev) = notifications::parse_notification_event(&msg.payload_text()) {
-                                                                                notif_mgr.handle_event(ev).await;
                                                                             } else if msg.payload_text().contains("MaterialFlow") {
                                                                                 let (clip_on, _, file_on) = databus::DataBusMsg::read_sync_switches();
                                                                                 if material_flow::new_file(&msg.payload_text(), file_on) {

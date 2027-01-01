@@ -140,6 +140,30 @@ impl ClipboardBridge {
         Self::default()
     }
 
+    /// An explicit local action. Keep the code out of argv, logs and the
+    /// outgoing sync queue, including when clipboard sharing is disabled.
+    pub async fn copy_code(&self, code: &str) -> bool {
+        let Some(_guard) = local_guard() else { return false; };
+        let mut cmd = if is_wayland() {
+            let mut cmd = Command::new("wl-copy");
+            cmd.args(["--sensitive", "--type", "text/plain;charset=utf-8"]);
+            cmd
+        } else {
+            let mut cmd = Command::new("xclip");
+            cmd.args(["-selection", "clipboard", "-i", "-loops", "1"]);
+            cmd
+        };
+        let mut last = self.last_text.write().await;
+        let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+            .kill_on_drop(true).spawn() else {return false;};
+        let Some(mut input) = child.stdin.take() else {return false;};
+        if input.write_all(code.as_bytes()).await.is_err() {return false;}
+        drop(input);
+        if !child.wait().await.is_ok_and(|status| status.success()) {return false;}
+        *last = code.to_owned();
+        true
+    }
+
     /// Write text received from the phone into the Linux clipboard without echo-looping.
     pub async fn set_text_from_phone(&self, text: &str) {
         let Some(_guard) = local_guard() else { return; };
@@ -219,6 +243,9 @@ impl ClipboardBridge {
                 let Some(types) = list_wayland_clipboard_types().await else {
                     continue;
                 };
+                if types.lines().any(|t| t.trim().eq_ignore_ascii_case("x-kde-passwordManagerHint")) {
+                    continue;
+                }
 
                 // On each selection, seed from the current clipboard without sending it.
                 // The previous phone may be the source of that content.
