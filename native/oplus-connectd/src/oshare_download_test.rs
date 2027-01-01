@@ -135,10 +135,11 @@ async fn single_verified() -> Result<()> {
         .to_text()?
         .starts_with("ack:0:versionNegotiation?"));
     let msg = ws.next().await.unwrap()?.into_text()?;
-    let ("action", seq, "downloadRequest", _) = parse_ws_command(&msg).unwrap() else {
+    let ("action", seq, "downloadRequest", request_data) = parse_ws_command(&msg).unwrap() else {
         panic!()
     };
-    let file = json!({"fileId":"one","fileName":"测试.txt","fileSize":4});
+    let file_id = file_identifier(&serde_json::from_str::<Value>(request_data)?["files"][0]);
+    let file = json!({"fileId":file_id,"name":"测试.txt","size":4,"isFolder":false});
     ws.send(Message::Text(format!(
         "action:8:sendRequest?{}",
         json!({"taskId":"other","file":[file]})
@@ -146,13 +147,29 @@ async fn single_verified() -> Result<()> {
     .await?;
     ws.send(Message::Text(format!(
         "ack:{seq}:downloadRequest?{}",
-        json!({"taskId":id,"file":[file]})
+        json!({"taskId":id,"isMessageSend":"true","messageId":"testMessage"})
     )))
     .await?;
-    let mut http = accept.accept(listener.accept().await?.0).await?;
+    let mut metadata = accept.accept(listener.accept().await?.0).await?;
     let mut data = [0; 2048];
+    let n = metadata.read(&mut data).await?;
+    assert!(data[..n]
+        .starts_with(format!("GET /bigmessage?taskId={id}&messageId=testMessage ").as_bytes()));
+    let body = json!({"taskId":id,"file":[file]}).to_string();
+    metadata
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let mut http = accept.accept(listener.accept().await?.0).await?;
     let n = http.read(&mut data).await?;
-    assert!(data[..n].starts_with(format!("GET /download?taskId={id}&fileId=one ").as_bytes()));
+    assert!(
+        data[..n].starts_with(format!("GET /download?taskId={id}&fileId={file_id} ").as_bytes())
+    );
     http.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nnd_zip: false\r\n\r\ntest")
         .await?;
     let status = ws.next().await.unwrap()?.into_text()?;
@@ -167,15 +184,16 @@ async fn single_verified() -> Result<()> {
 fn single_file_confirmation_rejects_other_names_folders_and_manifests() {
     use serde_json::json;
     let file = json!({"fileId":"one","fileName":"a.txt"});
-    assert!(single_file_matches(&json!({"file":[file]}), "a.txt"));
+    assert!(single_file_matches(&json!({"file":[file]}), "a.txt", "one"));
     for bad in [
         json!({"file":[file,file]}),
-        json!({"file":[{"fileName":"a.txt","isFolder":true}]}),
-        json!({"file":[{"fileName":"other.txt"}]}),
+        json!({"file":[{"fileId":"one","fileName":"a.txt","isFolder":true}]}),
+        json!({"file":[{"fileId":"one","fileName":"other.txt"}]}),
+        json!({"file":[{"fileId":"two","fileName":"a.txt"}]}),
         json!({"file":[file],"isMessageSend":true,"messageId":"more"}),
         json!({"file":[]}),
     ] {
-        assert!(!single_file_matches(&bad, "a.txt"));
+        assert!(!single_file_matches(&bad, "a.txt", "one"));
     }
 }
 

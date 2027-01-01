@@ -122,9 +122,13 @@ impl ServerCertVerifier for OShareCertVerifier {
     }
 }
 
+fn install_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Build a per-peer TLS configuration using the CA and client identity received over OAF.
 pub fn build_mtls_config(info_obj: &OShareInitInfo) -> Result<Arc<ClientConfig>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_tls_provider();
 
     let mut cert_reader = BufReader::new(info_obj.client_cert.as_bytes());
     let client_certs: Vec<CertificateDer<'static>> =
@@ -150,7 +154,7 @@ pub fn build_mtls_config(info_obj: &OShareInitInfo) -> Result<Arc<ClientConfig>>
 /// Build a `rustls::ServerConfig` for our local PC -> Phone OShare mTLS server,
 /// reusing the phone-signed `client.pem` + `client.key` (`CN=localhost`, issued by `OShareCa`).
 pub fn build_mtls_server_config(info_obj: &OShareInitInfo) -> Result<Arc<ServerConfig>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    install_tls_provider();
 
     let mut cert_reader = BufReader::new(info_obj.client_cert.as_bytes());
     let certs: Vec<CertificateDer<'static>> =
@@ -902,15 +906,42 @@ fn manifest_files(data: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
         .and_then(|v| v.as_array())
 }
 
-fn single_file_matches(data: &serde_json::Value, name: &str) -> bool {
-    // Single-file replies fit in one message. Never follow a second
-    // manifest or turn this confirmation into a folder transfer.
+fn single_file_matches(data: &serde_json::Value, name: &str, expected_id: &str) -> bool {
+    // Never follow nested manifests or expand a confirmation into a folder.
     if let Some(big) = data.get("isMessageSend") {
         if big != false && big != "false" { return false; }
     }
     let Some([file]) = manifest_files(data).map(Vec::as_slice) else { return false; };
-    file.get("fileName").or_else(|| file.get("name")).and_then(|v| v.as_str()) == Some(name)
+    file_identifier(file) == expected_id
+        && file.get("fileName").or_else(|| file.get("name")).and_then(|v| v.as_str()) == Some(name)
         && !file.get("isFolder").or_else(|| file.get("isfolder")).is_some_and(|v| v != false && v != "false")
+}
+
+async fn verified_manifest(
+    mut data: serde_json::Value,
+    task: &str,
+    name: &str,
+    file_id: &str,
+    tls: Arc<ClientConfig>,
+    peer: &str,
+    port: u16,
+) -> Result<String> {
+    // OShare protocol v3+ uses a separate manifest even for ONE file.
+    // Use the pinned service and the locally assigned task, never a URL
+    // supplied by the peer. Only a single bounded metadata fetch is allowed.
+    if data["isMessageSend"] == "true" || data["isMessageSend"] == true {
+        let message = data["messageId"].as_str().filter(|m| valid_query_id(m))
+            .ok_or_else(|| anyhow!("invalid OShare manifest identifier"))?;
+        let path = format!("/bigmessage?taskId={task}&messageId={message}");
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            https_get_limited(tls, peer, port, &path, 512 * 1024),
+        ).await??;
+        data = serde_json::from_slice(&bytes)?;
+    }
+    anyhow::ensure!(task_identifier(&data) == task, "unexpected OShare manifest task");
+    anyhow::ensure!(single_file_matches(&data, name, file_id), "unexpected OShare file metadata");
+    Ok(data.to_string())
 }
 
 fn download_ticket(book: &Book, frame: &str) -> Option<Ticket> {
@@ -981,6 +1012,7 @@ async fn run_ws_client(
     let mut downloads = tokio::task::JoinSet::new();
     let mut active = HashMap::<String,tokio::task::AbortHandle>::new();
     let mut requested = std::collections::HashSet::new();
+    let mut single_id = None;
     let negotiation_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut negotiated = false;
 
@@ -1007,6 +1039,9 @@ async fn run_ws_client(
                     let id = task_identifier(&value);
                     if let DownloadScope::Single(ticket, _) = scope {
                         if ticket.id() != id || ticket.stopped() { break; }
+                        let file = file_identifier(&value["files"][0]);
+                        if !valid_query_id(&file) || single_id.is_some() { break; }
+                        single_id = Some(file);
                     }
                     if book.find(&id).is_some_and(|t| t.stopped()) { continue; }
                     requested.insert(id);
@@ -1043,13 +1078,11 @@ async fn run_ws_client(
                                         continue;
                                     }
                                     let ours = requested.remove(&id);
-                                    if let DownloadScope::Single(ticket, name) = scope {
+                                    let confirmed = if let DownloadScope::Single(ticket, name) = scope {
                                         if !ours || id != ticket.id() || ticket.stopped() { continue; }
-                                        if !single_file_matches(&value, name) {
-                                            ticket.finish("failed", None);
-                                            break;
-                                        }
-                                    }
+                                        let Some(file_id) = single_id.take() else { break; };
+                                        Some((ticket.clone(), name.to_owned(), file_id))
+                                    } else { None };
                                     if !ours && (kind == "ack" || book.find(&id).is_some()) { continue; }
                                     let (seq, body) = (seq.to_owned(), json_str.to_owned());
                                     let mut ports = vec![ws_port];
@@ -1063,6 +1096,22 @@ async fn run_ws_client(
                                     let send_accept = kind == "action";
                                     let task = id.clone();
                                     let handle = downloads.spawn(async move {
+                                        let body = if let Some((ticket, name, file_id)) = confirmed {
+                                            let manifest = verified_manifest(
+                                                value, &task, &name, &file_id, tls.clone(), &dl_ip, ws_port,
+                                            );
+                                            tokio::select! {
+                                                _ = ticket.terminated() => return task,
+                                                result = manifest => match result {
+                                                    Ok(body) => body,
+                                                    Err(_) => {
+                                                        warn!("OShare single-file manifest unavailable or mismatched");
+                                                        ticket.finish("failed", None);
+                                                        return task;
+                                                    }
+                                                },
+                                            }
+                                        } else { body };
                                         handle_send_request_task(jobs, seq, body, tls, dl_ip, ports, tx, send_accept).await;
                                         task
                                     });

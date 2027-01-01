@@ -27,7 +27,7 @@ fn transfer_tls(verifier: OShareCertVerifier) -> Result<Arc<ClientConfig>> {
 }
 
 async fn from_forward(local_port: u16) -> Result<Arc<ClientConfig>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    super::install_tls_provider();
     let captured = Arc::new(OnceLock::new());
     let reader = transfer_tls(OShareCertVerifier::ReadCertificate(captured.clone()))?;
     let name = ServerName::try_from("localhost")?;
