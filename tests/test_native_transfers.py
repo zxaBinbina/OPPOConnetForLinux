@@ -116,11 +116,11 @@ class QueueTests(unittest.TestCase):
         c._tracked = False
         c._ready_peers.clear()
         c._selection = 7
-        c.data.update(fileReady=False, managementReady=True, multiDevice=True, verifiedDownloadReady=True)
+        c.data.update(fileReady=False, managementReady=True, multiDevice=True, transport="lan", verifiedDownloadReady=True)
         state = dict(device_id="AA", connected=True, transport="lan", selection=7, multi_device=True,
                      file_ready=False, management_ready=True, verified_download_api=1)
         for change in ({"device_id": "BB"}, {"selection": 8}, {"transport": "usb"},
-                       {"management_ready": False}, {"verified_download_api": None}):
+                       {"management_ready": False}, {"verified_download_api": None}, {"verified_download_api": True}):
             self.state.write_text(json.dumps(state | change))
             c.downloadVerified(0, c.fileRevision)
         self.state.write_text(json.dumps(state))
@@ -147,6 +147,62 @@ class QueueTests(unittest.TestCase):
         self.queue.act(job["id"], "verify")
         self.assertEqual(self.command.call_count, 2)
         self.assertFalse(c.fileReady)
+
+    def test_version_two_binds_folder_and_checks_live_link_before_each_confirmation(self):
+        c = self.c
+        state = dict(device_id="AA", connected=True, selection=7, multi_device=True,
+                     file_ready=False, management_ready=True, verified_download_api=2)
+        self.enterContext(patch.object(NativePaths, "backend_available", return_value=True))
+        path = PHONE_ROOT + "/假期"
+        for transport in ("lan", "usb"):
+            current = state | dict(transport=transport)
+            self.state.write_text(json.dumps(current))
+            c.poll()
+            self.assertTrue(c.verifiedFolderReady and c.verifiedDownloadReady)
+            self.assertFalse(c.fileReady or c._tracked)
+            self.command.reset_mock()
+            c.update(c.filesChanged, files=[dict(name="假期", is_dir=True, path=path)])
+            for change in ({"verified_download_api": 1}, {"verified_download_api": 2.0}, {"device_id": "bb"},
+                           {"selection": 8}, {"multi_device": False}, {"file_ready": True}, {"management_ready": False},
+                           {"transport": "lan" if transport == "usb" else "usb"}):
+                self.state.write_text(json.dumps(current | change))
+                c.downloadVerified(0, c.fileRevision)
+            self.state.write_text(json.dumps(current))
+            with self.assertRaises(ValueError):
+                self.queue.add("下载", [path, path + "/foo"], folders={path}, verify_adb=True)
+            for invalid in (PHONE_ROOT, "/storage/emulated/0/Android/data/one", "/private/data", path + "/../bad"):
+                with self.assertRaises(ValueError):
+                    self.queue.add("下载", [invalid], folders={invalid}, verify_adb=True)
+            c.data["fileCategory"] = 1001
+            c.downloadVerified(0, c.fileRevision)
+            c.data["fileCategory"] = 0
+            self.command.assert_not_called()
+            c.downloadVerified(0, c.fileRevision)
+            self.command.assert_called_once()
+            req = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+            self.assertEqual((req["device"], req["path"], req["op"]), ("aa", path, "get"))
+            self.assertIs(req["folder"], True)
+            self.assertIs(req["verify_adb"], True)
+            self.assertTrue(c.transfers[0]["is_dir"])
+            job = self.queue.jobs[0]
+            self.status(job, "failed")
+            self.state.write_text(json.dumps(current | {"verified_download_api": 1}))
+            for action in ("retry", "verify"):
+                with self.assertRaises(ValueError):
+                    self.queue.act(job["id"], action)
+            self.state.write_text(json.dumps(current))
+            self.queue.act(job["id"], "verify")
+            self.assertEqual(self.command.call_count, 2)
+            self.assertIs(json.loads(self.command.call_args.args[0].split(" ", 1)[1])["folder"], True)
+            self.assertNotIn("verify_adb", self.queue.path.read_text())
+            self.status(self.queue.jobs[0], "done")
+        self.state.write_text(json.dumps(state | {"transport": "usb", "verified_download_api": 1}))
+        c.poll()
+        self.assertFalse(c.verifiedFolderReady or c.verifiedDownloadReady)
+        self.state.write_text(json.dumps(state | {"transport": "lan", "verified_download_api": 1}))
+        c.poll()
+        self.assertTrue(c.verifiedDownloadReady)
+        self.assertFalse(c.verifiedFolderReady)
 
     def test_certificate_retry_is_device_bound_explicit_and_not_persisted(self):
         self.c.download(0)

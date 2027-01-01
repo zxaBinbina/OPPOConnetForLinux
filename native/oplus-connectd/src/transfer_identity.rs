@@ -57,9 +57,26 @@ async fn paired_configuration(link: &Link, port: u16) -> Result<Arc<ClientConfig
     timeout(Duration::from_secs(4), from_forward(local)).await?
 }
 
-/// For a single explicitly confirmed download the phone may have started
-/// Netty without starting the preview service. There is no CA fallback here.
-pub(super) async fn paired_wireless(
+/// For a single explicitly confirmed item the phone may have started Netty
+/// without starting the preview service. There is no CA fallback here.
+pub(super) async fn paired_download(
+    peer: &str,
+    port: u16,
+    usb: Option<&Link>,
+) -> Result<(u16, Arc<ClientConfig>)> {
+    if let Some(link) = usb {
+        ensure!(link.ip == peer, "mismatched USB peer");
+        let local = if link.loopback() {
+            link.forward(port).await?
+        } else {
+            port
+        };
+        return Ok((local, paired_configuration(link, port).await?));
+    }
+    Ok((port, paired_wireless(peer, port, None).await?))
+}
+
+async fn paired_wireless(
     peer: &str,
     port: u16,
     selected: Option<&str>,

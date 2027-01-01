@@ -614,10 +614,11 @@ Item {
     readonly property bool verifyDownload: backend.verifiedDownloadReady && !backend.fileReady
     readonly property string downloadLabel: verifyDownload ? "验证并下载" : "保存至电脑"
     readonly property string downloadReason: selected.some(i => pane.directory[i]?.bucket) ? "请进入相册选择要下载的文件"
-        : !verifyDownload ? transferReason : actionReason || (!entry || entry.is_dir ? "请只选择一个文件" : "")
+        : !verifyDownload ? transferReason : actionReason || (!entry ? "请只选择一项"
+        : entry.is_dir && !backend.verifiedFolderReady ? "当前连接只支持验证并下载单个文件" : "")
     function saveSelection() {
         if (downloadReason || trash) return
-        if (verifyDownload) verification.verifyFile(selected[0], entry.name)
+        if (verifyDownload) verification.verifyFile(selected[0], entry.name, entry.is_dir)
         else backend.downloadFiles(selected)
     }
     OMenu {

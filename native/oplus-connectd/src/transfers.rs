@@ -25,6 +25,34 @@ pub struct Request {
     pub verify_adb: bool,
 }
 
+// One confirmation can cover the entire subtree. Match the shared-volume
+// rules of phone_files.storage_path and never accept a volume as the item.
+fn shared_item(path: &str) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    let item = match parts.as_slice() {
+        ["", "storage", "emulated", "0", rest @ ..] => rest,
+        ["", "storage", volume, rest @ ..]
+            if volume.len() == 9
+                && volume.bytes().enumerate().all(|(i, b)| {
+                    if i == 4 {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                }) =>
+        {
+            rest
+        }
+        _ => return false,
+    };
+    !item.is_empty()
+        && !item
+            .iter()
+            .any(|p| matches!(*p, "" | "." | "..") || p.contains('\\'))
+        && !matches!(item, [base, dir, ..] if base.eq_ignore_ascii_case("android")
+            && (dir.eq_ignore_ascii_case("data") || dir.eq_ignore_ascii_case("obb")))
+}
+
 impl Request {
     pub fn validate(&self, peer: &str) -> Result<()> {
         ensure!(
@@ -47,6 +75,10 @@ impl Request {
         ensure!(valid_path(&self.path), "invalid path");
         ensure!(!self.folder || self.op == "get", "invalid folder request");
         ensure!(!self.verify_adb || self.op == "get", "not a download");
+        ensure!(
+            !self.verify_adb || shared_item(&self.path),
+            "invalid download item"
+        );
         match self.op.as_str() {
             "put" if self.target.is_empty() => {}
             "put" | "put_edit" => ensure!(
@@ -272,6 +304,24 @@ impl<W: Write> Write for CountedWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_item_is_a_single_shared_storage_path() {
+        assert!(shared_item("/storage/emulated/0/DCIM/相机"));
+        assert!(shared_item("/storage/2F8B-10a0/下载"));
+        for invalid in [
+            "/storage/emulated/0",
+            "/storage/2F8B-10a0/",
+            "/storage/2F8B-10XX/item",
+            "/storage/emulated/0/Android/DATA/pkg",
+            "/storage/0000-CDEF/Android/Obb",
+            "/storage/emulated/0/a/../b",
+            "/storage/emulated/0/a/./b",
+            "/storage/emulated/0/a//b",
+        ] {
+            assert!(!shared_item(invalid));
+        }
+    }
 
     #[test]
     fn validate_peer_id_and_destination() {

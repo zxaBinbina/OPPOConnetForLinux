@@ -29,22 +29,81 @@ async fn change_download_folder_without_restart() {
         let next = original.with_file_name("文件目录 2");
         crate::paths::write_private(&config, &serde_json::to_string(&next)?)?;
         assert_eq!(download_dir(), next);
-        single_verified().await?;
+        single_verified(false).await?;
         assert!(!original.exists());
         Ok(())
-    }).await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn single_file_without_preview_requires_confirmation_and_closes_after_one_task() {
     isolated(
         "single_file_without_preview_requires_confirmation_and_closes_after_one_task",
-        single_verified(),
+        single_verified(false),
     )
     .await;
 }
 
-async fn single_verified() -> Result<()> {
+#[tokio::test]
+async fn verified_folder_requires_a_matching_top_level_manifest_and_preserves_empty_directories() {
+    isolated(
+        "verified_folder_requires_a_matching_top_level_manifest_and_preserves_empty_directories",
+        single_verified(true),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unmarked_folder_cannot_publish_a_plain_body() {
+    isolated("unmarked_folder_cannot_publish_a_plain_body", async {
+        let info = super::tests::test_identity()?;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let accept = TlsAcceptor::from(build_mtls_server_config(&info)?);
+        let request = Request {
+            id: "1000000000000000093".into(),
+            device: "AA".into(),
+            op: "get".into(),
+            path: "/storage/emulated/0/空文件夹".into(),
+            target: String::new(),
+            folder: true,
+            verify_adb: true,
+        };
+        let ticket = Book::default().register(&request, "AA")?;
+        let server = tokio::spawn(async move {
+            let mut http = accept.accept(listener.accept().await?.0).await?;
+            let mut data = [0; 2048];
+            http.read(&mut data).await?;
+            http.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntest")
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let result = https_download_file(
+            build_mtls_config(&info)?,
+            "127.0.0.1",
+            port,
+            "/download",
+            "空文件夹",
+            false,
+            Some(4),
+            Some((ticket, "one".into())),
+            &download_dir(),
+            None,
+        )
+        .await;
+        server.await??;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("missing verified folder stream"));
+        assert_eq!(fs::read_dir(download_dir())?.count(), 0);
+        Ok(())
+    })
+    .await;
+}
+
+async fn single_verified(folder: bool) -> Result<()> {
     use serde_json::{json, Value};
     let info = super::tests::test_identity()?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -63,7 +122,7 @@ async fn single_verified() -> Result<()> {
         op: "get".into(),
         path: "/storage/emulated/0/测试.txt".into(),
         target: String::new(),
-        folder: false,
+        folder,
         verify_adb: true,
     };
     let book = router.transfers.clone();
@@ -91,12 +150,12 @@ async fn single_verified() -> Result<()> {
         .await
         .is_err());
     request.verify_adb = true;
-    request.folder = true;
+    request.folder = !folder;
     assert!(router
         .start_transfer(&request, &ticket, "PC", peer, "")
         .await
         .is_err());
-    request.folder = false;
+    request.folder = folder;
     assert!(router
         .start_transfer(&request, &ticket, "PC", "127.0.0.2".parse()?, "")
         .await
@@ -122,7 +181,7 @@ async fn single_verified() -> Result<()> {
         &[request.path],
         "PC",
         Some(&request.id),
-        false,
+        folder,
     );
     // Certificate binding is covered by transfer_identity. Supply a local
     // authenticated TLS session here to test the restricted download itself.
@@ -156,8 +215,11 @@ async fn single_verified() -> Result<()> {
     let ("action", seq, "downloadRequest", request_data) = parse_ws_command(&msg).unwrap() else {
         panic!()
     };
-    let file_id = file_identifier(&serde_json::from_str::<Value>(request_data)?["files"][0]);
-    let file = json!({"fileId":file_id,"name":"测试.txt","size":4,"isFolder":false});
+    let requested = serde_json::from_str::<Value>(request_data)?;
+    let file_id = file_identifier(&requested["files"][0]);
+    assert_eq!(requested["files"][0]["isfolder"] == true, folder);
+    // Real 17.20 keeps isFolder=false even on a FolderStream response.
+    let file = json!({"fileId":file_id,"name":"测试.txt","filePath":"/storage/emulated/0/测试.txt","size":4,"isFolder":false});
     ws.send(Message::Text(format!(
         "action:8:sendRequest?{}",
         json!({"taskId":"other","file":[file]})
@@ -188,12 +250,35 @@ async fn single_verified() -> Result<()> {
     assert!(
         data[..n].starts_with(format!("GET /download?taskId={id}&fileId={file_id} ").as_bytes())
     );
-    http.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nnd_zip: false\r\n\r\ntest")
-        .await?;
+    if folder {
+        let metadata = json!({"entries":[{"t":0,"p":"空相册","s":0},
+            {"t":1,"p":"子目录/笔记","s":4,"fileIndex":1}]})
+        .to_string();
+        let data = [
+            &(metadata.len() as u32).to_le_bytes()[..],
+            metadata.as_bytes(),
+            &1u64.to_le_bytes(),
+            b"test",
+        ]
+        .concat();
+        http.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nOshare-Transfer-Type: folder-stream\r\n\r\n",data.len()).as_bytes()).await?;
+        http.write_all(&data).await?;
+    } else {
+        http.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nnd_zip: false\r\n\r\ntest")
+            .await?;
+    }
     let status = ws.next().await.unwrap()?.into_text()?;
     assert!(status.starts_with("action:0:status?") && status.contains(&id));
     client.await??;
-    assert_eq!(fs::read(download_dir().join("测试.txt"))?, b"test");
+    if folder {
+        assert_eq!(
+            fs::read(download_dir().join("测试.txt/子目录/笔记"))?,
+            b"test"
+        );
+        assert!(download_dir().join("测试.txt/空相册").is_dir());
+    } else {
+        assert_eq!(fs::read(download_dir().join("测试.txt"))?, b"test");
+    }
     assert_eq!(fs::read_dir(download_dir())?.count(), 1);
     Ok(())
 }
@@ -219,7 +304,56 @@ fn refresh_is_limited_to_tcp_refusal_before_dispatch() {
 fn single_file_confirmation_rejects_other_names_folders_and_manifests() {
     use serde_json::json;
     let file = json!({"fileId":"one","fileName":"a.txt"});
-    assert!(single_file_matches(&json!({"file":[file]}), "a.txt", "one"));
+    assert!(single_item_matches(
+        &json!({"file":[file]}),
+        "a.txt",
+        "one",
+        false
+    ));
+    assert!(!single_item_matches(
+        &json!({"file":[file]}),
+        "a.txt",
+        "one",
+        true
+    ));
+    let folder = json!({"fileId":"one","fileName":"a.txt","isFolder":true});
+    let path = "/storage/emulated/0/a.txt";
+    let unmarked = json!({"fileId":"one","name":"a.txt","filePath":path,"isFolder":false});
+    assert!(single_item_matches(
+        &json!({"file":[unmarked]}),
+        path,
+        "one",
+        true
+    ));
+    for wrong in [
+        "/storage/emulated/0/other/a.txt",
+        "/storage/emulated/0/a.txt/",
+    ] {
+        assert!(!single_item_matches(
+            &json!({"file":[unmarked]}),
+            wrong,
+            "one",
+            true
+        ));
+        assert!(!single_item_matches(
+            &json!({"file":[unmarked]}),
+            wrong,
+            "one",
+            false
+        ));
+    }
+    assert!(single_item_matches(
+        &json!({"file":[folder]}),
+        "a.txt",
+        "one",
+        true
+    ));
+    assert!(!single_item_matches(
+        &json!({"file":[folder,folder]}),
+        "a.txt",
+        "one",
+        true
+    ));
     for bad in [
         json!({"file":[file,file]}),
         json!({"file":[{"fileId":"one","fileName":"a.txt","isFolder":true}]}),
@@ -228,7 +362,7 @@ fn single_file_confirmation_rejects_other_names_folders_and_manifests() {
         json!({"file":[file],"isMessageSend":true,"messageId":"more"}),
         json!({"file":[]}),
     ] {
-        assert!(!single_file_matches(&bad, "a.txt", "one"));
+        assert!(!single_item_matches(&bad, "a.txt", "one", false));
     }
 }
 

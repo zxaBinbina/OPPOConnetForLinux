@@ -670,6 +670,36 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertIs(req["verify_adb"], True)
             self.assertFalse(self.ctrl.fileReady)
 
+        def test_verified_usb_folder_confirmation_requires_visible_folder_and_version_two(self):
+            self.win.resize(880, 620)
+            self.device()
+            self.ctrl._active_device = "aa"
+            self.ctrl._selection = 5
+            self.ctrl.update(self.ctrl.connectionChanged, fileReady=False, managementReady=True, multiDevice=True,
+                             verifiedDownloadReady=True, transport="usb")
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(
+                dict(device_id="AA", connected=True, transport="usb", selection=5, multi_device=True,
+                     file_ready=False, management_ready=True, verified_download_api=2)))
+            self.click("card-files")
+            self.click("category-0")
+            folder = dict(name="夏日相册", path="/storage/emulated/0/夏日相册", is_dir=True,
+                          typeLabel="文件夹", modified="", bucket="", sizeLabel="")
+            self.ctrl.update(self.ctrl.filesChanged, files=[folder], loading=False)
+            QTest.qWait(90)
+            self.click("entry-0")
+            self.assertFalse(self.item("download").isEnabled())
+            self.ctrl.update(self.ctrl.connectionChanged, verifiedFolderReady=True)
+            self.click("download", wait=160)
+            self.assertEqual(self.item("verifiedName").property("text"), folder["name"])
+            description = self.item("verifiedDescription").property("text")
+            self.assertIn("USB", description)
+            self.assertIn("全部子项", description)
+            self.screenshot("verified-folder")
+            self.click("verifyAndRetry")
+            self.command.assert_called_once()
+            req = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+            self.assertEqual((req["folder"], req["verify_adb"], req["path"]), (True, True, folder["path"]))
+
         def test_note_search_rejects_replaced_account_and_opens_only_once(self):
             import time
             session = dict(token="synthetic", expirationDate=time.time() + 1000)

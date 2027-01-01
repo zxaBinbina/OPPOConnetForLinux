@@ -872,9 +872,10 @@ pub fn spawn_ws_client(
 /// download frame still unsent. No certificate error can request a retry.
 pub async fn download_verified_file(
     peer: &str, port: u16, name: &str, frame: &str, ticket: &Ticket, book: Book,
+    usb: Option<Arc<crate::usb::Link>>,
 ) -> bool {
     if !ticket.verify_adb() { return false; }
-    let Ok(tls) = transfer_identity::paired_wireless(peer, port, None).await else {
+    let Ok((port, tls)) = transfer_identity::paired_download(peer, port, usb.as_deref()).await else {
         ticket.finish("unverified", None);
         return false;
     };
@@ -913,22 +914,31 @@ fn manifest_files(data: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
         .and_then(|v| v.as_array())
 }
 
-fn single_file_matches(data: &serde_json::Value, name: &str, expected_id: &str) -> bool {
-    // Never follow nested manifests or expand a confirmation into a folder.
+fn single_item_matches(data: &serde_json::Value, path: &str, expected_id: &str, folder: bool) -> bool {
+    // Never follow nested manifests or turn a file confirmation into a folder.
     if let Some(big) = data.get("isMessageSend") {
         if big != false && big != "false" { return false; }
     }
     let Some([file]) = manifest_files(data).map(Vec::as_slice) else { return false; };
-    file_identifier(file) == expected_id
+    let Some(name) = std::path::Path::new(path).file_name().and_then(|s| s.to_str()) else { return false; };
+    let returned = file.get("filePath").and_then(|v| v.as_str()).unwrap_or("");
+    if !returned.is_empty() && returned != path { return false; }
+    let kind = file.get("isFolder").or_else(|| file.get("isfolder"));
+    // OShare 17.20 prepares the folder stream using File.isDirectory()
+    // without updating isFolder in the download reply. In that case require
+    // the exact path AND the stream header (checked before writing below).
+    let matches_kind = if folder { kind.is_some_and(|v| v == true || v == false && returned == path) }
+        else { kind.is_none_or(|v| v == false || v == "false") };
+    matches_kind && file_identifier(file) == expected_id
         && file.get("fileName").or_else(|| file.get("name")).and_then(|v| v.as_str()) == Some(name)
-        && !file.get("isFolder").or_else(|| file.get("isfolder")).is_some_and(|v| v != false && v != "false")
 }
 
 async fn verified_manifest(
     mut data: serde_json::Value,
     task: &str,
-    name: &str,
+    path: &str,
     file_id: &str,
+    folder: bool,
     tls: Arc<ClientConfig>,
     peer: &str,
     port: u16,
@@ -947,7 +957,7 @@ async fn verified_manifest(
         data = serde_json::from_slice(&bytes)?;
     }
     anyhow::ensure!(task_identifier(&data) == task, "unexpected OShare manifest task");
-    anyhow::ensure!(single_file_matches(&data, name, file_id), "unexpected OShare file metadata");
+    anyhow::ensure!(single_item_matches(&data, path, file_id, folder), "unexpected OShare item metadata");
     Ok(data.to_string())
 }
 
@@ -1044,11 +1054,15 @@ async fn run_ws_client(
                 if let Some(("action", _, "downloadRequest", body)) = parse_ws_command(&outbound) {
                     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { continue; };
                     let id = task_identifier(&value);
-                    if let DownloadScope::Single(ticket, _) = scope {
+                    if let DownloadScope::Single(ticket, name) = scope {
                         if ticket.id() != id || ticket.stopped() { break; }
-                        let file = file_identifier(&value["files"][0]);
+                        let Some([entry]) = value["files"].as_array().map(Vec::as_slice) else { break; };
+                        let Some(path) = entry["filePath"].as_str() else { break; };
+                        if std::path::Path::new(path).file_name().and_then(|p|p.to_str()) != Some(name)
+                            || entry["isfolder"].as_bool().unwrap_or(false) != ticket.folder() { break; }
+                        let file = file_identifier(entry);
                         if !valid_query_id(&file) || single_id.is_some() { break; }
-                        single_id = Some(file);
+                        single_id = Some((file, path.to_owned()));
                     }
                     if book.find(&id).is_some_and(|t| t.stopped()) { continue; }
                     requested.insert(id);
@@ -1085,10 +1099,10 @@ async fn run_ws_client(
                                         continue;
                                     }
                                     let ours = requested.remove(&id);
-                                    let confirmed = if let DownloadScope::Single(ticket, name) = scope {
+                                    let confirmed = if let DownloadScope::Single(ticket, _) = scope {
                                         if !ours || id != ticket.id() || ticket.stopped() { continue; }
-                                        let Some(file_id) = single_id.take() else { break; };
-                                        Some((ticket.clone(), name.to_owned(), file_id))
+                                        let Some((file_id, path)) = single_id.take() else { break; };
+                                        Some((ticket.clone(), path, file_id))
                                     } else { None };
                                     if !ours && (kind == "ack" || book.find(&id).is_some()) { continue; }
                                     let (seq, body) = (seq.to_owned(), json_str.to_owned());
@@ -1103,16 +1117,16 @@ async fn run_ws_client(
                                     let send_accept = kind == "action";
                                     let task = id.clone();
                                     let handle = downloads.spawn(async move {
-                                        let body = if let Some((ticket, name, file_id)) = confirmed {
+                                        let body = if let Some((ticket, path, file_id)) = confirmed {
                                             let manifest = verified_manifest(
-                                                value, &task, &name, &file_id, tls.clone(), &dl_ip, ws_port,
+                                                value, &task, &path, &file_id, ticket.folder(), tls.clone(), &dl_ip, ws_port,
                                             );
                                             tokio::select! {
                                                 _ = ticket.terminated() => return task,
                                                 result = manifest => match result {
                                                     Ok(body) => body,
                                                     Err(_) => {
-                                                        warn!("OShare single-file manifest unavailable or mismatched");
+                                                        warn!("OShare single-item manifest unavailable or mismatched");
                                                         ticket.finish("failed", None);
                                                         return task;
                                                     }
@@ -1565,6 +1579,8 @@ pub async fn https_download_file(
         let size = writer.finish()?;
         return stage.publish(&dl_dir, file_name, false, true, size, ticker.as_ref().map(|(t,_)|t));
     }
+    anyhow::ensure!(need_zip || directory.is_some() || !ticker.as_ref()
+        .is_some_and(|(t, _)| t.verify_adb() && t.folder()), "missing verified folder stream");
     let file = stage.create_payload()?;
     let mut writer = CountedWriter {
         writer: BufWriter::with_capacity(IO_BUF_SIZE, file),

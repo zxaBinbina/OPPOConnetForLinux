@@ -175,9 +175,7 @@ impl Peers {
         let mut state = self.lock();
         if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
             entry["management_ready"] = json!(true);
-            if entry["transport"] == "lan" {
-                entry["verified_download_api"] = json!(1);
-            }
+            entry["verified_download_api"] = json!(2);
             self.publish(&mut state, false);
         }
     }
@@ -325,11 +323,9 @@ mod tests {
         assert_eq!(status()["devices"][1]["management_ready"], true);
         assert_eq!(status()["devices"][1]["file_ready"], false);
         assert!(status()["devices"][1].get("transfer_api").is_none());
-        assert!(status()["devices"][1]
-            .get("verified_download_api")
-            .is_none());
+        assert_eq!(status()["devices"][1]["verified_download_api"], 2);
         peers.management_ready(a);
-        assert_eq!(status()["verified_download_api"], 1);
+        assert_eq!(status()["verified_download_api"], 2);
         assert_eq!(status()["file_ready"], false);
         peers.files_unavailable(a);
         assert!(status().get("verified_download_api").is_none());

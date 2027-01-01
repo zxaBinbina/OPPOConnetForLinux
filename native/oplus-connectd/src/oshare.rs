@@ -271,11 +271,12 @@ impl OShareRouter {
     ) -> anyhow::Result<Option<Vec<u8>>> {
         let session = format!("oplus-linux-{}", req.id);
         let Some(info) = self.init_info.as_ref() else {
-            // No preview identity, destination or folder protocol version has
-            // been advertised. Never treat this as normal transfer readiness.
+            // A single selected item, never a reusable channel. A folder must
+            // arrive as one matching folder, never as an unbound list of files.
             anyhow::ensure!(
-                self.management_ready() && self.usb.is_none() && self.peer_address == Some(peer)
-                    && req.op == "get" && !req.folder && req.verify_adb && ticket.verify_adb()
+                self.management_ready() && self.peer_address == Some(peer)
+                    && req.op == "get" && req.folder == ticket.folder() && req.verify_adb && ticket.verify_adb()
+                    && req.path.starts_with("/storage/") && req.target.is_empty()
                     && ticket.id() == req.id && self.pending_verified.is_none(),
                 "single verified download unavailable"
             );
@@ -284,7 +285,7 @@ impl OShareRouter {
             self.pending_verified = Some(VerifiedFile {
                 name: name.to_owned(),
                 frame: Self::build_download_request_ws_msg(
-                    std::slice::from_ref(&req.path), sender, Some(&req.id), false,
+                    std::slice::from_ref(&req.path), sender, Some(&req.id), req.folder,
                 ),
                 ticket: ticket.clone(),
                 started: std::time::Instant::now(),
@@ -740,13 +741,14 @@ impl OShareRouter {
                     );
                     if method == "serverstart" && !ip.is_empty() && port > 0 {
                         if let Some(pending) = self.pending_verified.take() {
-                            if self.management_ready() && self.usb.is_none() && pending.ticket.verify_adb() {
+                            if self.management_ready() && pending.ticket.verify_adb() {
                                 let (tx, rx) = tokio::sync::oneshot::channel();
                                 self.verified_refresh = Some(rx);
                                 let book = self.transfers.clone();
+                                let usb = self.usb.clone();
                                 tokio::spawn(async move {
                                     let retry = crate::oshare_transfer::download_verified_file(
-                                        &ip, port, &pending.name, &pending.frame, &pending.ticket, book,
+                                        &ip, port, &pending.name, &pending.frame, &pending.ticket, book, usb,
                                     ).await;
                                     if retry && !pending.refreshed {
                                         if let Err(file) = tx.send(pending) {

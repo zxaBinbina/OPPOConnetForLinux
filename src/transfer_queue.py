@@ -57,6 +57,7 @@ class TransferQueue:
                 and all(isinstance(job.get(k), str) for k in (
                     "id", "action", "state", "path", "target", "device", "time", "name", "label"))
                 and job["action"] in ACTIONS and job["state"] in STATES
+                and type(job.get("folder", False)) is bool
                 and ("directory" not in job or valid_download_directory(job["directory"]))
                 and len(job["id"]) == 19 and job["id"].isascii() and job["id"].isdigit()
                 and all(type(job.get(k)) is int and 0 <= job[k] < 2**64 for k in ("total", "bytes"))
@@ -79,7 +80,7 @@ class TransferQueue:
                 if state == "running" and total:
                     text += " / " + self.ui.format_size(total)
             rows.append(dict(id=job["id"], action=job["action"], name=job["name"], time=job["time"],
-                             label=job["label"], state=state, status=text,
+                             label=job["label"], state=state, status=text, is_dir=job.get("folder", False),
                              progress=min(1., size / total) if total else -1.,
                              cancel=state in {"queued", "running", "waiting", "confirming"},
                              retry=state in RETRYABLE, saved=bool(job.get("saved"))))
@@ -106,15 +107,16 @@ class TransferQueue:
             if ACTIONS[action] == "get":
                 raise ValueError("下载路径无效")
             target = storage_path(target, root_allowed=action == "导入")
-        single = (verify_adb and not self.ui.fileReady and self.ui.verifiedDownloadReady
-                  and action == "下载" and not folders)
-        peer = (self.ui.active_file_device(verified_download=True) if single
+        if verify_adb and (ACTIONS[action] != "get" or len(paths) != 1 or folders and set(folders) != {paths[0]}):
+            raise ValueError("请选择单个下载任务进行验证")
+        single = verify_adb and not self.ui.fileReady and action == "下载"
+        if single and storage_path(paths[0]) != paths[0]:
+            raise ValueError("传输路径无效")
+        peer = (self.ui.active_file_device(verified_download=True, verified_folder=bool(folders)) if single
                 else self.ui.active_file_device()).casefold()
         if device and peer != device:
             raise ValueError("设备已切换，请重新选择文件")
         if verify_adb:
-            if ACTIONS[action] != "get" or len(paths) != 1:
-                raise ValueError("请选择单个下载任务进行验证")
             if (not single and not self.ui.peer_file_ready(peer)) or any(
                     j["device"] == peer and j["state"] in ACTIVE | {"queued"} for j in self.jobs):
                 raise ValueError("请等当前设备的传输结束后再验证")
@@ -256,10 +258,11 @@ class TransferQueue:
                 self.activity[ident] = time.monotonic()
             self.publish()
         if action in ("retry", "verify") and j["state"] in RETRYABLE:
-            if action == "verify" and j["state"] != "unverified":
-                raise ValueError("当前任务不需要验证手机传输证书")
             single = (action == "verify" and self.ui.verifiedDownloadReady
-                      and j["action"] == "下载" and not j.get("folder"))
+                      and j["action"] == "下载" and (not j.get("folder") or self.ui.verifiedFolderReady))
+            if action == "verify" and (not single and j["state"] != "unverified"
+                                       or PurePosixPath(j["path"]).name != j["name"]):
+                raise ValueError("请重新选择下载项目进行验证")
             if j["device"] != self.ui._active_device or not (single or self.ui.peer_file_ready(j["device"])):
                 raise ValueError("请先连接并选中原来的设备")
             self.add(j["action"], [j["path"]], j["target"], device=j["device"], verify_adb=action == "verify",

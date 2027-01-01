@@ -47,6 +47,16 @@ def value_property(name, kind, signal):
     return Property(kind, lambda self: self.data[name], notify=signal)
 
 
+def verified_version(state):
+    """Version 1 allowed one LAN file. V2 can also bind a folder or a USB link."""
+    version = state.get("verified_download_api")
+    if type(version) is not int or state.get("management_ready") is not True or state.get("file_ready") is not False:
+        return 0
+    if state.get("transport") == "lan" and version == 1:
+        return 1
+    return 2 if state.get("transport") in ("lan", "usb") and version == 2 else 0
+
+
 class NativeController(QObject):
     connectionChanged = Signal()
     connectionAdded = Signal()
@@ -91,6 +101,7 @@ class NativeController(QObject):
     running = value_property("running", bool, connectionChanged)
     fileReady = value_property("fileReady", bool, connectionChanged)
     verifiedDownloadReady = value_property("verifiedDownloadReady", bool, connectionChanged)
+    verifiedFolderReady = value_property("verifiedFolderReady", bool, connectionChanged)
     managementReady = Property(bool, lambda self: self.fileReady or self.data["managementReady"],
                                notify=connectionChanged)
     deviceName = value_property("deviceName", str, connectionChanged)
@@ -192,7 +203,7 @@ class NativeController(QObject):
         account = self.account_store.public_state(account_session)
         self.data = dict(multiDevice=False, connecting=False, usbChoices=[], connectionHint="", onlineCount=0,
                          transport="", devices=[], connected=False, hasPaired=False, running=False, fileReady=False,
-                         managementReady=False, verifiedDownloadReady=False, deviceName="手机",
+                         managementReady=False, verifiedDownloadReady=False, verifiedFolderReady=False, deviceName="手机",
                          peer="", computerName=socket.gethostname(), networkName=(interface.ssid or interface.name) if interface else "未连接网络",
                          qrUrl="", status="正在启动连接服务", files=[], recentFiles=[], recentHint="暂无文件",
                          transfers=[], activeTransfers=0, remotePath=PHONE_ROOT, loading=False,
@@ -330,7 +341,7 @@ class NativeController(QObject):
         self.transfer_queue.interrupt()
         self._clear_files()
         self.update(self.connectionChanged, **self._device_list(False, ""), running=False,
-                    connected=False, fileReady=False, managementReady=False, verifiedDownloadReady=False,
+                    connected=False, fileReady=False, managementReady=False, verifiedDownloadReady=False, verifiedFolderReady=False,
                     qrUrl="", status=f"连接服务已停止（{code}）")
         self.oshare.abort()
         if self.restart_pending:
@@ -408,11 +419,9 @@ class NativeController(QObject):
         self._tracked = file_ready and capability.get("transfer_api") == 1
         self.thumbnails.enabled = file_ready and capability.get("thumbnail_api") == 1
         self._ready_peers = {key for key, p in online.items() if p.get("file_ready") and p.get("transfer_api") == 1}
-        verified_downloads = {key for key, p in online.items() if p.get("management_ready") is True
-                              and p.get("verified_download_api") == 1 and p.get("transport") == "lan"}
-        verified_download = (multi and management_ready and not file_ready and state.get("transport") == "lan"
-                             and state.get("verified_download_api") == 1)
-        if verified_download:
+        verified_downloads = {key for key, p in online.items() if verified_version(p)}
+        version = verified_version(state) if multi and management_ready and device_id else 0
+        if version:
             verified_downloads.add(device_id)
         if self._tracked:
             self._ready_peers.add(device_id)
@@ -431,7 +440,7 @@ class NativeController(QObject):
         except OSError:
             pass
         self.update(self.connectionChanged, running=running, connected=connected, fileReady=file_ready,
-                    managementReady=management_ready, verifiedDownloadReady=verified_download,
+                    managementReady=management_ready, verifiedDownloadReady=bool(version), verifiedFolderReady=version == 2,
                     **self._device_list(connected, device_id, online), peer=state.get("peer", ""), qrUrl=qr,
                     multiDevice=multi, onlineCount=len(online) or int(connected), transport=state.get("transport", ""),
                     status="已连接" if connected else "等待手机连接" if running else "连接服务未运行")
@@ -513,15 +522,16 @@ class NativeController(QObject):
         if self.managementReady and not self.initial_listing_requested and self.oshare.state() == QLocalSocket.LocalSocketState.ConnectedState:
             self.initial_listing_requested = self.request_files(1)
 
-    def active_file_device(self, *, management=False, verified_download=False):
+    def active_file_device(self, *, management=False, verified_download=False, verified_folder=False):
         state = self.paths.read_json("oplus-connectd-state.json", {})
         device = str(state.get("device_id") or "")
         available = self.managementReady if management else self.fileReady
         allowed = state.get("file_ready") or management and state.get("management_ready") is True
-        if verified_download:
-            available = self.multiDevice and self.verifiedDownloadReady and not self.fileReady
-            allowed = (state.get("verified_download_api") == 1 and state.get("management_ready") is True
-                       and state.get("transport") == "lan" and not state.get("file_ready"))
+        if verified_download or verified_folder:
+            available = (self.multiDevice and self.verifiedDownloadReady and not self.fileReady
+                         and (not verified_folder or self.verifiedFolderReady))
+            allowed = (state.get("multi_device") is True and verified_version(state) >= (2 if verified_folder else 1)
+                       and state.get("transport") == self.transport)
         if (not available or not state.get("connected") or device.casefold() != self._active_device
                 or self.multiDevice and (not device or not allowed
                                          or state.get("selection") != self._selection)):
@@ -990,11 +1000,13 @@ class NativeController(QObject):
             self.toast.emit("文件列表或设备状态已变化，请重新选择文件")
             return
         item = self.files[index]
-        if item.get("is_dir") or item.get("bucket") or not item.get("path"):
-            self.toast.emit("请只选择一个文件")
+        folder = item.get("is_dir")
+        if (type(folder) is not bool or folder and not self.verifiedFolderReady or item.get("bucket")
+                or not item.get("path") or PurePosixPath(item["path"]).name != item.get("name")):
+            self.toast.emit("请重新选择一个可下载的项目")
             return
         try:
-            if self.transfer_queue.add("下载", [item["path"]], verify_adb=True):
+            if self.transfer_queue.add("下载", [item["path"]], folders={item["path"]} if folder else (), verify_adb=True):
                 self.toast.emit("正在验证手机传输证书")
         except (OSError, ValueError) as error:
             self.toast.emit(str(error))

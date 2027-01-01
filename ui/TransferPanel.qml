@@ -7,7 +7,7 @@ OPanel {
     id: panel
     width: 560; height: Math.min(488, parent.height - 50)
     title: "传输记录"
-    signal verificationRequested(string task)
+    signal verificationRequested(var task)
     ColumnLayout {
         anchors.fill: parent; anchors.leftMargin: 24; anchors.rightMargin: 24; anchors.bottomMargin: 18
         spacing: 10
@@ -50,11 +50,14 @@ OPanel {
                 }
                 OButton {
                     objectName: "transferButton-" + row.index
+                    readonly property bool verify: row.modelData.state === "unverified"
+                        || (row.modelData.action === "下载" && backend.verifiedDownloadReady
+                            && (!row.modelData.is_dir || backend.verifiedFolderReady))
                     visible: row.modelData.cancel || row.modelData.retry
-                    text: row.modelData.cancel ? "取消" : row.modelData.state === "unverified" ? "验证并重试" : "重试"
+                    text: row.modelData.cancel ? "取消" : verify ? "验证并重试" : "重试"
                     quiet: true; textColor: Theme.blue
                     onClicked: {
-                        if (row.modelData.state === "unverified") panel.verificationRequested(row.modelData.id)
+                        if (!row.modelData.cancel && verify) panel.verificationRequested(row.modelData)
                         else backend.transferAction(row.modelData.id, row.modelData.cancel ? "cancel" : "retry")
                     }
                 }
