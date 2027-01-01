@@ -455,6 +455,37 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("clearSelection")
             self.assertTrue(self.item("import").isEnabled())
 
+        def test_single_file_verification_binds_the_visible_selection(self):
+            self.win.resize(880, 620)
+            self.device()
+            self.ctrl._active_device = "aa"
+            self.ctrl._selection = 5
+            self.ctrl.update(self.ctrl.connectionChanged, fileReady=False, managementReady=True, multiDevice=True,
+                             verifiedDownloadReady=True, transport="lan")
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(
+                dict(device_id="AA", connected=True, transport="lan", selection=5, multi_device=True,
+                     file_ready=False, management_ready=True, verified_download_api=1)))
+            self.click("card-files")
+            self.click("category-0")
+            file = dict(name="报告.txt", path="/storage/emulated/0/报告.txt", is_dir=False,
+                        typeLabel="TXT", modified="", bucket="", sizeLabel="16 B")
+            self.ctrl.update(self.ctrl.filesChanged, files=[file], loading=False)
+            QTest.qWait(90)
+            self.click("entry-0")
+            self.assertEqual(self.item("download").property("text"), "验证并下载")
+            self.click("download", wait=160)
+            self.assertEqual(self.item("verifyAndRetry").property("text"), "允许并下载")
+            self.screenshot("verified-file")
+            self.escape()
+            self.command.assert_not_called()
+            self.click("download", wait=160)
+            self.click("verifyAndRetry")
+            self.command.assert_called_once()
+            req = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+            self.assertEqual((req["device"], req["op"], req["path"]), ("aa", "get", file["path"]))
+            self.assertIs(req["verify_adb"], True)
+            self.assertFalse(self.ctrl.fileReady)
+
         def test_file_categories_selection_menus_and_search(self):
             self.win.resize(880, 620)
             self.device()

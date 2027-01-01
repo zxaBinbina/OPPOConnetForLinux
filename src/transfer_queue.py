@@ -108,13 +108,16 @@ class TransferQueue:
             if ACTIONS[action] == "get":
                 raise ValueError("下载路径无效")
             target = storage_path(target, root_allowed=action == "导入")
-        peer = self.ui.active_file_device().casefold()
+        single = (verify_adb and not self.ui.fileReady and self.ui.verifiedDownloadReady
+                  and action == "下载" and not folders)
+        peer = (self.ui.active_file_device(verified_download=True) if single
+                else self.ui.active_file_device()).casefold()
         if device and peer != device:
             raise ValueError("设备已切换，请重新选择文件")
         if verify_adb:
             if ACTIONS[action] != "get" or len(paths) != 1:
                 raise ValueError("请选择单个下载任务进行验证")
-            if not self.ui.peer_file_ready(peer) or any(
+            if (not single and not self.ui.peer_file_ready(peer)) or any(
                     j["device"] == peer and j["state"] in ACTIVE | {"queued"} for j in self.jobs):
                 raise ValueError("请等当前设备的传输结束后再验证")
         stamp = time.strftime("%m-%d %H:%M")
@@ -187,7 +190,7 @@ class TransferQueue:
         for j in reversed(self.jobs):
             if j["state"] != "queued" or j["device"] in busy:
                 continue
-            if not self.ui.peer_file_ready(j["device"]):
+            if j["id"] != verify_id and not self.ui.peer_file_ready(j["device"]):
                 continue
             req = dict(id=j["id"], device=j["device"], op=ACTIONS[j["action"]], path=j["path"], target=j["target"])
             if j["id"] == verify_id:
@@ -253,7 +256,9 @@ class TransferQueue:
         if action in ("retry", "verify") and j["state"] in RETRYABLE:
             if action == "verify" and j["state"] != "unverified":
                 raise ValueError("当前任务不需要验证手机传输证书")
-            if j["device"] != self.ui._active_device or not self.ui.peer_file_ready(j["device"]):
+            single = (action == "verify" and self.ui.verifiedDownloadReady
+                      and j["action"] == "下载" and not j.get("folder"))
+            if j["device"] != self.ui._active_device or not (single or self.ui.peer_file_ready(j["device"])):
                 raise ValueError("请先连接并选中原来的设备")
             self.add(j["action"], [j["path"]], j["target"], device=j["device"], verify_adb=action == "verify",
                      folders={j["path"]} if j.get("folder") else ())

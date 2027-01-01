@@ -372,7 +372,7 @@ Item {
             visible: pane.selected.length > 0
             spacing: 6
             OText { text: "已选择 " + pane.selected.length + " 项"; font.pixelSize: 12; Layout.fillWidth: true }
-            OButton { visible: !pane.trash; objectName: "download"; text: "保存至电脑"; quiet: true; textColor: Theme.blue; reason: pane.downloadReason; onClicked: backend.downloadFiles(pane.selected) }
+            OButton { visible: !pane.trash; objectName: "download"; text: pane.downloadLabel; quiet: true; textColor: Theme.blue; reason: pane.downloadReason; onClicked: pane.saveSelection() }
             OButton { visible: !pane.trash; text: "编辑并回写"; quiet: true; reason: pane.editReason; onClicked: backend.editFile(pane.selected[0]) }
             OButton { visible: pane.trash; text: "恢复"; quiet: true; textColor: Theme.blue; reason: pane.selectionReason; onClicked: pane.operate("restore") }
             OButton { text: pane.trash ? "彻底删除" : "删除"; quiet: true; textColor: Theme.danger; reason: pane.selectionReason; onClicked: pane.operate(pane.trash ? "purge" : "delete") }
@@ -549,7 +549,15 @@ Item {
     }
     readonly property string editReason: !entry || entry.is_dir ? "请选择单个文件"
         : !backend.canOpenFile(entry.name || "") ? "请下载后在接收目录查看此类型的文件" : transferReason
-    readonly property string downloadReason: selected.some(i => pane.directory[i]?.bucket) ? "请进入相册选择要下载的文件" : transferReason
+    readonly property bool verifyDownload: backend.verifiedDownloadReady && !backend.fileReady
+    readonly property string downloadLabel: verifyDownload ? "验证并下载" : "保存至电脑"
+    readonly property string downloadReason: selected.some(i => pane.directory[i]?.bucket) ? "请进入相册选择要下载的文件"
+        : !verifyDownload ? transferReason : actionReason || (!entry || entry.is_dir ? "请只选择一个文件" : "")
+    function saveSelection() {
+        if (downloadReason || trash) return
+        if (verifyDownload) verification.verifyFile(selected[0], entry.name)
+        else backend.downloadFiles(selected)
+    }
     OMenu {
         id: blankMenu
         entries: [
@@ -575,7 +583,7 @@ Item {
             {key:"details", label:"详细信息", reason: !pane.entry ? "请选择单个项目" : ""}
         ] : [
             {key:"open", label:pane.entry?.is_dir ? "打开" : "预览或下载", reason: !pane.entry ? "请选择单个项目" : pane.entry.is_dir ? "" : pane.transferReason},
-            {key:"download", label:"保存至电脑", reason:pane.downloadReason},
+            {key:"download", label:pane.downloadLabel, reason:pane.downloadReason},
             {key:"duplicate", label:"复制", reason:pane.selectionReason},
             {key:"cut", label:"剪切", reason:pane.selectionReason},
             {key:"edit", label:"编辑并回写", reason:pane.editReason},
@@ -587,7 +595,7 @@ Item {
         ]
         onPicked: key => {
             if (key === "open") pane.openEntry(pane.selected[0])
-            if (key === "download") backend.downloadFiles(pane.selected)
+            if (key === "download") pane.saveSelection()
             if (key === "edit") backend.editFile(pane.selected[0])
             if (key === "copy") backend.openCopy(pane.selected[0])
             if (key === "details") details.open()
@@ -603,7 +611,11 @@ Item {
             text: pane.entry ? [pane.entry.name, pane.entry.typeLabel, pane.entry.sizeLabel, pane.entry.modified, pane.entry.path].join("\n") : ""
         }
     }
-    TransferPanel { id: transfers }
+    TransferPanel {
+        id: transfers
+        onVerificationRequested: task => verification.verifyTask(task)
+    }
+    DownloadVerification { id: verification }
     readonly property string importPath: !backend.fileCategory && !pane.searching ? backend.remotePath : ""
     function chooseUpload(folder) {
         if (backend.beginUpload(importPath)) {

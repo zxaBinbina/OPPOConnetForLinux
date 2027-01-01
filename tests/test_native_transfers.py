@@ -111,6 +111,43 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.command.call_count, 2)
         self.assertNotIn("verify_adb", self.command.call_args.args[0])
 
+    def test_verified_single_download_requires_current_wireless_device_and_revision(self):
+        c = self.c
+        c._tracked = False
+        c._ready_peers.clear()
+        c._selection = 7
+        c.data.update(fileReady=False, managementReady=True, multiDevice=True, verifiedDownloadReady=True)
+        state = dict(device_id="AA", connected=True, transport="lan", selection=7, multi_device=True,
+                     file_ready=False, management_ready=True, verified_download_api=1)
+        for change in ({"device_id": "BB"}, {"selection": 8}, {"transport": "usb"},
+                       {"management_ready": False}, {"verified_download_api": None}):
+            self.state.write_text(json.dumps(state | change))
+            c.downloadVerified(0, c.fileRevision)
+        self.state.write_text(json.dumps(state))
+        c.downloadVerified(0, c.fileRevision - 1)
+        c.downloadFiles([0, 1])
+        for change in ({"is_dir": True}, {"bucket": "album"}):
+            saved = c.files[0]
+            c.data["files"][0] = saved | change
+            c.downloadVerified(0, c.fileRevision)
+            c.data["files"][0] = saved
+        self.command.assert_not_called()
+        self.assertFalse(self.queue.jobs)
+        c.downloadVerified(0, c.fileRevision)
+        c.downloadVerified(1, c.fileRevision)
+        self.command.assert_called_once()
+        command = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+        self.assertEqual(command["path"], c.files[0]["path"])
+        self.assertIs(command["verify_adb"], True)
+        self.assertNotIn("verify_adb", self.queue.path.read_text())
+        job = self.queue.jobs[0]
+        self.status(job, "unverified")
+        with self.assertRaises(ValueError):
+            self.queue.act(job["id"], "retry")
+        self.queue.act(job["id"], "verify")
+        self.assertEqual(self.command.call_count, 2)
+        self.assertFalse(c.fileReady)
+
     def test_certificate_retry_is_device_bound_explicit_and_not_persisted(self):
         self.c.download(0)
         job, = self.queue.jobs
