@@ -33,6 +33,7 @@ from notes_client import build_bridge_script
 from account_bridge import AccountBridge
 from remote_control import detect_remote_control_status, open_krdp_settings, set_krdp_running
 from remote_bridge import RemoteBridge
+from remote_paste import RemotePaste
 from phone_files import FileWorkspace
 from phone_thumbnails import PhoneThumbnails
 from transfer_queue import TransferQueue
@@ -93,6 +94,7 @@ class NativeController(QObject):
     support = Property(QObject, lambda self: self._support, constant=True)
     cast = Property(QObject, lambda self: self._cast, constant=True)
     keyMouse = Property(QObject, lambda self: self._key_mouse, constant=True)
+    remotePaste = Property(QObject, lambda self: self._remote_paste, constant=True)
     multiDevice = value_property("multiDevice", bool, connectionChanged)
     connectionHint = value_property("connectionHint", str, connectionChanged)
     usbChoices = value_property("usbChoices", "QVariantList", connectionChanged)
@@ -223,6 +225,7 @@ class NativeController(QObject):
                          notifications=[], clipboardOn=True, notificationsOn=True, fileReminders=True, hideDetails=False, autoConnect=True,
                          autoConnectHint="自动发现并连接同账号设备", logs="")
         self._remote_bridge = RemoteBridge(paths, attach=attach, parent=self)
+        self._remote_paste = RemotePaste(self, self._remote_bridge)
         self._remote_send_session = ""
         self._remote_bridge.changed.connect(self._sync_remote_state)
         self._remote_bridge.message.connect(self.toast.emit)
@@ -1502,6 +1505,7 @@ class NativeController(QObject):
 
     def _sync_remote_state(self):
         state, settings = self._remote_bridge.state, self._remote_bridge.values
+        self._remote_paste.sync()
         transfer = state.get("transfer") or {}
         label = {"waiting": "等待手机接受", "preparing": "正在准备文件", "offered": "等待接收位置",
                  "sending": "发送中", "paused": "已暂停", "cancelled": "已取消", "done": "已发送",
@@ -1625,6 +1629,7 @@ class NativeController(QObject):
         self._note_search.clear()
         self._cast.clear()
         self._key_mouse.stop()
+        self._remote_paste.shutdown()
         self.transfer_queue.interrupt()
         self._recent_timeout.stop()
         self._notes_bridge.close()

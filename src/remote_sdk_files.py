@@ -21,6 +21,12 @@ MAX_THUMBNAIL = 8 * 1024**2
 HASH_BLOCK = 1024 * 1024
 
 
+def file_identity(st):
+    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_SIZE:
+        raise ValueError("文件类型或大小不受支持")
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
 @dataclass
 class IncomingFile:
     sender_id: int
@@ -55,6 +61,7 @@ class RemoteFileReceiver:
         self.completed = 0
         self.task = self.finished = self.committed = 0
         self.progress = {}
+        self.saved = []
         self.cancel_notice = None
         self.cancel_frames = deque()
         self.cancelled = deque(maxlen=32)
@@ -66,6 +73,7 @@ class RemoteFileReceiver:
         if any(item.file is not None for item in self.incoming.values()):
             return False
         self.task, self.finished, self.committed = task, 0, 0
+        self.saved.clear()
         self.cancel_notice = None
         self.progress = dict(token=secrets.token_hex(12), state="receiving", busy=True,
                              count=count, size=size, bytes=0)
@@ -79,6 +87,13 @@ class RemoteFileReceiver:
             if any(item.rehash for item in files):
                 status["state"] = "checking"
         return status
+
+    def clipboard_files(self, token):
+        """Local UI only. Never include paths in the shared status snapshot."""
+        if (not token or token != self.progress.get("token") or self.progress.get("state") != "done"
+                or not 1 <= len(self.saved) == self.progress.get("count") <= 64 or not self.allowed()):
+            raise ValueError("接收记录不可用")
+        return [{"path": str(self.directory / name), "identity": identity} for name, identity in self.saved]
 
     def cancel(self, token, *, notify=True, state="cancelled"):
         if not token or not self.progress.get("busy") or token != self.progress["token"]:
@@ -193,6 +208,13 @@ class RemoteFileReceiver:
             except FileExistsError:
                 continue
             self._discard(item)
+            if self.progress["count"] <= 64 and len(self.saved) < 64:
+                try:
+                    saved = os.stat(name, dir_fd=self.dir_fd, follow_symlinks=False)
+                    if os.path.samestat(saved, current):
+                        self.saved.append((name, file_identity(saved)))
+                except (OSError, ValueError):
+                    pass  # A moved download is complete but cannot be copied.
             self.completed += 1
             self.committed += item.size
             self.finished += 1
@@ -353,4 +375,5 @@ class RemoteFileReceiver:
         self.cancelled.clear()
         self.cancel_notice = None
         self.progress.clear()
+        self.saved.clear()
         self.task = 0

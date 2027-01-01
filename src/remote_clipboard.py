@@ -3,6 +3,7 @@ from collections import deque
 import fcntl
 import os
 import select
+import secrets
 import shutil
 import struct
 import subprocess
@@ -42,6 +43,7 @@ class TextClipboard:
 
     def reset(self):
         self.enabled = False
+        self.interval = ""
         self.outgoing = deque()
         self.previous = self.offered = self.to_write = None
         self.expiry = 0
@@ -60,6 +62,7 @@ class TextClipboard:
             return
         if not self.enabled:
             self.enabled = True
+            self.interval = secrets.token_hex(12)
             self.outgoing.append(_message(4, 2, 0))
             self.previous = text
             return
@@ -167,9 +170,11 @@ class LinuxClipboard:
         self.fd = None
         if os.environ.get("WAYLAND_DISPLAY"):
             self.reader = ["wl-paste", "--no-newline", "--type", "text"]
+            self.formats = ["wl-paste", "--list-types"]
             self.writer = ["wl-copy", "--type", "text/plain;charset=utf-8"]
         else:
             self.reader = ["xclip", "-selection", "clipboard", "-o", "-t", "UTF8_STRING"]
+            self.formats = ["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"]
             self.writer = ["xclip", "-selection", "clipboard", "-i", "-t", "UTF8_STRING"]
 
     def acquire(self):
@@ -190,12 +195,28 @@ class LinuxClipboard:
             self.fd = None
 
     def read(self):
-        with subprocess.Popen(self.reader, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        # Dolphin publishes file selections as text as well as URLs. Never
+        # disclose those paths or image fallbacks over the automatic text link.
+        formats = self._read(self.formats, 16384)
+        if formats is None:
+            return None
+        types = formats.lower().splitlines()
+        if not types or any(t.startswith(("image/", "text/uri-list", "application/x-kde-cutselection",
+                                          "x-special/gnome-copied-files")) for t in types):
+            return ""
+        value = self._read(self.reader, MAX_TEXT)
+        if value and self._read(self.formats, 16384) != formats:
+            return None  # Selection changed between the MIME and data requests.
+        return value
+
+    @staticmethod
+    def _read(command, limit):
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               stdin=subprocess.DEVNULL) as process:
             try:
                 data = bytearray()
                 until = time.monotonic() + .6
-                while len(data) <= MAX_TEXT:
+                while len(data) <= limit:
                     remaining = until - time.monotonic()
                     if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
                         return None

@@ -16,7 +16,7 @@ import struct
 import time
 
 from remote_protocol import ProtocolError
-from remote_sdk_files import MAX_FILE_SIZE, _wire
+from remote_sdk_files import MAX_FILE_SIZE, _wire, file_identity
 
 
 def _event(event, **body):
@@ -46,6 +46,7 @@ class RemoteSender:
     """One simultaneous offer per bound file channel, with a bounded send window."""
     def __init__(self, allowed, *, clock=time.monotonic):
         self.allowed = allowed
+        self.guard = None
         self.clock = clock
         self.files = deque()
         self.events = deque()
@@ -64,16 +65,18 @@ class RemoteSender:
         return {"state": self.state, "task": self.task, "count": self.count, "size": self.total,
                 "bytes": self.done + self.ack, "busy": self.busy}
 
-    def offer(self, paths, *, library=None):
-        if not self.allowed() or self.files or self.cancel_frame:
+    def offer(self, paths, *, library=None, identities=None, guard=None):
+        if not self.allowed() or self.files or self.cancel_frame or guard and not guard():
             raise ValueError("文件通道不可用或正在传输")
         if (not isinstance(paths, list) or not 1 <= len(paths) <= 64
                 or not all(isinstance(path, str) for path in paths) or len(set(paths)) != len(paths)):
             raise ValueError("单次请选择 1–64 个不同的文件")
+        if identities is not None and (not isinstance(identities, list) or len(identities) != len(paths)):
+            raise ValueError("请重新确认文件")
         files = []
         total = 0
         try:
-            for path in paths:
+            for index, path in enumerate(paths):
                 name = Path(path).name
                 if not name or len(name.encode()) > 240 or not name.isprintable() or "\\" in name:
                     raise ValueError("无法发送此文件名")
@@ -85,6 +88,8 @@ class RemoteSender:
                     source = os.fdopen(os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
                 try:
                     generation = _generation(source)
+                    if identities is not None and file_identity(os.fstat(source.fileno())) != identities[index]:
+                        raise ValueError("文件已更换")
                     total += generation[0]
                     if total > MAX_FILE_SIZE:
                         raise ValueError("文件总量超过上限")
@@ -99,6 +104,7 @@ class RemoteSender:
         self.task = secrets.randbelow(0x7FFFFFFF) + 1
         self.count, self.total = len(files), total
         self.files.extend(files)
+        self.guard = guard
         self.done = self.ack = self.sent = 0
         self.changed = self.clock()
         self.state = "waiting"
@@ -130,6 +136,8 @@ class RemoteSender:
         self.sender = self.receiver = self.ack = self.sent = 0
         self.digest = None
         self.state = ("paused" if paused else "preparing") if self.files else "done"
+        if not self.files:
+            self.guard = None
 
     def receive(self, kind, body):
         """Receive 01 01, 01 03 and 01 04 from the same authenticated file plugin."""
@@ -180,6 +188,9 @@ class RemoteSender:
         if not self.allowed():
             self.cancel("interrupted", notify=False)
             return
+        if self.guard and not self.guard():
+            self.cancel("interrupted")
+            return
         if self.clock() - self.changed > (600 if self.state == "paused" else 90):
             self.cancel("timeout")
             return
@@ -216,6 +227,7 @@ class RemoteSender:
             self.cancel("failed")
 
     def cancel(self, state="cancelled", *, notify=True):
+        self.guard = None
         if self.files:
             self.events.clear()
             if notify:

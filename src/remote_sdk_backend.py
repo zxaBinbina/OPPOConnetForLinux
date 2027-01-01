@@ -113,10 +113,24 @@ class SdkReceiverBackend:
             return "403", []
         return self.library.request(action, body)
 
-    def offer_files(self, paths):
+    def clipboard_interval(self):
+        service = self.services
+        if (not self.file_only and self.can_transfer() and service and service.control
+                and service.status() is False and service.clipboard and service.protocol.enabled):
+            return service.protocol.interval
+        return ""
+
+    def offer_files(self, paths, *, interval=None, identities=None):
         if not self.can_transfer():
             raise ValueError("请等待手机建立文件连接")
-        self.sender.events.append(self.sender.offer(paths))
+        if interval is not None:
+            if not interval or not identities or interval != self.clipboard_interval():
+                raise ValueError("远控剪贴板已暂停")
+            guard = lambda: self.clipboard_interval() == interval
+            event = self.sender.offer(paths, identities=identities, guard=guard)
+        else:
+            event = self.sender.offer(paths)
+        self.sender.events.append(event)
 
     def _receiver(self):
         if self.file_receiver_factory is None or not self.can_transfer():
@@ -127,6 +141,12 @@ class SdkReceiverBackend:
         receiver = self._receiver()
         return receiver.status() if receiver else {}
 
+    def clipboard_files(self, token, interval):
+        receiver = self._receiver()
+        if not interval or interval != self.clipboard_interval() or not receiver:
+            raise ValueError("远控剪贴板已暂停")
+        return receiver.clipboard_files(token)
+
     def cancel_receive(self, token):
         receiver = self._receiver()
         return bool(receiver and receiver.cancel(token))
@@ -135,6 +155,8 @@ class SdkReceiverBackend:
         receiver = self._receiver()
         if not receiver:
             return
+        if self.sender.guard and not self.sender.guard():
+            self.sender.cancel("interrupted")
         host = self._business(4)
         if len(host.pending) >= host.max_pending - 2:
             return

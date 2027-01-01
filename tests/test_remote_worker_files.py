@@ -11,6 +11,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from native_backend import NativePaths
 from remote_worker import Worker
+from remote_sdk_files import file_identity
+from test_remote_sdk_files import offer, chunk
 
 
 class WorkerFileTests(unittest.TestCase):
@@ -92,3 +94,68 @@ class WorkerFileTests(unittest.TestCase):
             offer.assert_not_called()
         self.assertEqual(self.worker.sdk.incoming_status(), {})
         self.assertEqual(json.loads(self.out.getvalue())["event"], "message")
+
+    def enable_clipboard(self):
+        sdk = self.worker.sdk
+        sdk.services = Mock(control=True)
+        sdk.services.status.return_value = False
+        sdk.services.protocol.interval = "new"
+        sdk.services.protocol.enabled = True
+        self.assertEqual(sdk.clipboard_interval(), "new")
+        return sdk
+
+    def test_clipboard_offers_require_unchanged_source_and_uninterrupted_control(self):
+        sdk = self.enable_clipboard()
+        local = self.paths.downloads / "clipboard.txt"
+        local.parent.mkdir(exist_ok=True)
+        local.write_text("one")
+        action = dict(action="send_clipboard", files=[str(local)], session="session", interval="new",
+                      identities=[file_identity(local.stat())])
+        for key, value in (("control", False), ("control", True)):
+            setattr(sdk.services, key, value)
+            if value:
+                sdk.services.status.return_value = True
+            self.worker.actions.put(action)
+            self.worker.action()
+            self.assertFalse(sdk.sender.busy)
+        sdk.services.status.return_value = False
+        self.worker.actions.put(action | dict(interval="old"))
+        self.worker.action()
+        self.assertFalse(sdk.sender.busy)
+        local.write_text("modified")
+        self.worker.actions.put(action)
+        self.worker.action()
+        self.assertFalse(sdk.sender.busy)
+        self.worker.actions.put(action | dict(identities=[file_identity(local.stat())]))
+        self.worker.action()
+        self.assertTrue(sdk.sender.busy)
+        self.assertNotIn(str(local), self.out.getvalue())
+        sdk.services.control = False
+        self.assertFalse(list(sdk.sender.pump(1)))
+        self.assertFalse(sdk.sender.busy)
+        self.assertEqual(sdk.sender.state, "interrupted")
+        self.assertFalse(sdk.sender.guard)
+
+    def test_received_paths_only_to_live_copy_command_not_persisted(self):
+        sdk = self.enable_clipboard()
+        self.incoming.begin(118, 1, 4)
+        list(self.incoming.feed(offer(77, "本地样本.txt", 4)))
+        token = self.incoming.status()["token"]
+        request = dict(action="copy_received", token=token, session="session", interval="new")
+        self.worker.actions.put(request)
+        self.worker.action()
+        list(self.incoming.feed(chunk(1, 77, b"test")))
+        self.worker.publish("active")
+        self.assertNotIn("本地样本", self.out.getvalue())
+        self.assertNotIn("本地样本", (self.paths.runtime / "oplus-connectd-remote.json").read_text())
+        self.worker.actions.put(request)
+        self.worker.action()
+        reply = json.loads(self.out.getvalue().splitlines()[-1])
+        saved = self.paths.downloads / "本地样本.txt"
+        self.assertEqual(reply["files"], [dict(path=str(saved), identity=file_identity(saved.stat()))])
+        self.incoming.begin(119, 1, 20)
+        self.worker.actions.put(request)
+        self.worker.action()
+        self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["event"], "message")
+        sdk.file_only = True
+        self.assertEqual(sdk.clipboard_interval(), "")

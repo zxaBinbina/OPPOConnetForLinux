@@ -6,6 +6,15 @@ import "."
 
 Item {
     id: pane
+    readonly property var paste: backend.remotePaste
+    RemotePastePanel {}
+    Shortcut {
+        sequences: [StandardKey.Paste]
+        enabled: pane.visible && pane.paste.active && !pane.paste.reviewing && !backend.remoteSending
+            && pane.Window.window.active && !(pane.Window.window.activeFocusItem instanceof TextInput)
+            && !(pane.Window.window.activeFocusItem instanceof TextEdit)
+        onActivated: pane.paste.prepare()
+    }
     property bool passwordVisible: false
     readonly property bool remoteConnecting: backend.remoteReady && backend.remoteStatus === "connecting"
     readonly property string statusLabel: backend.remoteFileOnly ? "正在访问共享文件" : backend.remoteActive ? "正在控制本设备" :
@@ -157,6 +166,13 @@ Item {
                         }
                     }
                     OButton {
+                        objectName: "remotePaste"
+                        visible: pane.paste.active && !backend.remoteSending
+                        text: "粘贴发送"
+                        hint: "复制文件或图片后按 Ctrl+V，确认后发送"
+                        onClicked: pane.paste.prepare()
+                    }
+                    OButton {
                         objectName: "remoteSend"
                         text: backend.remoteSending ? "取消发送" : "选择文件"
                         reason: backend.remoteFilesReady ? "" : "手机尚未连接文件通道"
@@ -178,6 +194,18 @@ Item {
                         Layout.fillWidth: true
                         LabelText { text: "接收来自 " + backend.remotePeer + " 的文件"; font.weight: Font.DemiBold; Layout.fillWidth: true }
                         LabelText { text: backend.remoteIncoming; font.pixelSize: 12; color: Theme.muted; Layout.fillWidth: true }
+                    }
+                    OButton {
+                        objectName: "remoteCopyImage"
+                        visible: pane.paste.receivedCount === 1
+                        text: "复制为图片"
+                        onClicked: pane.paste.copyReceived(true)
+                    }
+                    OButton {
+                        objectName: "remoteCopyFiles"
+                        visible: pane.paste.receivedCount > 0 && pane.paste.receivedCount <= 64
+                        text: "复制文件"
+                        onClicked: pane.paste.copyReceived(false)
                     }
                     OButton {
                         objectName: "remoteReceive"

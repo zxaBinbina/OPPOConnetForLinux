@@ -70,6 +70,7 @@ class Worker:
                  "files_ready": self.sdk.active and self.sdk.can_transfer(), "file_only": self.sdk.file_only,
                  "session": self.session if self.sdk.active else "", "transfer": self.sdk.sender.status(),
                  "incoming": self.sdk.incoming_status(),
+                 "clipboard_interval": self.sdk.clipboard_interval(),
                  "device_code": self.registration.get("device_code", ""),
                  "history": self.receiver.history(),
                  "connection_stage": self.stage, "last_connection_failure": self.last_failure,
@@ -85,7 +86,8 @@ class Worker:
                 request = json.loads(line)
                 if request.get("action") in ("reload", "shutdown", "disconnect", "clear_history"):
                     self.actions.put(request["action"], timeout=1)
-                elif request.get("action") in ("send_files", "cancel_send", "cancel_receive"):
+                elif request.get("action") in ("send_files", "cancel_send", "cancel_receive",
+                                                "send_clipboard", "copy_received"):
                     self.actions.put(request, timeout=1)
             except (ValueError, AttributeError, queue.Full):
                 continue
@@ -108,6 +110,20 @@ class Worker:
                     self.sdk.sender.cancel()
             elif action.get("action") == "cancel_receive":
                 self.sdk.cancel_receive(action.get("token"))
+            elif action.get("action") in ("send_clipboard", "copy_received"):
+                try:
+                    interval = self.sdk.clipboard_interval()
+                    if not interval or interval != action.get("interval"):
+                        raise ValueError()
+                    if action["action"] == "send_clipboard":
+                        self.sdk.offer_files(action.get("files"), interval=interval, identities=action.get("identities"))
+                    else:
+                        token = action.get("token")
+                        saved = self.sdk.clipboard_files(token, interval)
+                        print(compact_json(dict(event="received_files", session=self.session,
+                                                interval=interval, token=token, files=saved)), flush=True)
+                except (ValueError, OSError):
+                    print(compact_json({"event": "message", "message": "剪贴板或文件状态已改变，请重试"}), flush=True)
             else:
                 try:
                     self.sdk.offer_files(action.get("files"))
@@ -216,7 +232,7 @@ class Worker:
                 for reply in self.browse_replies():
                     encrypted, _ = client.crypto.envelope(reply, key=key, include_realkey=True)
                     connection.send(compact_json(encrypted))
-                transfer = (self.sdk.sender.status(), self.sdk.incoming_status())
+                transfer = (self.sdk.sender.status(), self.sdk.incoming_status(), self.sdk.clipboard_interval())
                 progress = transfer != self.last_transfer and time.monotonic() - self.last_progress >= .25
                 if action or progress or was_active != self.sdk.active or events_before != self.sdk.events.total():
                     self.last_progress = time.monotonic()

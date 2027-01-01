@@ -109,6 +109,17 @@ class ProtocolTests(unittest.TestCase):
         a.close()
         self.assertTrue(b.acquire())
 
+    def test_file_urls_and_images_are_not_forwarded_as_automatic_plain_text(self):
+        reader = LinuxClipboard(Path("/unused"))
+        for extra in ("text/uri-list", "application/x-kde-cutselection", "image/png", "x-special/gnome-copied-files"):
+            with self.subTest(mime=extra), patch.object(reader, "_read", return_value="text/plain\n" + extra) as read:
+                self.assertEqual(reader.read(), "")
+                read.assert_called_once()
+        with patch.object(reader, "_read", side_effect=["text/plain", "ignored", "text/uri-list"]):
+            self.assertIsNone(reader.read())
+        with patch.object(reader, "_read", side_effect=["text/plain", "new", "text/plain"]):
+            self.assertEqual(reader.read(), "new")
+
 
 class DesktopTests(unittest.TestCase):
     def setUp(self):

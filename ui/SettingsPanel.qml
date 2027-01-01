@@ -316,7 +316,7 @@ OPanel {
                 }
                 Setting {
                     label: "远控剪贴板"
-                    info: "仅同步控制期间新复制的文本。锁屏和只看模式下暂停。"
+                    info: "同步新复制的文字。图片和文件在远控页手动发送或复制。锁屏和只看模式下暂停。"
                     reason: backend.remoteActive || backend.remoteBusy ? "请先结束当前远程连接" : ""
                     OSwitch {
                         objectName: "remoteClipboardSwitch"

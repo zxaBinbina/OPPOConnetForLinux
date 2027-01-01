@@ -11,6 +11,7 @@ from native_backend import PROJECT_ROOT
 
 class RemoteBridge(QObject):
     changed = Signal()
+    receivedFiles = Signal(object)
     message = Signal(str)
 
     def __init__(self, paths, *, attach=False, parent=None):
@@ -20,7 +21,8 @@ class RemoteBridge(QObject):
         self.values = self.settings.load()
         self.state = {"status": "disabled", "message": "", "ready": False, "active": False,
                       "busy": False, "device_code": "", "peer_name": "", "history": [],
-                      "file_only": False, "files_ready": False, "transfer": {}, "incoming": {}, "session": ""}
+                      "file_only": False, "files_ready": False, "transfer": {}, "incoming": {}, "session": "",
+                      "clipboard_interval": ""}
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         self.process.readyReadStandardOutput.connect(self._read)
@@ -64,8 +66,8 @@ class RemoteBridge(QObject):
 
     def send(self, action, **fields):
         if not self.attach and self.process.state() == QProcess.ProcessState.Running:
-            self.process.write((json.dumps({"action": action, **fields}, ensure_ascii=False) + "\n").encode())
-            return True
+            packet = (json.dumps({"action": action, **fields}, ensure_ascii=False) + "\n").encode()
+            return len(packet) <= 65536 and self.process.write(packet) == len(packet)
         return False
 
     def account_changed(self):
@@ -84,6 +86,9 @@ class RemoteBridge(QObject):
                 state = json.loads(line)
                 if state.get("event") == "message":
                     self.message.emit(str(state.get("message", "")))
+                    continue
+                if state.get("event") == "received_files":
+                    self.receivedFiles.emit(state)
                     continue
                 if state.get("event") != "state":
                     continue
