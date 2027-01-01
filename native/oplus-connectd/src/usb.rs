@@ -437,8 +437,10 @@ impl Slot {
     }
 
     #[cfg(test)]
-    pub async fn mock_loopback(&self) -> Arc<Link> {
-        let link = Arc::new(Link::new("unused".into(), "wired".into()));
+    pub async fn mock_loopback(&self, port: u16) -> Arc<Link> {
+        let mut route = Link::new("unused".into(), "wired".into());
+        route.port = port;
+        let link = Arc::new(route);
         *self.active.lock().await = Arc::downgrade(&link);
         link
     }
@@ -514,7 +516,7 @@ mod tests {
     #[tokio::test]
     async fn usb_requires_bound_identity_and_exact_route() {
         let slot = Slot::default();
-        let link = slot.mock_loopback().await;
+        let link = slot.mock_loopback(10152).await;
         let local = "127.0.0.1".parse().unwrap();
         let phone = "021122334455";
         let other = "02AACCDDEEFF";

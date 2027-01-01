@@ -3295,7 +3295,7 @@ async fn run_senseless_state_loop(
                     tokio::spawn(async move {
                         let attempt = async {
                             connect_to_phone_scp(&dev.last_ip, port, &name, &dev, store,
-                                OutboundAuthentication::SameAccount { credentials, session }, &connected).await?;
+                                OutboundAuthentication::SameAccount { credentials, session, usb: None }, &connected).await?;
                             wait_for_oaf_connection(&connected,&dev.device_id,std::time::Duration::from_secs(15)).await?;
                             anyhow::Ok(())
                         };
@@ -3767,8 +3767,9 @@ async fn main() -> anyhow::Result<()> {
                     tokio::spawn(async move {
                         let _pause = policy.pause();
                         connection_status("connecting", &[]);
-                        let link = if arg == "usb" || arg.starts_with("usb ") {
-                            match peers.usb.connect(arg[3..].trim(), scp_p).await {
+                        let (mode, serial) = arg.split_once(' ').unwrap_or((&arg, ""));
+                        let link = if matches!(mode, "usb" | "usb-manual") {
+                            match peers.usb.connect(serial.trim(), scp_p).await {
                                 Ok(link) => Some(link),
                                 Err(error) => {
                                     let choices = match &error { usb::Error::Choose(devices) => devices.as_slice(), _ => &[] };
@@ -3797,15 +3798,17 @@ async fn main() -> anyhow::Result<()> {
                             return;
                         };
                         let authentication = if let Some(usb) = &link {
-                            OutboundAuthentication::Usb(usb.clone())
+                            // Normal USB and LAN use the same registered account proof.
+                            // Never silently downgrade a failed OOB attempt to pairing.
+                            let same_account = if mode == "usb" {
+                                OutboundAuthentication::same_account(Some(usb.clone()))
+                            } else { None };
+                            same_account.unwrap_or_else(|| OutboundAuthentication::Usb(usb.clone()))
                         } else if target_ip != "127.0.0.1" {
-                            account::read_session().and_then(|session| {
-                                let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
-                                trustring::credentials_for_session(&session,now).filter(|credentials|credentials.registered)
-                                    .map(|credentials|OutboundAuthentication::SameAccount {credentials,session})
-                            }).unwrap_or(OutboundAuthentication::Manual)
+                            OutboundAuthentication::same_account(None).unwrap_or(OutboundAuthentication::Manual)
                         } else {OutboundAuthentication::Manual};
-                        if link.is_some() { connection_status("usb_confirm", &[]); }
+                        let usb_account = link.is_some() && matches!(&authentication, OutboundAuthentication::SameAccount { .. });
+                        if link.is_some() { connection_status(if usb_account {"usb_account"} else {"usb_confirm"}, &[]); }
                         let attempt = async {
                             let id = connect_to_phone_scp(&target_ip,target_port,&pc_name,&dev,store,authentication,&peers).await?;
                             wait_for_oaf_connection(&peers,&id,std::time::Duration::from_secs(15)).await?;
@@ -3818,7 +3821,7 @@ async fn main() -> anyhow::Result<()> {
                                 Ok(Ok(())) => connection_status("connected", &[]),
                                 Ok(Err(error)) => {
                                     warn!("Manual connection failed: {error}");
-                                    connection_status(if link.is_some() {"usb_failed"} else {"failed"}, &[]);
+                                    connection_status(if usb_account {"usb_account_failed"} else if link.is_some() {"usb_failed"} else {"failed"}, &[]);
                                 }
                                 Err(_) => connection_status("timeout", &[]),
                             },

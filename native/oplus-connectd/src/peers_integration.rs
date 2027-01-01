@@ -267,9 +267,9 @@ async fn usb_pairing() {
         policy.clone(),
     ));
     for accept in [false, true] {
-        let link = peers.usb.mock_loopback().await;
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = tcp.local_addr().unwrap().port();
+        let link = peers.usb.mock_loopback(port).await;
         let server = tokio::spawn(scp_phone(tcp, accept));
         let dial = connect_to_phone_scp(
             "127.0.0.1",
