@@ -837,6 +837,7 @@ async fn serve_datatrans(
             let mut thumbnails = thumbnails::Thumbnails::default();
             let mut new_files = material_flow::Inbox::default();
             let mut handoffs = handoff::Inbox::default();
+            let mut cast_drop = oshare_transfer::cast_drop::Slot::default();
             let mut pending_oshare_raw: Vec<String> = Vec::new();
             let clip_bridge = clipboard::ClipboardBridge::new();
             let (clip_tx, mut clip_rx) =
@@ -893,6 +894,8 @@ async fn serve_datatrans(
                     }
                     _ = account_tick.tick() => {
                         oshare_router.expire_requests();
+                        cast_drop.sync(&oshare_router, cast_servers.get(&0).map(|s| &s.launch),
+                            peers.selected(&oshare_router.peer_device_id)).await;
                         if let Some(s) = expand_session.as_mut() {
                             if peers.selected(&oshare_router.peer_device_id) != Some(s.launch.selection) {
                                 s.stop();
@@ -1468,6 +1471,23 @@ async fn serve_datatrans(
                                 }
                             }
                             "thumbnail" => thumbnails.request(arg, &oshare_router, &peers, peer.ip()),
+                            "cast_drop" => {
+                                if arg.len() > 32768 { continue; }
+                                let Ok(req) = serde_json::from_str::<oshare_transfer::cast_drop::Request>(arg) else { continue; };
+                                let Ok(ticket) = req.register(&oshare_router) else { continue; };
+                                let sent: anyhow::Result<()> = async {
+                                    let cipher = app_cipher.as_mut().ok_or_else(|| anyhow::anyhow!("disconnected"))?;
+                                    let peer_id = peer_dev_id.ok_or_else(|| anyhow::anyhow!("no phone"))?;
+                                    let selected = peers.selected(&oshare_router.peer_device_id);
+                                    let data = cast_drop.begin(req,ticket.clone(),&oshare_router,&friendly_name,
+                                        peer_id,cast_servers.get(&0).map(|s| &s.launch),selected).await?;
+                                    anyhow::ensure!(peers.selected(&oshare_router.peer_device_id)==selected,"device changed");
+                                    let enc = cipher.encrypt_frame(&data.encode()).map_err(|_| anyhow::anyhow!("encode"))?;
+                                    stream.write_all(&oaf::frame_tl_data(oaf::session_id::DATABUS_8,&enc)).await?;
+                                    Ok(())
+                                }.await;
+                                if sent.is_err() {ticket.finish("failed",None);}
+                            }
                             "cancel_transfer" => {
                                 oshare_router.cancel_transfer(arg).await;
                             }
@@ -2583,7 +2603,16 @@ async fn serve_datatrans(
                                                             let ready = oshare_router.init_info.is_some();
                                                             let management_ready = oshare_router.management_ready();
                                                             oshare_router.foreground = peers.selected(&oshare_router.peer_device_id).is_some();
-                                                            let replies = oshare_router.handle_data(sid, payload_for_router);
+                                                            let cast_reply = if decrypted.is_some() && oshare_router.ctrl_sid == Some(sid) {
+                                                                let local = stream.local_addr().map(|a|a.ip().to_string()).unwrap_or_default();
+                                                                let selection = peers.selected(&oshare_router.peer_device_id);
+                                                                cast_drop.receive(&mut oshare_router,payload_for_router,&local,peer.ip(),
+                                                                    cast_servers.get(&0).map(|s|&s.launch),selection).await
+                                                            } else {None};
+                                                            let replies = match cast_reply {
+                                                                Some(reply) => vec![reply],
+                                                                None => oshare_router.handle_data(sid, payload_for_router),
+                                                            };
                                                             if management_ready && !oshare_router.management_ready() {
                                                                 pending_oshare_raw.clear();
                                                                 peers.files_unavailable(&oshare_router.peer_device_id);

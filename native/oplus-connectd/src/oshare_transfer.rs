@@ -24,6 +24,9 @@ use tracing::{info, warn};
 use crate::oshare::OShareInitInfo;
 use crate::transfers::{Book, CountedWriter, Ticket};
 
+#[path = "cast_drop.rs"]
+pub(crate) mod cast_drop;
+
 #[path = "folder_stream.rs"]
 mod folder_stream;
 
@@ -176,6 +179,7 @@ pub struct UploadFileItem {
     pub file_id: String,
     pub file_name: String,
     pub local_path: PathBuf,
+    alias: Option<String>,
     pub size: u64,
     pub mime_type: String,
     pub target_path: Option<String>,
@@ -234,7 +238,7 @@ impl UploadTask {
                     "size": f.size,
                     "mimeType": f.mime_type,
                     "fileId": f.file_id,
-                    "filePath": f.local_path.to_string_lossy(),
+                    "filePath": f.alias.as_deref().map(std::borrow::Cow::Borrowed).unwrap_or_else(|| f.local_path.to_string_lossy()),
                     "targetPath": target,
                     "createTime": now_ms,
                     "isFolder": f.folder.is_some()
@@ -285,8 +289,13 @@ impl Drop for OShareUploadServer {
 
 impl OShareUploadServer {
     pub async fn cancel(&self, task_id: &str) {
-        if self.tasks.lock().await.remove(task_id).is_some() {
-            let _ = self.cancel_tx.send(task_id.to_owned());
+        let mut tasks = self.tasks.lock().await;
+        // Cast drops have a desktop ticket and a distinct phone-assigned wire ID.
+        let wire = tasks.iter().find_map(|(wire, task)|
+            (task.ticket.as_ref().map(Ticket::id).unwrap_or(wire) == task_id).then(|| wire.clone()));
+        if let Some(id) = wire {
+            tasks.remove(&id);
+            let _ = self.cancel_tx.send(id);
         }
     }
 
@@ -355,11 +364,7 @@ impl OShareUploadServer {
         let task = tokio::task::spawn_blocking(move ||
             prepare_upload(local_paths, name, &target, ticket, folders)).await??;
         if let Some(t) = &task.ticket { t.check()?; t.set_total(task.total_size()); }
-        self.tasks
-            .lock()
-            .await
-            .insert(task.task_id.clone(), task.clone());
-        self.pending_ws_tx.send(task.clone()).map_err(|_| anyhow!("upload session closed"))?;
+        self.enqueue(&task).await?;
         Ok(task)
     }
 
@@ -403,7 +408,7 @@ impl OShareUploadServer {
                 file_id: format!("{}", now_ns.wrapping_add(1)),
                 mime_type: guess_mime(&file_name).to_string(),
                 file_name,
-                local_path,
+                local_path, alias: None,
                 size: meta.len(),
                 target_path: Some(remote_path.clone()),
                 op_file_path: Some(remote_path),
@@ -411,11 +416,7 @@ impl OShareUploadServer {
                 stamp: (&meta).into(), folder: None,
             }],
         };
-        self.tasks
-            .lock()
-            .await
-            .insert(task.task_id.clone(), task.clone());
-        self.pending_ws_tx.send(task.clone()).map_err(|_| anyhow!("upload session closed"))?;
+        self.enqueue(&task).await?;
         Ok(task)
     }
 }
@@ -759,7 +760,7 @@ fn prepare_upload(roots: Vec<PathBuf>, sender_name: String, target: &str,
             let destination_path = format!("{}/{}", destination.trim_end_matches('/'), relative);
             files.push(UploadFileItem {
                 file_id: now_ns.wrapping_add(files.len() as u64 + 1).to_string(),
-                file_name: name.to_string(), mime_type: guess_mime(name).to_string(), local_path: path,
+                file_name: name.to_string(), mime_type: guess_mime(name).to_string(), local_path: path, alias: None,
                 size: folder.as_ref().map_or(stamp.size, |f| f.size), stamp, folder,
                 target_path: Some(destination_path), op_file_path: None, upt_stamp: None,
             });
@@ -795,7 +796,7 @@ fn terminal_status(command: &str, body: &serde_json::Value) -> Option<&'static s
 
 fn task_identifier(v: &serde_json::Value) -> String {
     v.get("taskId").and_then(|t| t.as_str().map(str::to_owned)
-        .or_else(|| t.as_u64().map(|n| n.to_string()))).unwrap_or_default()
+        .or_else(|| t.as_i64().map(|n| n.to_string())).or_else(|| t.as_u64().map(|n| n.to_string()))).unwrap_or_default()
 }
 
 fn parse_query_param(query: &str, key: &str) -> Option<String> {
@@ -1892,7 +1893,7 @@ pub(crate) mod tests {
             files: vec![UploadFileItem {
                 file_id: "12346".to_string(),
                 file_name: "笔记.txt".to_string(),
-                local_path: PathBuf::from("/tmp/笔记.txt"),
+                local_path: PathBuf::from("/tmp/笔记.txt"), alias: None,
                 size: 42,
                 mime_type: "application/octet-stream".to_string(),
                 target_path: Some("/storage/emulated/0/Documents/笔记.txt".to_string()),

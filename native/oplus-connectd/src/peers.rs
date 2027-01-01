@@ -125,7 +125,7 @@ impl Peers {
             .devices
             .push(json!({"device_id":id, "peer":peer.to_string(),
             "transport":if usb {"usb"} else {"lan"}, "file_ready":false, "management_ready":false,
-            "key_mouse_api":1,"expand_api":2,"notification_api":2,"handoff_api":1,
+            "key_mouse_api":1,"expand_api":2,"notification_api":2,"handoff_api":1,"cast_drop_api":1,
             "device_type":mobile.kind,"device_name":mobile.name}));
         self.publish(&mut state, first);
         Some(Connection {
@@ -299,7 +299,8 @@ impl Peers {
 pub fn oshare_event(id: &str, plain: &[u8]) -> Option<String> {
     let mut body: Value = serde_json::from_slice(plain).ok()?;
     // Bootstrap credentials belong only to the authenticated transport.
-    if body["api"] == "init.connected"
+    if (body["api"] == "websocket.request" && body["body"]["method"] == "downloadFile")
+        || body["api"] == "init.connected"
         || body.get("result").is_some_and(|result| {
             ["clientPriKey", "clientCert", "caCert"]
                 .iter()
