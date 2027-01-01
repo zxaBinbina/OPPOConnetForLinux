@@ -65,6 +65,7 @@ Item {
         onNewWindowRequested: request => page.host.preview(request.requestedUrl.toString())
         onWindowCloseRequested: page.host.close()
         onPermissionRequested: permission => permission.deny()
+        onFileSystemAccessRequested: request => request.reject()
         onLoadingChanged: event => {
             if (event.status === WebEngineView.LoadFailedStatus) page.failed = true
         }

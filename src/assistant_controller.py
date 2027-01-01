@@ -348,6 +348,15 @@ class Assistant(QObject):
             del self._files[index]
             self._notify("")
 
+    @Slot(int, result="QVariantMap")
+    def preview(self, index):
+        if not self._current() or not 0 <= index < len(self._files):
+            return {}
+        import base64
+        item = self._files[index]
+        image = "data:image/jpeg;base64," + base64.b64encode(item.image).decode() if item.image else ""
+        return dict(name=item.name, text=item.text, image=image)
+
     def _finish_work(self, tag, data, error):
         if tag != self._tag or not self._current():
             return
