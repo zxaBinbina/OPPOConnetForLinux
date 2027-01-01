@@ -8,6 +8,8 @@ pub struct PairedDevice {
     pub device_id: String,
     pub device_name: String,
     pub model_id: String,
+    #[serde(default)]
+    pub device_type: u8,
     pub ksc_hex: String,
     pub ksc_alias_hex: String,
     pub last_ip: String,
@@ -15,6 +17,30 @@ pub struct PairedDevice {
     pub last_lan_ip: String,
     #[serde(default)]
     pub account_digest: String,
+}
+
+/// Only refresh display metadata from the SCP exchange whose pairing the
+/// authenticated OAF connection subsequently confirmed.
+#[derive(Clone, Debug)]
+pub(crate) struct Mobile {
+    pub name: String,
+    pub kind: u8,
+}
+
+impl Mobile {
+    pub fn from_pairing(pairing: Option<&PairedDevice>) -> Self {
+        let kind = if pairing.is_some_and(|p| p.device_type == 10) {
+            10
+        } else {
+            8
+        };
+        let name = pairing
+            .map(|p| p.device_name.trim())
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+            .unwrap_or(if kind == 10 { "Pad" } else { "Phone" })
+            .to_owned();
+        Self { name, kind }
+    }
 }
 
 fn is_lan_ip(ip: &str) -> bool {
@@ -92,6 +118,9 @@ impl PairedDeviceStore {
             }
             if dev.model_id.is_empty() {
                 dev.model_id = existing.model_id.clone();
+            }
+            if !matches!(dev.device_type, 8 | 10) {
+                dev.device_type = existing.device_type;
             }
             if dev.account_digest.is_empty() {
                 dev.account_digest = existing.account_digest.clone();

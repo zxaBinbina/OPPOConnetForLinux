@@ -365,6 +365,7 @@ async fn handle_scp_client(
     let mut scp_session_id = None;
     let mut peer_device_name = String::new();
     let mut peer_model_id = String::new();
+    let mut peer_type = 0;
     let mut peer_protocol_id = String::new();
     let handshake_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut candidate: Option<store::PairedDevice> = None;
@@ -536,6 +537,7 @@ async fn handle_scp_client(
                                         info!("  -> ScpSyncData: {:?}", sync);
                                         peer_device_name = sync.device_name.clone();
                                         peer_model_id = sync.model_id.clone();
+                                        peer_type = if matches!(sync.device_type, 8 | 10) { sync.device_type as u8 } else { 0 };
                                         let wants_oob = sync.key_type == scp::key_type::OOBKEY
                                             || (sync.key_type == scp::key_type::BOTH && sync.active_trigger_mode == 0);
                                         automatic = wants_oob && sync.active_trigger_mode == 0;
@@ -600,6 +602,7 @@ async fn handle_scp_client(
                                                 device_id: sec.device_id.to_uppercase(),
                                                 device_name: peer_device_name.clone(),
                                                 model_id: peer_model_id.clone(),
+                                                device_type: peer_type,
                                                 ksc_hex: hex::encode(&sec.ksc),
                                                 ksc_alias_hex: hex::encode(&sec.ksc_alias),
                                                 last_ip: peer
@@ -822,6 +825,7 @@ async fn serve_datatrans(
             let mut app_cipher: Option<databus::AppCipher> = None;
             let mut pending_auth: Option<(Vec<u8>, [u8; 8], i64)> = None;
             let mut peer_dev_id: Option<[u8; 6]> = None;
+            let mut mobile = store::Mobile::from_pairing(None);
             let mut oob_account_binding: Option<serde_json::Value> = None;
             let mut account_tick = tokio::time::interval(std::time::Duration::from_secs(1));
             let mut oshare_provider_agent_id: Option<u16> = None;
@@ -967,6 +971,7 @@ async fn serve_datatrans(
                                 let target = key_mouse::Target {
                                     selection: peers.selected(&oshare_router.peer_device_id),
                                     peer: peer_id, local_ip: local.ip(), phone_ip: peer.ip(),
+                                    mobile: &mobile,
                                     name: &friendly_name, usb: oshare_router.usb.as_deref(),
                                     interactive: phone_display.interactive(),
                                 };
@@ -1968,7 +1973,8 @@ async fn serve_datatrans(
                                             if let Err(error) = store.confirm(id) {
                                                 warn!("Cannot persist authenticated device: {error}"); return;
                                             }
-                                            connection = peers.register(id, peer.ip(), usb.is_some());
+                                            mobile = store::Mobile::from_pairing(store.devices.get(id));
+                                            connection = peers.register_mobile(id, peer.ip(), usb.is_some(), &mobile);
                                             drop(store);
                                             if connection.is_none() { return; }
                                             let pref = cast_unlock::Preference::verified(id, oob_account_binding.as_ref());
@@ -3315,6 +3321,7 @@ async fn run_senseless_state_loop(
                     let Some(credentials) = trustring::credentials_for_session(&session, instant).filter(|value|value.registered) else { continue; };
                     let mut dev = device_store.read().await.devices.get(&candidate.device_id).cloned().unwrap_or(store::PairedDevice {
                         device_id:candidate.device_id.clone(), device_name:candidate.device_name.clone(), model_id:candidate.model_id.clone(),
+                        device_type:0,
                         ksc_hex:String::new(), ksc_alias_hex:String::new(), last_ip:candidate.ip.clone(),
                         last_lan_ip:candidate.ip.clone(), account_digest:candidate.account_digest.clone(),
                     });

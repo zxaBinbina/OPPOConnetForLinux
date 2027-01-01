@@ -65,6 +65,7 @@ pub struct Target<'a> {
     pub peer: [u8; 6],
     pub local_ip: IpAddr,
     pub phone_ip: IpAddr,
+    pub mobile: &'a crate::store::Mobile,
     pub name: &'a str,
     pub usb: Option<&'a Link>,
     pub interactive: bool,
@@ -76,7 +77,7 @@ impl Target<'_> {
             "connection_type": if self.usb.is_some() { 32 } else { 16 },
             "local_device_id": paths::device_id(), "local_device_name": self.name, "local_device_type": 1,
             "local_ip": self.local_ip, "remote_device_id": hex::encode_upper(self.peer),
-            "remote_device_ip": self.phone_ip, "remote_device_name": "Phone", "remote_device_type": 8,
+            "remote_device_ip": self.phone_ip, "remote_device_name": self.mobile.name, "remote_device_type": self.mobile.kind,
             "mode": 0, "socket_port": port, "version": "17.100.15",
             "randomPwd": password, "testData": challenge,
         });

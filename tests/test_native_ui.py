@@ -644,7 +644,8 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.ctrl._active_device = "aa"
             self.ctrl.update(self.ctrl.connectionChanged, connected=True, multiDevice=True, onlineCount=2,
                              running=True, hasPaired=True, transport="usb", deviceName="测试手机",
-                             devices=[{"name": "测试手机", "connected": True}, {"name": "平板", "connected": True}])
+                             devices=[{"name": "测试手机", "connected": True},
+                                      {"name": "平板", "connected": True, "tablet": True}])
             QTest.qWait(300)
             self.screenshot("devices")
             self.click("useDevice-1")

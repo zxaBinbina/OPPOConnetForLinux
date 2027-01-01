@@ -337,6 +337,7 @@ pub(crate) async fn connect_to_phone_scp(
     if let Ok(sync) = scp::ScpSyncData::decode(w_sync.data.as_slice()) {
         if !sync.device_name.is_empty() { updated.device_name = sync.device_name; }
         if !sync.model_id.is_empty() { updated.model_id = sync.model_id; }
+        if matches!(sync.device_type, 8 | 10) { updated.device_type = sync.device_type as u8; }
     }
 
     // 6. OOB also sends "interact hello"; its selected key type suppresses the dialog.

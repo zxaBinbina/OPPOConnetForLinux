@@ -115,7 +115,9 @@ Item {
                         anchors.centerIn: parent
                         anchors.verticalCenterOffset: page.multi ? 5 : -6
                         online: card.online
-                        width: Math.min((parent.height - 28) * 114 / 253, page.multi ? (page.wide ? 65 : 49)
+                        tablet: !!card.modelData.tablet
+                        width: tablet ? Math.min(parent.width * 0.8, parent.height * 1.05, 300)
+                            : Math.min((parent.height - 28) * 114 / 253, page.multi ? (page.wide ? 65 : 49)
                             : Window.width >= 1440 && Window.height >= 800 ? 169 : page.wide || Window.height >= 640 ? 114 : 86)
                     }
                 }
@@ -204,7 +206,7 @@ Item {
                     anchors.bottom: parent.bottom
                     Repeater {
                         model: [{name: "文件管理", icon: "file_management", route: "files"},
-                                {name: "手机投屏", icon: "screen_mirroring", route: "mirror"},
+                                {name: card.modelData.tablet ? "平板投屏" : "手机投屏", icon: "screen_mirroring", route: "mirror"},
                                 {name: "屏幕协同", icon: "screen_collaboration", route: "extend"},
                                 {name: "内容同步", icon: "content_synchronization", route: "sync"}]
                         delegate: AbstractButton {

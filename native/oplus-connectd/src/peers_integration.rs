@@ -170,6 +170,7 @@ async fn scp_phone(listener: TcpListener, accept: bool) {
             );
             let response = scp::ScpSyncData {
                 device_name: "Test USB".into(),
+                device_type: 10,
                 key_type: sync.key_type,
                 ..Default::default()
             };
@@ -311,8 +312,11 @@ async fn usb_pairing() {
         )
         .unwrap();
         assert_eq!(status["devices"][1]["transport"], "usb");
+        assert_eq!(status["devices"][1]["device_type"], 10);
+        assert_eq!(status["devices"][0]["device_type"], 8);
         let saved = store::PairedDeviceStore::load();
         assert_eq!(saved.devices[USB_ID].device_name, "Test USB");
+        assert_eq!(saved.devices[USB_ID].device_type, 10);
         assert_eq!(saved.find_ksc_by_device_id(lan), Some(vec![3; 16]));
         commands
             .send(peers.scoped(&format!("peer {USB_ID} disconnect")))

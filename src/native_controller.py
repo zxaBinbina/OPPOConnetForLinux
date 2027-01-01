@@ -364,13 +364,15 @@ class NativeController(QObject):
             self.data["logs"] = (self.data["logs"] + "\n" + useful)[-14000:]
 
     def _device_list(self, connected, current_id, online=()):
-        # Only display names and status belong in the QML model.
+        # Never send raw pairing records or network identifiers to QML.
         try:
             store = json.loads((self.paths.config / "paired_devices.json").read_text())
         except (OSError, ValueError):
             store = {}
         entries = store.get("devices") if isinstance(store, dict) else None
-        paired = {key: str(value.get("device_name") or "手机")
+        tablets = {key.casefold() for key, value in (entries.items() if isinstance(entries, dict) else ())
+                   if isinstance(value, dict) and value.get("device_type") == 10}
+        paired = {key: str(value.get("device_name") or ("平板" if key.casefold() in tablets else "手机"))
                   for key, value in (entries.items() if isinstance(entries, dict) else ())
                   if key and isinstance(value, dict)}
         if connected:
@@ -381,11 +383,21 @@ class NativeController(QObject):
         ids = {key.casefold(): key for key in paired}
         if connected:
             for key in online:
-                if key not in ids:
-                    paired[key] = "手机"
+                entry = online[key]
+                if entry.get("device_type") == 10:
+                    tablets.add(key)
+                elif entry.get("device_type") == 8:
+                    tablets.discard(key)
+                if not isinstance(entries, dict) or ids.get(key) not in entries:
+                    name = entry.get("device_name")
+                    paired[ids.get(key, key)] = (name if isinstance(name, str) and name else
+                                                  "平板" if key in tablets else "手机")
         self._targets = sorted(paired, key=lambda key: (key != current_id, key.casefold() not in online))
         devices = [{"name": paired[key], "connected": connected and (key == current_id or key.casefold() in online)}
                    for key in self._targets]
+        for key, item in zip(self._targets, devices):
+            if key.casefold() in tablets:
+                item["tablet"] = True
         return dict(devices=devices, hasPaired=bool(devices),
                     deviceName=devices[0]["name"] if devices else "手机")
 

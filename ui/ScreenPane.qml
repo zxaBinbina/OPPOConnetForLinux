@@ -11,6 +11,7 @@ Item {
     readonly property string offline: backend.connected ? "" : "请先连接手机"
     readonly property bool active: sharing ? backend.expandActive || backend.keyMouse.running : backend.cast.mirror
     property bool gaming: backend.cast.game
+    readonly property bool tablet: !!(backend.devices.length && backend.devices[0].tablet)
     readonly property string blocked: offline || (backend.cast.pending ? "正在建立投屏窗口" :
         sharing && backend.castActive ? "请先结束手机投屏" :
         !sharing && (backend.expandActive || backend.keyMouse.running) ? "请先结束屏幕协同" :
@@ -122,7 +123,9 @@ Item {
             PhoneVisual {
                 visible: !pane.sharing
                 anchors.centerIn: parent
-                width: Math.min(parent.height * 0.4, 155)
+                tablet: pane.tablet
+                width: tablet ? Math.min(parent.width * 0.85, parent.height * 1.1, 310)
+                              : Math.min(parent.height * 0.4, 155)
                 showClock: true
             }
             KeyMousePad {

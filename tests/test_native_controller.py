@@ -118,6 +118,15 @@ class StartupReconnectTests(unittest.TestCase):
         path.write_text('{"devices":null}')
         self.assertFalse(self.controller._device_list(False, "")["hasPaired"])
 
+    def test_device_kind_comes_from_confirmed_metadata_and_preserves_private_fields(self):
+        path = self.paths.config / "paired_devices.json"
+        path.write_text(json.dumps({"devices": {"AB": {"device_type": 10, "ksc_hex": "private"}}}))
+        off = self.controller._device_list(False, "")
+        self.assertEqual(off["devices"], [{"name": "平板", "connected": False, "tablet": True}])
+        active = self.controller._device_list(True, "cd", {"cd": {"device_type": 10, "device_name": "设备 A"}})
+        self.assertEqual(active["devices"][0], {"name": "设备 A", "connected": True, "tablet": True})
+        self.assertNotIn("private", str(active))
+
     def test_dual_phones_switch_and_confirm_by_identity_after_reordering(self):
         c = self.controller
         c.attach = True

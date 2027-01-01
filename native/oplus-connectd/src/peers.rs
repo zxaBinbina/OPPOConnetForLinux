@@ -96,11 +96,22 @@ impl Peers {
         self.write("oplus-connectd-state.json", &status);
     }
 
+    #[cfg(test)]
     pub fn register(
         self: &Arc<Self>,
         device_id: &str,
         peer: IpAddr,
         usb: bool,
+    ) -> Option<Connection> {
+        self.register_mobile(device_id, peer, usb, &crate::store::Mobile::from_pairing(None))
+    }
+
+    pub fn register_mobile(
+        self: &Arc<Self>,
+        device_id: &str,
+        peer: IpAddr,
+        usb: bool,
+        mobile: &crate::store::Mobile,
     ) -> Option<Connection> {
         let id = crate::discovery::normalize_protocol_device_id(device_id)?;
         let mut state = self.lock();
@@ -112,7 +123,7 @@ impl Peers {
             .devices
             .push(json!({"device_id":id, "peer":peer.to_string(),
             "transport":if usb {"usb"} else {"lan"}, "file_ready":false, "management_ready":false,
-            "key_mouse_api":1}));
+            "key_mouse_api":1,"device_type":mobile.kind,"device_name":mobile.name}));
         self.publish(&mut state, first);
         Some(Connection {
             peers: self.clone(),
