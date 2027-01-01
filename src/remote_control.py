@@ -12,7 +12,8 @@ import tempfile
 
 
 REMOTE_DEFAULTS = {"enabled": False, "allow_password": True, "lock_after_end": True, "password": "",
-                   "share_directory": "", "share_identity": "", "clipboard": False, "unlock_prompt": False}
+                   "share_directory": "", "share_identity": "", "clipboard": False, "unlock_prompt": False,
+                   "privacy_screen": False}
 
 
 class RemoteSettingsStore:

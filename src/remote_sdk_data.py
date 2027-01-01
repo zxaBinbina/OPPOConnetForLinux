@@ -8,8 +8,13 @@ from remote_desktop_services import lock_result
 from remote_sdk_files import MAX_FILE_SIZE
 
 
+def privacy_reply(active):
+    return compact_json({"dateTransEvent": "3002", "dateTransType": "privacyMode",
+                         "dateTransMsgBody": {"isOpen": "1" if active else "0"}}).encode()
+
+
 def desktop_status_reply(data, *, screen_locked=None, allow_files=False, set_sound_mute=None,
-                         request_prompt=None):
+                         request_prompt=None, desktop=None):
     if len(data) > 8192:
         return None
     try:
@@ -46,8 +51,12 @@ def desktop_status_reply(data, *, screen_locked=None, allow_files=False, set_sou
         response_fields["isSend"] = 1000
         body = {"taskId": task, "totalFiles": 0, "totalSize": 0, "isAllPic": False, "fileSavePath": ""}
     elif kind == "privacyMode":
-        event, result_type = "3002", kind
-        body = {"isOpen": "0"}
+        offer = request.get("dateTransMsgBody")
+        value = offer.get("isOpen") if isinstance(offer, dict) else None
+        if desktop and type(value) is int and value in (0, 1):
+            if desktop.request_privacy(bool(value), 'data'):
+                return None  # Reply only when KWin confirms presentation.
+        return privacy_reply(desktop and desktop.privacy and desktop.privacy.active)
     elif kind in ("queryLockStatus", "quickLogin") and screen_locked is not None:
         locked = screen_locked()
         request_id = request.get("messageId")

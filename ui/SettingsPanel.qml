@@ -337,6 +337,17 @@ OPanel {
                     }
                 }
                 Setting {
+                    label: "允许远控隐私屏"
+                    info: "需启用 KWin 6.8 的 OPPO 互联远控隐私屏特效。手机可遮挡本机桌面，按 Esc 恢复。"
+                    reason: backend.remoteActive || backend.remoteBusy ? "请先结束当前远程连接" : ""
+                    OSwitch {
+                        objectName: "remotePrivacyScreenSwitch"
+                        checked: backend.remotePrivacyScreen
+                        Accessible.name: "允许远控隐私屏"
+                        onToggled: backend.setRemotePrivacyScreen(checked)
+                    }
+                }
+                Setting {
                     label: "结束后锁定电脑屏幕"
                     info: "仅在已授予桌面控制权的连接结束时锁屏。"
                     reason: backend.remoteActive || backend.remoteBusy ? "请先结束当前远程连接" : ""

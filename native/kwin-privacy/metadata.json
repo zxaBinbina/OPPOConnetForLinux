@@ -1,0 +1,10 @@
+{
+    "KPlugin": {
+        "Name": "OPPO Connect remote privacy",
+        "Name[zh_CN]": "OPPO 互联远控隐私屏",
+        "Description": "Cover local outputs during authorized remote desktop sharing. Esc reveals the desktop.",
+        "Description[zh_CN]": "授权远控期间遮挡本机显示器。按 Esc 恢复显示。",
+        "Category": "Tools",
+        "EnabledByDefault": false
+    }
+}

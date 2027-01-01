@@ -176,6 +176,7 @@ class NativeController(QObject):
     remoteShare = value_property("remoteShare", str, remoteChanged)
     remoteClipboard = value_property("remoteClipboard", bool, remoteChanged)
     remoteUnlockPrompt = value_property("remoteUnlockPrompt", bool, remoteChanged)
+    remotePrivacyScreen = value_property("remotePrivacyScreen", bool, remoteChanged)
     remoteFilesReady = value_property("remoteFilesReady", bool, remoteChanged)
     remoteFileOnly = value_property("remoteFileOnly", bool, remoteChanged)
     remoteSending = value_property("remoteSending", bool, remoteChanged)
@@ -1526,6 +1527,7 @@ class NativeController(QObject):
                     remoteAllowPassword=settings["allow_password"], remoteLockAfterEnd=settings["lock_after_end"],
                     remoteShare=settings["share_directory"], remoteClipboard=settings["clipboard"],
                     remoteUnlockPrompt=settings["unlock_prompt"],
+                    remotePrivacyScreen=settings["privacy_screen"],
                     remoteFilesReady=bool(state["active"] and state.get("files_ready")),
                     remoteFileOnly=bool(state["active"] and state.get("file_only")),
                     remoteTransfer=label, remoteSending=bool(state["active"] and transfer.get("busy")),
@@ -1548,6 +1550,11 @@ class NativeController(QObject):
     def setRemoteUnlockPrompt(self, enabled):
         if not self.remoteActive and not self.remoteBusy:
             self._remote_bridge.configure(unlock_prompt=enabled)
+
+    @Slot(bool)
+    def setRemotePrivacyScreen(self, enabled):
+        if not self.remoteActive and not self.remoteBusy:
+            self._remote_bridge.configure(privacy_screen=enabled)
 
     @Slot()
     def prepareRemoteSend(self):

@@ -8,7 +8,7 @@ from collections import Counter
 from secrets import compare_digest
 
 from remote_protocol import MAX_DATAGRAM, ProtocolError
-from remote_sdk_data import desktop_status_reply
+from remote_sdk_data import desktop_status_reply, privacy_reply
 from remote_sdk_direct import SdkDirectPeers
 from remote_sdk_endpoints import parse_sdk_endpoints
 from remote_sdk_files import RemoteFileReceiver
@@ -95,9 +95,14 @@ class SdkReceiverBackend:
             self.services = self.services_factory()
         host.desktop_services = self.services
         self.services.set_control(host.controlling and host.screen_switch_deadline is None)
-        self.services.tick()
+        self.services.tick(controlling=host.controlling)
         data = self._business(4)
         if data and len(data.pending) < data.max_pending - 2:
+            if self.services.privacy:
+                active = self.services.privacy.pop('data')
+                if active is not None:
+                    data.send_data(privacy_reply(active))
+                    return
             report = self.services.changed_report()
             if report:
                 data.send_data(report)
@@ -206,6 +211,7 @@ class SdkReceiverBackend:
                         return None
         services = self.services if self.desktop_active and not self.file_only else None
         return desktop_status_reply(data, allow_files=self.can_transfer(),
+                                    desktop=services,
                                     screen_locked=services.status if services else None,
                                     request_prompt=services.request_prompt if services else None,
                                     set_sound_mute=self._set_sound_mute)

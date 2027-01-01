@@ -56,10 +56,11 @@ def lock_result(action, request_id, locked):
 class DesktopServices:
     """Poll on one bounded worker so a slow compositor never stalls the media socket."""
 
-    def __init__(self, *, clipboard=None, screen=None, unlock_prompt=False, lock_after_end=False,
+    def __init__(self, *, clipboard=None, screen=None, unlock_prompt=False, lock_after_end=False, privacy=None,
                  clock=time.monotonic):
         self.clock = clock
         self.screen = screen or ScreenSaver()
+        self.privacy = privacy
         self.unlock_prompt, self.lock_after_end = unlock_prompt, lock_after_end
         self.clipboard = clipboard if clipboard and clipboard.acquire() else None
         self.protocol = TextClipboard(clock)
@@ -109,7 +110,7 @@ class DesktopServices:
                     pass
         return locked, None, False
 
-    def tick(self):
+    def tick(self, *, controlling=None):
         if self.closed:
             return
         now = self.clock()
@@ -126,6 +127,11 @@ class DesktopServices:
                     self.protocol.observe(text)
         if self.status() is not False:
             self.protocol.reset()
+        if self.privacy:
+            # Temporary input suspension during a video change must not reveal
+            # the local desktop while the same controller is still authorized.
+            authorized = self.control if controlling is None else controlling
+            self.privacy.tick(authorized and self.status() is False)
         if not self.pending and now >= self.next_poll:
             self.next_poll = now + (.45 if self.clipboard and self.control else 1)
             incoming, self.protocol.to_write = self.protocol.to_write, None
@@ -136,6 +142,11 @@ class DesktopServices:
     def receive(self, message):
         if self.control and self.status() is False:
             self.protocol.receive(message)
+
+    def request_privacy(self, enabled, channel):
+        if not self.privacy or self.closed or enabled and (not self.control or self.status() is not False):
+            return False
+        return self.privacy.request(enabled, channel)
 
     def changed_report(self):
         locked = self.status()
@@ -151,6 +162,8 @@ class DesktopServices:
         self.closed = True
         self.interval.set()
         self.protocol.reset()
+        if self.privacy:
+            self.privacy.close()
         self.worker.shutdown(wait=True, cancel_futures=True)
         if self.clipboard:
             self.clipboard.close()

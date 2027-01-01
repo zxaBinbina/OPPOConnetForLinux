@@ -23,6 +23,7 @@ from remote_cloud import CloudConfig, RemoteCloudClient, compact_json, decode_fo
 from remote_control import RemoteSettingsStore
 from remote_clipboard import LinuxClipboard
 from remote_desktop_services import DesktopServices, lock_action
+from remote_privacy import RemotePrivacy
 from remote_protocol import ProtocolError
 from remote_sdk_backend import SdkReceiverBackend
 from remote_sdk_sound import MonitorAudio
@@ -149,6 +150,7 @@ class Worker:
         self.sdk.share_directory = settings["share_directory"]
         self.sdk.share_identity = settings["share_identity"]
         self.sdk.services_factory = lambda: DesktopServices(
+            privacy=RemotePrivacy() if settings["privacy_screen"] else None,
             clipboard=LinuxClipboard(self.paths.runtime) if settings["clipboard"] else None,
             unlock_prompt=settings["unlock_prompt"], lock_after_end=settings["lock_after_end"])
         self.receiver.enabled = settings["enabled"]
@@ -342,9 +344,10 @@ def main():
         print(compact_json({"configuration": True, "receiver_ready": False,
                             "pending_live_validation": ["sustained desktop video and input", "transport fallback",
                                                        "file browsing and transfer", "text clipboard",
-                                                       "screen lock status and prompt", "stream profile changes"],
+                                                       "screen lock status and prompt", "stream profile changes",
+                                                       "KWin 6.8 privacy effect with a physical monitor"],
                             "missing": ["VP8 slices and AV1", "ORTC business signaling",
-                                        "privacy screen", "one-key unlock"],
+                                        "one-key unlock"],
                             "available_protocols": ["oray-v3", "oray-v3-handshake", "oray-legacy-reliable",
                                                     "private-kcp-20", "sdk-business-20", "sdk-udp-registration",
                                                     "sdk-register-and-route", "sdk-desktop-plugin-handshake",
@@ -354,7 +357,7 @@ def main():
                                                     "desktop-size-limit", "desktop-fps-limit",
                                                     "desktop-frame-feedback", "remote-files-4001-4004",
                                                     "sdk-file-transfer", "clipboard-text-v1-v2",
-                                                    "screen-lock-status"],
+                                                    "screen-lock-status", "kwin-privacy-optional"],
                             "network_requests": 0}))
         return
     paths = NativePaths.default()

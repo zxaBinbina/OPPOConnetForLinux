@@ -63,6 +63,7 @@ class SdkDesktopHost:
         self.discard_setup_tail = False
         self.controlling = True
         self.desktop_services = None
+        self.privacy_check = None
         self.screen_switch_deadline = None
         self.receiver = SdkPeerReceiver(self._control, receive_sequence=receive_sequence)
         self.handshake = HostPluginHandshake(self._send_sdk, permission_data=permission_data)
@@ -199,7 +200,7 @@ class SdkDesktopHost:
             return message
         if tag == SCREEN_LIST and not message.body:
             return message
-        if tag in PRIVACY and len(message.body) in (0, 4):
+        if tag in PRIVACY and tag != (0xF2, 0x0C) and not message.body:
             return message
         # A lock LED sync can generate key presses. Never queue it before consent.
         if message.group == 0xF2 and message.kind in (0x4A, 0x4C):
@@ -259,6 +260,23 @@ class SdkDesktopHost:
             self.desktop_services.set_control(False)
         return True
 
+    def _privacy_reply(self, kind, enabled):
+        self._send_desktop(DesktopMessage(1, kind, struct.pack('<I', int(bool(enabled)))).encode())
+
+    def _privacy_updates(self):
+        service = self.desktop_services
+        privacy = service.privacy if service else None
+        if self.privacy_check is not None and (
+                service and (not privacy or privacy.supported is not None)
+                or self.clock() >= self.privacy_check):
+            self.privacy_check = None
+            self._privacy_reply(0x33, privacy and privacy.supported and self.controlling)
+            return
+        if privacy:
+            value = privacy.pop('desktop')
+            if value is not None:
+                self._privacy_reply(0x32, value)
+
     def _desktop_message(self, message):
         tag = (message.group, message.kind)
         if message.group == 7:
@@ -284,12 +302,18 @@ class SdkDesktopHost:
             self._video_request(message)
             return 0
         if tag in PRIVACY:
-            # The captured Portal streams do not include an API to blank a
-            # physical output while continuing to stream it.
-            if (tag == (0xF2, 0x0C) and len(message.body) == 4
-                    or tag != (0xF2, 0x0C) and not message.body):
-                kind = 0x33 if tag == (0xF2, 0x0E) else 0x32
-                self._send_desktop(DesktopMessage(1, kind, bytes(4)).encode())
+            service = self.desktop_services
+            if message.kind == 0x0E and not message.body:
+                if self.privacy_check is None:
+                    self.privacy_check = self.clock() + 1
+                self._privacy_updates()
+            elif message.kind == 0x0D and not message.body:
+                self._privacy_reply(0x32, service and service.privacy and service.privacy.active)
+            elif message.kind == 0x0C and message.body in (bytes(4), struct.pack('<I', 1)):
+                enabled = bool(message.body[0])
+                if (not service or enabled and (not self.controlling or self.screen_switch_deadline is not None)
+                        or not service.request_privacy(enabled, 'desktop')):
+                    self._privacy_reply(0x32, False)
             return 0
         if tag == SCREEN_LIST and not message.body:
             geometry = self.media.geometry
@@ -598,6 +622,8 @@ class SdkDesktopHost:
                 self.starting_capture = False
             if not self.active or len(self.pending) > self.max_pending - 2:
                 return False
+            if len(self.pending) < self.max_pending - 2:
+                self._privacy_updates()
             if self.screen_switch_deadline is not None:
                 result = self.media.capture.poll_screen()
                 if result is None:

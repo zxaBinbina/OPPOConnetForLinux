@@ -283,14 +283,18 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.screenshot("settings")
             self.assertFalse(self.item("remoteClipboardSwitch").property("checked"))
             self.assertFalse(self.item("remoteUnlockPromptSwitch").property("checked"))
+            self.assertFalse(self.item("remotePrivacyScreenSwitch").property("checked"))
             with patch.object(self.ctrl._remote_bridge, "configure") as configure:
                 self.click("remoteClipboardSwitch")
                 configure.assert_called_once_with(clipboard=True)
                 self.click("remoteUnlockPromptSwitch")
                 configure.assert_called_with(unlock_prompt=True)
+                self.click("remotePrivacyScreenSwitch")
+                configure.assert_called_with(privacy_screen=True)
             self.ctrl.update(self.ctrl.remoteChanged, remoteActive=True)
             QTest.qWait(30)
-            for name in ("remoteClipboardSwitch", "remoteUnlockPromptSwitch", "chooseRemoteShare"):
+            for name in ("remoteClipboardSwitch", "remoteUnlockPromptSwitch", "remotePrivacyScreenSwitch",
+                         "chooseRemoteShare"):
                 self.assertFalse(self.item(name).isEnabled())
 
         def test_remote_file_session_progress_cancel_and_reconnect(self):
