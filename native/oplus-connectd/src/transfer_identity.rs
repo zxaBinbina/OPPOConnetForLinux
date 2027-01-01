@@ -27,6 +27,7 @@ fn transfer_tls(verifier: OShareCertVerifier) -> Result<Arc<ClientConfig>> {
 }
 
 async fn from_forward(local_port: u16) -> Result<Arc<ClientConfig>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let captured = Arc::new(OnceLock::new());
     let reader = transfer_tls(OShareCertVerifier::ReadCertificate(captured.clone()))?;
     let name = ServerName::try_from("localhost")?;
@@ -56,6 +57,19 @@ async fn paired_configuration(link: &Link, port: u16) -> Result<Arc<ClientConfig
     timeout(Duration::from_secs(4), from_forward(local)).await?
 }
 
+/// For a single explicitly confirmed download the phone may have started
+/// Netty without starting the preview service. There is no CA fallback here.
+pub(super) async fn paired_wireless(
+    peer: &str,
+    port: u16,
+    selected: Option<&str>,
+) -> Result<Arc<ClientConfig>> {
+    let link = Link::for_certificate(selected, peer.parse()?).await?;
+    let result = paired_configuration(&link, port).await;
+    link.release().await;
+    result
+}
+
 pub(super) async fn configuration(
     info: &OShareInitInfo,
     peer: &str,
@@ -73,14 +87,7 @@ pub(super) async fn configuration(
         if (!verify_adb && serial.is_none()) || port == info.port {
             return Ok(standard);
         }
-        match Link::for_certificate(serial.as_deref(), peer.parse()?).await {
-            Ok(link) => {
-                let result = paired_configuration(&link, port).await;
-                link.release().await;
-                result
-            }
-            Err(error) => Err(error),
-        }
+        paired_wireless(peer, port, serial.as_deref()).await
     };
     match result {
         Ok(config) => {

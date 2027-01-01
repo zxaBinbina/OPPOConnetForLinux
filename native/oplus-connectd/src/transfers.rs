@@ -69,6 +69,7 @@ struct Inner {
     device: String,
     output: PathBuf,
     verify_adb: bool,
+    folder: bool,
     state: Mutex<Progress>,
     stopped: watch::Sender<bool>,
 }
@@ -87,15 +88,16 @@ struct Progress {
 impl Ticket {
     #[cfg(test)]
     pub(crate) fn new(id: &str, device: &str, output: PathBuf) -> Self {
-        Self::create(id, device, output, false)
+        Self::create(id, device, output, false, false)
     }
 
-    fn create(id: &str, device: &str, output: PathBuf, verify_adb: bool) -> Self {
+    fn create(id: &str, device: &str, output: PathBuf, verify_adb: bool, folder: bool) -> Self {
         let t = Self(Arc::new(Inner {
             id: id.into(),
             device: device.into(),
             output,
             verify_adb,
+            folder,
             state: Mutex::new(Progress {
                 phase: "waiting",
                 total: 0,
@@ -117,6 +119,10 @@ impl Ticket {
 
     pub(crate) fn verify_adb(&self) -> bool {
         self.0.verify_adb && !self.stopped()
+    }
+
+    pub(crate) fn folder(&self) -> bool {
+        self.0.folder
     }
 
     fn publish(&self, p: &mut Progress) {
@@ -218,7 +224,7 @@ impl Book {
         }
         ensure!(jobs.len() < 256, "too many transfers");
         let output = crate::paths::runtime_file(&format!("transfer-{}.json", req.id));
-        let t = Ticket::create(&req.id, device, output, req.verify_adb);
+        let t = Ticket::create(&req.id, device, output, req.verify_adb, req.folder);
         jobs.insert(req.id.clone(), t.clone());
         Ok(t)
     }

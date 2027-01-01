@@ -866,7 +866,7 @@ async fn serve_datatrans(
                         }
                     }
                     _ = account_tick.tick() => {
-                        oshare_router.expire_folder_lookups();
+                        oshare_router.expire_requests();
                         if connection.is_some() {
                             let selected = peers.selected(&oshare_router.peer_device_id);
                             if selected != foreground {

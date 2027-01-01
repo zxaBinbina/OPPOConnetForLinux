@@ -45,6 +45,7 @@ pub struct OShareRouter {
     pub ws_client_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// Queued `downloadRequest` frames waiting for phone `serverstart`
     pub pending_downloads: Vec<String>,
+    pending_verified: Option<VerifiedFile>,
     folder_lookups: HashMap<String, PendingFolder>,
     /// Local mTLS upload server (PC -> Phone)
     pub upload_server: Option<std::sync::Arc<crate::oshare_transfer::OShareUploadServer>>,
@@ -72,6 +73,13 @@ enum ManagementCheck {
 struct PendingFolder {
     root: String,
     sender: String,
+    ticket: crate::transfers::Ticket,
+    started: std::time::Instant,
+}
+
+struct VerifiedFile {
+    name: String,
+    frame: String,
     ticket: crate::transfers::Ticket,
     started: std::time::Instant,
 }
@@ -130,6 +138,7 @@ impl OShareRouter {
         self.preparing.abort_all();
         self.folder_lookups.clear();
         self.pending_downloads.clear();
+        self.pending_verified = None;
         self.active_ws_endpoint = None;
         self.ws_client_tx = None;
         self.upload_server = None;
@@ -141,6 +150,10 @@ impl OShareRouter {
         let Some(ticket) = self.transfers.find(id) else { return; };
         if ticket.stopped() { return; }
         ticket.finish("cancelled", None);
+        if self.pending_verified.as_ref().is_some_and(|pending| pending.ticket.id() == id) {
+            self.pending_verified = None;
+            return;
+        }
         self.folder_lookups.retain(|_, lookup| lookup.ticket.id() != id);
         if let Some(srv) = &self.upload_server { srv.cancel(id).await; }
         self.pending_downloads.retain(|p| !p.contains(&format!(r#""taskId":"{id}""#)));
@@ -149,7 +162,15 @@ impl OShareRouter {
         }
     }
 
-    pub fn expire_folder_lookups(&mut self) {
+    pub fn expire_requests(&mut self) {
+        if let Some(pending) = &self.pending_verified {
+            if pending.started.elapsed() >= std::time::Duration::from_secs(15) {
+                pending.ticket.finish("timeout", None);
+            }
+            if pending.ticket.stopped() {
+                self.pending_verified = None;
+            }
+        }
         self.folder_lookups.retain(|_, lookup| {
             if lookup.started.elapsed() >= std::time::Duration::from_secs(15) {
                 lookup.ticket.finish("timeout", None);
@@ -176,8 +197,28 @@ impl OShareRouter {
         peer: std::net::IpAddr,
         local: &str,
     ) -> anyhow::Result<Option<Vec<u8>>> {
-        let info = self.init_info.as_ref().ok_or_else(|| anyhow::anyhow!("file service offline"))?;
         let session = format!("oplus-linux-{}", req.id);
+        let Some(info) = self.init_info.as_ref() else {
+            // No preview identity, destination or folder protocol version has
+            // been advertised. Never treat this as normal transfer readiness.
+            anyhow::ensure!(
+                self.management_ready() && self.usb.is_none() && self.peer_address == Some(peer)
+                    && req.op == "get" && !req.folder && req.verify_adb && ticket.verify_adb()
+                    && ticket.id() == req.id && self.pending_verified.is_none(),
+                "single verified download unavailable"
+            );
+            let name = std::path::Path::new(&req.path).file_name()
+                .and_then(|name| name.to_str()).ok_or_else(|| anyhow::anyhow!("missing file name"))?;
+            self.pending_verified = Some(VerifiedFile {
+                name: name.to_owned(),
+                frame: Self::build_download_request_ws_msg(
+                    std::slice::from_ref(&req.path), sender, Some(&req.id), false,
+                ),
+                ticket: ticket.clone(),
+                started: std::time::Instant::now(),
+            });
+            return Ok(Some(self.build_ws_clientstart_req(&session)));
+        };
         if req.op == "get" {
             if req.folder && info.file_mgr_version < 2000 {
                 let request = serde_json::json!({
@@ -619,6 +660,16 @@ impl OShareRouter {
                         "  *** OSHARE WEBSOCKET REQUEST *** method={method:?} endpoint={ip}:{port}"
                     );
                     if method == "serverstart" && !ip.is_empty() && port > 0 {
+                        if let Some(pending) = self.pending_verified.take() {
+                            if self.management_ready() && self.usb.is_none() && pending.ticket.verify_adb() {
+                                crate::oshare_transfer::spawn_verified_file(
+                                    ip, port, pending.name, pending.frame, pending.ticket, self.transfers.clone(),
+                                );
+                            } else {
+                                pending.ticket.finish("interrupted", None);
+                            }
+                            return vec![];
+                        }
                         if self.active_ws_endpoint.as_ref() == Some(&(ip.clone(), port)) && self.ws_client_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
                             info!("  OShare WS already connected to {ip}:{port}, reusing existing session");
                             if let Some(ref tx) = self.ws_client_tx {

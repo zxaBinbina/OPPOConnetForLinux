@@ -151,6 +151,9 @@ impl Peers {
         let mut state = self.lock();
         if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
             entry["management_ready"] = json!(true);
+            if entry["transport"] == "lan" {
+                entry["verified_download_api"] = json!(1);
+            }
             self.publish(&mut state, false);
         }
     }
@@ -162,7 +165,14 @@ impl Peers {
             entry["file_ready"] = json!(false);
             entry["management_ready"] = json!(false);
             if let Some(fields) = entry.as_object_mut() {
-                for key in ["transfer_api", "thumbnail_api", "default_path", "permissions", "version"] {
+                for key in [
+                    "transfer_api",
+                    "thumbnail_api",
+                    "verified_download_api",
+                    "default_path",
+                    "permissions",
+                    "version",
+                ] {
                     fields.remove(key);
                 }
             }
@@ -177,6 +187,9 @@ impl Peers {
         let mut state = self.lock();
         if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
             entry["file_ready"] = json!(true);
+            if let Some(fields) = entry.as_object_mut() {
+                fields.remove("verified_download_api");
+            }
             entry["management_ready"] = json!(true);
             entry["transfer_api"] = json!(1);
             entry["thumbnail_api"] = json!(1);
@@ -280,6 +293,14 @@ mod tests {
         assert_eq!(status()["devices"][1]["management_ready"], true);
         assert_eq!(status()["devices"][1]["file_ready"], false);
         assert!(status()["devices"][1].get("transfer_api").is_none());
+        assert!(status()["devices"][1]
+            .get("verified_download_api")
+            .is_none());
+        peers.management_ready(a);
+        assert_eq!(status()["verified_download_api"], 1);
+        assert_eq!(status()["file_ready"], false);
+        peers.files_unavailable(a);
+        assert!(status().get("verified_download_api").is_none());
         peers.ready(
             b,
             &crate::oshare::OShareInitInfo {

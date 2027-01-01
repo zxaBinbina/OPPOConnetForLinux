@@ -17,6 +17,168 @@ async fn folder_stream_tls_round_trip() {
     isolated("folder_stream_tls_round_trip", folders()).await;
 }
 
+#[tokio::test]
+async fn single_file_without_preview_requires_confirmation_and_closes_after_one_task() {
+    isolated(
+        "single_file_without_preview_requires_confirmation_and_closes_after_one_task",
+        single_verified(),
+    )
+    .await;
+}
+
+async fn single_verified() -> Result<()> {
+    use serde_json::{json, Value};
+    let info = super::tests::test_identity()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let accept = TlsAcceptor::from(build_mtls_server_config(&info)?);
+    let peer = listener.local_addr()?.ip();
+    let mut router = crate::oshare::OShareRouter::default();
+    let profile = "app:oshare.mac.agent";
+    router.peer_address = Some(peer);
+    router.peer_device_id = "02112233AABB".into();
+    router.register_service(profile, &[10], &[104]);
+    router.service_accepted(profile, &[10]);
+    let mut request = Request {
+        id: "1000000000000000091".into(),
+        device: router.peer_device_id.clone(),
+        op: "get".into(),
+        path: "/storage/emulated/0/测试.txt".into(),
+        target: String::new(),
+        folder: false,
+        verify_adb: true,
+    };
+    let book = router.transfers.clone();
+    let ticket = book.register(&request, &request.device)?;
+    assert!(router
+        .start_transfer(&request, &ticket, "PC", peer, "")
+        .await
+        .is_err());
+    let (_, mut query) = router
+        .management_query(Instant::now() + Duration::from_secs(10))
+        .unwrap();
+    for value in [3, 1] {
+        let body: Value = serde_json::from_slice(&query)?;
+        let reply = json!({"api":"app.permissions","sessionId":body["sessionId"],
+            "statusCode":0,"result":{"result":value}});
+        let replies = router.handle_data(10, reply.to_string().as_bytes());
+        if value == 3 {
+            query = replies[0].clone();
+        }
+    }
+    assert!(router.management_ready() && router.init_info.is_none());
+    request.verify_adb = false;
+    assert!(router
+        .start_transfer(&request, &ticket, "PC", peer, "")
+        .await
+        .is_err());
+    request.verify_adb = true;
+    request.folder = true;
+    assert!(router
+        .start_transfer(&request, &ticket, "PC", peer, "")
+        .await
+        .is_err());
+    request.folder = false;
+    assert!(router
+        .start_transfer(&request, &ticket, "PC", "127.0.0.2".parse()?, "")
+        .await
+        .is_err());
+    let start = router
+        .start_transfer(&request, &ticket, "PC", peer, "")
+        .await?
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&start)?["body"]["method"],
+        "clientstart"
+    );
+    router.cancel_transfer(ticket.id()).await;
+    assert!(ticket.stopped());
+    // A late serverstart must not look up a wireless debugger after cancellation.
+    let start = json!({"api":"websocket.request","body":{"method":"serverstart","port":port}});
+    router.handle_data(10, start.to_string().as_bytes());
+    assert!(router.ws_client_tx.is_none());
+
+    request.id = "1000000000000000092".into();
+    let ticket = book.register(&request, &request.device)?;
+    let frame = crate::oshare::OShareRouter::build_download_request_ws_msg(
+        &[request.path],
+        "PC",
+        Some(&request.id),
+        false,
+    );
+    // Certificate binding is covered by transfer_identity. Supply a local
+    // authenticated TLS session here to test the restricted download itself.
+    let id = request.id;
+    let client = tokio::spawn(async move {
+        let (_keep, mut rx) = mpsc::unbounded_channel();
+        run_ws_client(
+            "127.0.0.1",
+            port,
+            DownloadScope::Single(&ticket, "测试.txt"),
+            &mut rx,
+            &mut vec![frame],
+            book,
+            build_mtls_config(&info)?,
+        )
+        .await
+    });
+    let stream = accept.accept(listener.accept().await?.0).await?;
+    let mut ws = tokio_tungstenite::accept_async(stream).await?;
+    ws.send(Message::Text(
+        r#"action:0:versionNegotiation?{"version":2,"protocolVersion":4}"#.into(),
+    ))
+    .await?;
+    assert!(ws
+        .next()
+        .await
+        .unwrap()?
+        .to_text()?
+        .starts_with("ack:0:versionNegotiation?"));
+    let msg = ws.next().await.unwrap()?.into_text()?;
+    let ("action", seq, "downloadRequest", _) = parse_ws_command(&msg).unwrap() else {
+        panic!()
+    };
+    let file = json!({"fileId":"one","fileName":"测试.txt","fileSize":4});
+    ws.send(Message::Text(format!(
+        "action:8:sendRequest?{}",
+        json!({"taskId":"other","file":[file]})
+    )))
+    .await?;
+    ws.send(Message::Text(format!(
+        "ack:{seq}:downloadRequest?{}",
+        json!({"taskId":id,"file":[file]})
+    )))
+    .await?;
+    let mut http = accept.accept(listener.accept().await?.0).await?;
+    let mut data = [0; 2048];
+    let n = http.read(&mut data).await?;
+    assert!(data[..n].starts_with(format!("GET /download?taskId={id}&fileId=one ").as_bytes()));
+    http.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nnd_zip: false\r\n\r\ntest")
+        .await?;
+    let status = ws.next().await.unwrap()?.into_text()?;
+    assert!(status.starts_with("action:0:status?") && status.contains(&id));
+    client.await??;
+    assert_eq!(fs::read(download_dir().join("测试.txt"))?, b"test");
+    assert_eq!(fs::read_dir(download_dir())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn single_file_confirmation_rejects_other_names_folders_and_manifests() {
+    use serde_json::json;
+    let file = json!({"fileId":"one","fileName":"a.txt"});
+    assert!(single_file_matches(&json!({"file":[file]}), "a.txt"));
+    for bad in [
+        json!({"file":[file,file]}),
+        json!({"file":[{"fileName":"a.txt","isFolder":true}]}),
+        json!({"file":[{"fileName":"other.txt"}]}),
+        json!({"file":[file],"isMessageSend":true,"messageId":"more"}),
+        json!({"file":[]}),
+    ] {
+        assert!(!single_file_matches(&bad, "a.txt"));
+    }
+}
+
 async fn isolated(test: &str, run: impl std::future::Future<Output = Result<()>>) {
     let name = format!("oshare_transfer::download_test::{test}");
     if std::env::var("OPPO_DOWNLOAD_TEST").as_deref() != Ok(name.as_str()) {
@@ -56,7 +218,16 @@ async fn run() -> Result<()> {
     let jobs = book.clone();
     let client = tokio::spawn(async move {
         let tls = build_mtls_config(&info)?;
-        run_ws_client("127.0.0.1", port, &info, &mut rx, &mut vec![], jobs, tls).await
+        run_ws_client(
+            "127.0.0.1",
+            port,
+            DownloadScope::Session(info.port),
+            &mut rx,
+            &mut vec![],
+            jobs,
+            tls,
+        )
+        .await
     });
     let ssl = accept.accept(listener.accept().await?.0).await?;
     let mut ws = tokio_tungstenite::accept_async(ssl).await?;
@@ -325,7 +496,16 @@ async fn legacy_folders() -> Result<()> {
     let jobs = router.transfers.clone();
     let client = tokio::spawn(async move {
         let tls = build_mtls_config(&info)?;
-        run_ws_client("127.0.0.1", port, &info, &mut rx, &mut vec![], jobs, tls).await
+        run_ws_client(
+            "127.0.0.1",
+            port,
+            DownloadScope::Session(info.port),
+            &mut rx,
+            &mut vec![],
+            jobs,
+            tls,
+        )
+        .await
     });
     let ssl = accept.accept(listener.accept().await?.0).await?;
     let mut ws = tokio_tungstenite::accept_async(ssl).await?;

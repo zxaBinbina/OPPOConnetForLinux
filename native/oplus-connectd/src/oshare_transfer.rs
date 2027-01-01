@@ -844,7 +844,7 @@ pub fn spawn_ws_client(
             let verify_adb = queued.iter().filter_map(|frame| download_ticket(&book, frame))
                 .any(|ticket| ticket.verify_adb());
             let tls = transfer_identity::configuration(&endpoint, &ws_ip, ws_port, usb.as_deref(), verify_adb).await?;
-            run_ws_client(&ip, port, &endpoint, &mut cmd_rx, &mut queued, book.clone(), tls).await
+            run_ws_client(&ip, port, DownloadScope::Session(endpoint.port), &mut cmd_rx, &mut queued, book.clone(), tls).await
         }.await;
         // Mapping, TLS and HTTP upgrade can fail before the WS loop runs.
         // Fail just this channel's pending downloads, never unrelated uploads.
@@ -863,6 +863,56 @@ pub fn spawn_ws_client(
     cmd_tx
 }
 
+/// The one-shot connection is deliberately not placed in the reusable WS
+/// slot. Only its originating ticket can send or receive a file on it.
+pub fn spawn_verified_file(
+    peer: String, port: u16, name: String, frame: String, ticket: Ticket, book: Book,
+) {
+    tokio::spawn(async move {
+        if !ticket.verify_adb() { return; }
+        let Ok(tls) = transfer_identity::paired_wireless(&peer, port, None).await else {
+            ticket.finish("unverified", None);
+            return;
+        };
+        if ticket.stopped() { return; }
+        let (_guard, mut rx) = mpsc::unbounded_channel();
+        let result = run_ws_client(
+            &peer, port, DownloadScope::Single(&ticket, &name), &mut rx, &mut vec![frame], book, tls,
+        ).await;
+        let reason = if result.as_ref().is_err_and(transfer_identity::is_certificate_error) {
+            "unverified"
+        } else {
+            "interrupted"
+        };
+        ticket.finish(reason, None);
+    });
+}
+
+#[derive(Clone, Copy)]
+enum DownloadScope<'a> {
+    Session(u16),
+    Single(&'a Ticket, &'a str),
+}
+
+fn manifest_files(data: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    data.get("file")
+        .or_else(|| data.get("files"))
+        .or_else(|| data.get("fileModels"))
+        .or_else(|| data.get("fileList"))
+        .and_then(|v| v.as_array())
+}
+
+fn single_file_matches(data: &serde_json::Value, name: &str) -> bool {
+    // Single-file replies fit in one message. Never follow a second
+    // manifest or turn this confirmation into a folder transfer.
+    if let Some(big) = data.get("isMessageSend") {
+        if big != false && big != "false" { return false; }
+    }
+    let Some([file]) = manifest_files(data).map(Vec::as_slice) else { return false; };
+    file.get("fileName").or_else(|| file.get("name")).and_then(|v| v.as_str()) == Some(name)
+        && !file.get("isFolder").or_else(|| file.get("isfolder")).is_some_and(|v| v != false && v != "false")
+}
+
 fn download_ticket(book: &Book, frame: &str) -> Option<Ticket> {
     let ("action", _, "downloadRequest", body) = parse_ws_command(frame)? else {return None;};
     let value = serde_json::from_str(body).ok()?;
@@ -878,7 +928,7 @@ fn interrupt_download(book: &Book, frame: &str, reason: &'static str) {
 async fn run_ws_client(
     ws_ip: &str,
     ws_port: u16,
-    init_info: &OShareInitInfo,
+    scope: DownloadScope<'_>,
     ext_rx: &mut mpsc::UnboundedReceiver<String>,
     queued_after_neg: &mut Vec<String>,
     book: Book,
@@ -936,6 +986,9 @@ async fn run_ws_client(
 
     loop {
         tokio::select! {
+            _ = async {
+                if let DownloadScope::Single(ticket, _) = scope { ticket.terminated().await; }
+            }, if matches!(scope, DownloadScope::Single(..)) && active.is_empty() && ws_rx.is_empty() => break,
             _ = tokio::time::sleep_until(negotiation_deadline), if !negotiated => break,
             Some(result) = downloads.join_next(), if !downloads.is_empty() => {
                 if let Ok(id) = result { active.remove(&id); }
@@ -952,6 +1005,9 @@ async fn run_ws_client(
                 if let Some(("action", _, "downloadRequest", body)) = parse_ws_command(&outbound) {
                     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { continue; };
                     let id = task_identifier(&value);
+                    if let DownloadScope::Single(ticket, _) = scope {
+                        if ticket.id() != id || ticket.stopped() { break; }
+                    }
                     if book.find(&id).is_some_and(|t| t.stopped()) { continue; }
                     requested.insert(id);
                 }
@@ -987,10 +1043,19 @@ async fn run_ws_client(
                                         continue;
                                     }
                                     let ours = requested.remove(&id);
+                                    if let DownloadScope::Single(ticket, name) = scope {
+                                        if !ours || id != ticket.id() || ticket.stopped() { continue; }
+                                        if !single_file_matches(&value, name) {
+                                            ticket.finish("failed", None);
+                                            break;
+                                        }
+                                    }
                                     if !ours && (kind == "ack" || book.find(&id).is_some()) { continue; }
                                     let (seq, body) = (seq.to_owned(), json_str.to_owned());
                                     let mut ports = vec![ws_port];
-                                    if init_info.port > 0 && init_info.port != ws_port { ports.push(init_info.port); }
+                                    if let DownloadScope::Session(port) = scope {
+                                        if port > 0 && port != ws_port { ports.push(port); }
+                                    }
                                     let dl_ip = ws_ip.to_string();
                                     let tls = tls_cfg.clone();
                                     let tx = ws_tx.clone();
@@ -1137,13 +1202,7 @@ async fn receive_files(
         }
     }
 
-    let files_opt = val
-        .get("file")
-        .or_else(|| val.get("files"))
-        .or_else(|| val.get("fileModels"))
-        .or_else(|| val.get("fileList"))
-        .and_then(|v| v.as_array())
-        .cloned();
+    let files_opt = manifest_files(&val).cloned();
 
     let Some(files) = files_opt else {
         warn!("  OShare sendRequest had no file array");
@@ -1429,6 +1488,8 @@ pub async fn https_download_file(
     if headers_str.lines().any(|line| line.split_once(':').is_some_and(|(key, value)|
             key.trim().eq_ignore_ascii_case("Oshare-Transfer-Type") && value.trim().eq_ignore_ascii_case("folder-stream"))) {
         anyhow::ensure!(directory.is_none(), "unexpected folder inside legacy download");
+        anyhow::ensure!(!ticker.as_ref().is_some_and(|(t, _)| t.verify_adb() && !t.folder()),
+            "unexpected folder for a verified file");
         let mut writer = folder_stream::Decoder::new(tmp_path, ticker.clone())?;
         let initial = &header_buf[header_end + 4..];
         if is_chunked {
