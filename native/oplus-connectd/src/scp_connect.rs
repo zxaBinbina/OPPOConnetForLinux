@@ -11,40 +11,43 @@ pub(crate) enum OutboundAuthentication {
     SameAccount {
         credentials: Arc<trustring::Provisioned>,
         session: serde_json::Value,
-        usb: Option<Arc<crate::usb::Link>>,
     },
 }
 
 impl OutboundAuthentication {
-    fn usb(&self) -> Option<&crate::usb::Link> {
-        match self {
-            Self::Usb(link) | Self::SameAccount { usb: Some(link), .. } => Some(link),
-            _ => None,
+    pub(crate) fn for_target(usb: Option<Arc<crate::usb::Link>>, ip: &str) -> Self {
+        // ADB authorization permits the transport only. Both USB routes need
+        // an explicit phone confirmation, even with a registered LAN account.
+        if let Some(link) = usb {
+            return Self::Usb(link);
         }
+        if ip == "127.0.0.1" {
+            return Self::Manual;
+        }
+        Self::same_account().unwrap_or(Self::Manual)
     }
 
-    pub(crate) fn same_account(usb: Option<Arc<crate::usb::Link>>) -> Option<Self> {
+    fn same_account() -> Option<Self> {
         let session = account::read_session()?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
         let credentials = trustring::credentials_for_session(&session, now).filter(|identity| identity.registered)?;
-        Some(Self::SameAccount { credentials, session, usb })
+        Some(Self::SameAccount { credentials, session })
+    }
+
+    fn return_port(&self) -> Vec<u8> {
+        let port = match self {
+            Self::Usb(link) if link.loopback() => i32::from(crate::usb::REVERSE_PORT),
+            Self::SameAccount { .. } => 46888,
+            _ => return vec![],
+        };
+        scp::ScpCustomPort { port }.encode_to_vec()
     }
 }
 
-fn return_port(automatic: bool, loopback_usb: bool) -> Vec<u8> {
-    let port = match (automatic, loopback_usb) {
-        (_, true) => i32::from(crate::usb::REVERSE_PORT),
-        (true, false) => 46888,
-        (false, false) => return vec![],
-    };
-    scp::ScpCustomPort { port }.encode_to_vec()
-}
-
-fn identity_matches(expected: &str, received: &str, automatic: bool, usb: bool) -> bool {
-    // With an explicitly selected, authorized cable the peer identity is
-    // learned from the authenticated SYNC_SECURE. LAN OOB requires a known ID.
+fn identity_matches(expected: &str, received: &str, automatic: bool) -> bool {
+    // Only manual pairing may learn a phone's ID from SYNC_SECURE.
     if expected.is_empty() {
-        return (!automatic || usb) && crate::discovery::normalize_protocol_device_id(received).is_some();
+        return !automatic && crate::discovery::normalize_protocol_device_id(received).is_some();
     }
     expected.eq_ignore_ascii_case(received)
 }
@@ -102,12 +105,11 @@ pub(crate) async fn connect_to_phone_scp(
     peers: &crate::peers::Peers,
 ) -> anyhow::Result<String> {
     let automatic = matches!(&authentication, OutboundAuthentication::SameAccount { .. });
-    let usb = authentication.usb();
-    if let Some(link) = usb {
+    if let OutboundAuthentication::Usb(link) = &authentication {
         anyhow::ensure!(link.ip == phone_ip && link.port == scp_port, "USB route changed");
         anyhow::ensure!(dev.ksc_hex.is_empty() && dev.ksc_alias_hex.is_empty(), "USB requires a fresh pairing");
     }
-    if let OutboundAuthentication::SameAccount { credentials, session, .. } = &authentication {
+    if let OutboundAuthentication::SameAccount { credentials, session } = &authentication {
         oob_client::Material::from_provisioned(credentials)?;
         if account::read_session().as_ref() != Some(session) { anyhow::bail!("Account changed before silent SCP connection"); }
     }
@@ -161,7 +163,7 @@ pub(crate) async fn connect_to_phone_scp(
     let sync = scp::ScpSyncData {
         device_name: pc_name.to_string(),
         key_type: if automatic { scp::key_type::OOBKEY } else { scp::key_type::UKEY2 },
-        custom_data: return_port(automatic, usb.is_some_and(crate::usb::Link::loopback)),
+        custom_data: authentication.return_port(),
         device_type: if automatic { 6 } else { 11 },
         active_trigger_mode: if automatic { 0 } else { 1 },
         model_id: "93CA67".to_string(),
@@ -191,7 +193,7 @@ pub(crate) async fn connect_to_phone_scp(
         anyhow::bail!("Expected Server SYNC (1), got {}", w_sync.msg_type);
     }
 
-    let keys = if let OutboundAuthentication::SameAccount { credentials, session, .. } = &authentication {
+    let keys = if let OutboundAuthentication::SameAccount { credentials, session } = &authentication {
         let selected = scp::ScpSyncData::decode(w_sync.data.as_slice())?;
         if !matches!(selected.key_type, scp::key_type::OOBKEY | scp::key_type::BOTH) {
             anyhow::bail!("Phone does not support silent OOB authentication");
@@ -324,7 +326,7 @@ pub(crate) async fn connect_to_phone_scp(
     let phone_sec = scp::ScpSyncSecure::decode(w_sec.data.as_slice())?;
     let id = crate::discovery::normalize_protocol_device_id(&phone_sec.device_id)
         .ok_or_else(|| anyhow::anyhow!("Invalid peer identity"))?;
-    anyhow::ensure!(identity_matches(&dev.device_id, &id, automatic, usb.is_some())
+    anyhow::ensure!(identity_matches(&dev.device_id, &id, automatic)
         && phone_sec.ksc.len() == 16 && phone_sec.ksc_alias.len() == 6, "Secure-sync identity or key binding failed");
     anyhow::ensure!(!peers.contains(&id), "Device is already online");
     let mut updated = dev.clone();
@@ -349,6 +351,9 @@ pub(crate) async fn connect_to_phone_scp(
     };
     stream.write_all(&interact_frame.encode()).await?;
     info!("SCP: -> TX 'interact hello'");
+    if matches!(&authentication, OutboundAuthentication::Usb(_)) {
+        crate::connection_status("usb_confirm", &[]);
+    }
 
     let f_act = read_one_scp_frame_timeout(&mut stream, &mut rx_buf, 25).await?;
     if (f_act.b1 & 0x08) != 0 {
@@ -358,7 +363,7 @@ pub(crate) async fn connect_to_phone_scp(
         if txt.trim() == "accept" {
             let mut store = device_store.write().await;
             anyhow::ensure!(!peers.contains(&id), "Device is already connected");
-            if let Some(link) = usb {
+            if let OutboundAuthentication::Usb(link) = &authentication {
                 link.bind(&id)?;
             }
             if let OutboundAuthentication::SameAccount { session, .. } = &authentication {
@@ -374,7 +379,7 @@ pub(crate) async fn connect_to_phone_scp(
             return Ok(id);
         } else {
             if automatic { anyhow::bail!("Phone rejected silent connection interaction"); }
-            anyhow::bail!("Phone rejected auto-reconnect interact: {:?}", txt);
+            anyhow::bail!("Phone rejected manual connection");
         }
     } else if let Ok(w) = scp::ScpWrapData::decode(f_act.payload.as_slice()) {
         if w.msg_type == scp::msg_type::DISCONNECT {
@@ -389,24 +394,23 @@ pub(crate) async fn connect_to_phone_scp(
 mod usb_tests {
     use super::*;
 
-    #[test]
-    fn usb_callback_route_is_independent_of_pairing_method() {
-        for automatic in [false, true] {
-            let bytes = return_port(automatic, true);
-            assert_eq!(scp::ScpCustomPort::decode(&*bytes).unwrap().port, 46890);
-        }
-        assert_eq!(scp::ScpCustomPort::decode(&*return_port(true, false)).unwrap().port, 46888);
-        assert!(return_port(false, false).is_empty());
+    #[tokio::test]
+    async fn usb_pairing_uses_manual_confirmation_and_its_own_callback() {
+        let link = crate::usb::Slot::default().mock_loopback(10152).await;
+        let auth = OutboundAuthentication::for_target(Some(link.clone()), &link.ip);
+        assert!(matches!(&auth, OutboundAuthentication::Usb(usb) if Arc::ptr_eq(usb, &link)));
+        assert_eq!(scp::ScpCustomPort::decode(&*auth.return_port()).unwrap().port, 46890);
+        assert!(OutboundAuthentication::Manual.return_port().is_empty());
     }
 
     #[test]
-    fn same_account_only_learns_an_unspecified_id_on_a_selected_usb_route() {
+    fn same_account_always_requires_a_known_phone_id() {
         let phone = "02112233AABB";
-        assert!(!identity_matches("", phone, true, false));
-        assert!(identity_matches("", phone, true, true));
-        assert!(!identity_matches("", "invalid", true, true));
-        assert!(!identity_matches("02112233AAFF", phone, true, true));
-        assert!(identity_matches("02112233aabb", phone, true, false));
+        assert!(!identity_matches("", phone, true));
+        assert!(identity_matches("", phone, false));
+        assert!(!identity_matches("", "invalid", false));
+        assert!(!identity_matches("02112233AAFF", phone, false));
+        assert!(identity_matches("02112233aabb", phone, true));
     }
 }
 

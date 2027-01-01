@@ -162,6 +162,8 @@ async fn scp_phone(listener: TcpListener, accept: bool) {
         } else {
             let sync = scp::ScpSyncData::decode(&*message.data).unwrap();
             assert_eq!(sync.key_type, scp::key_type::UKEY2);
+            assert_eq!(sync.active_trigger_mode, 1);
+            assert_eq!(sync.device_type, 11);
             assert_eq!(
                 scp::ScpCustomPort::decode(&*sync.custom_data).unwrap().port,
                 46890
@@ -266,7 +268,13 @@ async fn usb_pairing() {
         peers.clone(),
         policy.clone(),
     ));
-    for accept in [false, true] {
+    // Declining a replug must not reconnect or replace the saved pairing.
+    let event = paths::runtime_file("oplus-connectd-connection.json");
+    for accept in [false, true, false] {
+        let before = store::PairedDeviceStore::load();
+        if event.exists() {
+            std::fs::remove_file(&event).unwrap();
+        }
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = tcp.local_addr().unwrap().port();
         let link = peers.usb.mock_loopback(port).await;
@@ -277,16 +285,20 @@ async fn usb_pairing() {
             "PC",
             &store::PairedDevice::default(),
             store.clone(),
-            OutboundAuthentication::Usb(link.clone()),
+            OutboundAuthentication::for_target(Some(link.clone()), &link.ip),
             &peers,
         )
         .await;
         server.await.unwrap();
-        assert_eq!(store::PairedDeviceStore::load().devices.len(), 1);
+        let status: serde_json::Value = serde_json::from_slice(&std::fs::read(&event).unwrap()).unwrap();
+        assert_eq!(status["status"], "usb_confirm");
+        assert_eq!(store::PairedDeviceStore::load().devices.len(), before.devices.len());
         let owner = peers.usb.for_peer(USB_ID, addr.ip(), true).await;
         if !accept {
             assert!(dial.is_err() && owner.is_none());
-            assert!(store.read().await.find_ksc_by_device_id(USB_ID).is_none());
+            assert!(!peers.contains(USB_ID));
+            assert_eq!(store.read().await.find_ksc_by_device_id(USB_ID), before.find_ksc_by_device_id(USB_ID));
+            assert_eq!(store::PairedDeviceStore::load().find_ksc_by_device_id(USB_ID), before.find_ksc_by_device_id(USB_ID));
             continue;
         }
         assert_eq!(dial.unwrap(), USB_ID);

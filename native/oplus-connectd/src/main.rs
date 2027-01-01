@@ -3295,7 +3295,7 @@ async fn run_senseless_state_loop(
                     tokio::spawn(async move {
                         let attempt = async {
                             connect_to_phone_scp(&dev.last_ip, port, &name, &dev, store,
-                                OutboundAuthentication::SameAccount { credentials, session, usb: None }, &connected).await?;
+                                OutboundAuthentication::SameAccount { credentials, session }, &connected).await?;
                             wait_for_oaf_connection(&connected,&dev.device_id,std::time::Duration::from_secs(15)).await?;
                             anyhow::Ok(())
                         };
@@ -3797,18 +3797,7 @@ async fn main() -> anyhow::Result<()> {
                             connection_status("busy", &[]);
                             return;
                         };
-                        let authentication = if let Some(usb) = &link {
-                            // Normal USB and LAN use the same registered account proof.
-                            // Never silently downgrade a failed OOB attempt to pairing.
-                            let same_account = if mode == "usb" {
-                                OutboundAuthentication::same_account(Some(usb.clone()))
-                            } else { None };
-                            same_account.unwrap_or_else(|| OutboundAuthentication::Usb(usb.clone()))
-                        } else if target_ip != "127.0.0.1" {
-                            OutboundAuthentication::same_account(None).unwrap_or(OutboundAuthentication::Manual)
-                        } else {OutboundAuthentication::Manual};
-                        let usb_account = link.is_some() && matches!(&authentication, OutboundAuthentication::SameAccount { .. });
-                        if link.is_some() { connection_status(if usb_account {"usb_account"} else {"usb_confirm"}, &[]); }
+                        let authentication = OutboundAuthentication::for_target(link.clone(), &target_ip);
                         let attempt = async {
                             let id = connect_to_phone_scp(&target_ip,target_port,&pc_name,&dev,store,authentication,&peers).await?;
                             wait_for_oaf_connection(&peers,&id,std::time::Duration::from_secs(15)).await?;
@@ -3821,7 +3810,7 @@ async fn main() -> anyhow::Result<()> {
                                 Ok(Ok(())) => connection_status("connected", &[]),
                                 Ok(Err(error)) => {
                                     warn!("Manual connection failed: {error}");
-                                    connection_status(if usb_account {"usb_account_failed"} else if link.is_some() {"usb_failed"} else {"failed"}, &[]);
+                                    connection_status(if link.is_some() {"usb_failed"} else {"failed"}, &[]);
                                 }
                                 Err(_) => connection_status("timeout", &[]),
                             },
