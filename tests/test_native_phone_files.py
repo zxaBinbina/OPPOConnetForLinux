@@ -197,3 +197,26 @@ class WorkspaceLoopback(unittest.TestCase):
         c.endSearch()
         self.assertEqual(c.files, [FILE])
         self.assertEqual(self.read()["api"], "file.path.list")
+
+    def test_search_empty_results_are_successful_and_local_type_opens_folders(self):
+        c = self.c
+        c.searchPhone("没有结果")
+        for req in [self.read(), self.read()]:
+            self.send(req, {})
+        self.assertEqual(c.files, [])
+        self.assertEqual(c.fileHint, "手机搜索结果 0 项")
+        c.searchPhone("样本")
+        docs, gallery = self.read(), self.read()
+        folder = PHONE_ROOT + "/样本"
+        self.send(docs, {"file": [
+            {"fileName": "样本", "path": folder, "localType": "files", "fileNum": 2,
+             "mediaId": "content://media/external/file/812"},
+            {"fileName": "样本.png", "path": folder + "/样本.png", "localType": "image",
+             "fileType": "Unknown", "mediaId": "content://media/external/file/813"}]})
+        self.send(gallery, {"gallery": [
+            {"fileName": "样本.png", "path": folder + "/样本.png", "localType": "image", "mediaId": 813}]})
+        self.assertEqual([e["file_id"] for e in c.files], ["812", "813"])
+        self.assertTrue(c.files[0]["is_dir"])
+        self.assertFalse(c.files[1]["is_dir"])
+        c.openEntry(0)
+        self.assertEqual(self.read()["body"]["filePath"], folder)

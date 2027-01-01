@@ -129,13 +129,25 @@ def search_requests(device, term):
 
 def search_results(message, api):
     result = require_success(message)
+    # On OShare 17.20 a successful search with no matches returns {}.
+    if not result:
+        return []
     entries = result.get(SEARCH_SOURCES[api])
     if not isinstance(entries, list):
         raise ValueError("手机未提供此搜索接口")
     # Search has no implicit parent. Do not invent paths for incomplete hits.
-    entries = [entry for entry in entries if isinstance(entry, dict)
-               and str(entry.get("path") or entry.get("filePath") or "").startswith("/")]
-    return normalize_file_response({"result": entries}, PHONE_ROOT)
+    rows = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not str(entry.get("path") or entry.get("filePath") or "").startswith("/"):
+            continue
+        row = entry.copy()
+        if not row.get("fileType") or str(row["fileType"]).casefold() == "unknown":
+            row["fileType"] = row.get("localType") or row.get("localtype")
+        if not row.get("fileId") and row.get("mediaId"):
+            # File search uses a content URI, gallery search sends just its ID.
+            row["fileId"] = str(row["mediaId"]).rsplit("/", 1)[-1]
+        rows.append(row)
+    return normalize_file_response({"result": rows}, PHONE_ROOT)
 
 
 class FileWorkspace:
