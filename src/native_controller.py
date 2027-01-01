@@ -40,6 +40,7 @@ from device_search import SearchController
 from notes_search import NotesSearch
 from client_support import ClientSupport
 from cast_controller import CastController
+from key_mouse import KeyMouse
 import desktop_integration
 
 
@@ -91,6 +92,7 @@ class NativeController(QObject):
     noteSearch = Property(QObject, lambda self: self._note_search, constant=True)
     support = Property(QObject, lambda self: self._support, constant=True)
     cast = Property(QObject, lambda self: self._cast, constant=True)
+    keyMouse = Property(QObject, lambda self: self._key_mouse, constant=True)
     multiDevice = value_property("multiDevice", bool, connectionChanged)
     connectionHint = value_property("connectionHint", str, connectionChanged)
     usbChoices = value_property("usbChoices", "QVariantList", connectionChanged)
@@ -246,6 +248,7 @@ class NativeController(QObject):
         self._note_search = NotesSearch(self)
         self._support = ClientSupport(self)
         self._cast = CastController(self)
+        self._key_mouse = KeyMouse(self)
         self.connectionAdded.connect(lambda: self._support.record("connected"))
         self.thumbnails = PhoneThumbnails(self)
         self._tracked = False
@@ -339,6 +342,7 @@ class NativeController(QObject):
 
     def finished(self, code, _status):
         self.transfer_queue.interrupt()
+        self._key_mouse.sync({})
         self._clear_files()
         self.update(self.connectionChanged, **self._device_list(False, ""), running=False,
                     connected=False, fileReady=False, managementReady=False, verifiedDownloadReady=False, verifiedFolderReady=False,
@@ -468,6 +472,7 @@ class NativeController(QObject):
                     expandActive=bool(screen_state.get("expand_active")),
                     expandMode=int(screen_state.get("expand_mode", 0) or 0))
         self._cast.sync(state, screen_state)
+        self._key_mouse.sync(state)
         self._sync_account_state()
         seamless = self.paths.read_json("oplus-connectd-seamless.json", {}) if running else {}
         if not self.data["autoConnect"]:
@@ -801,7 +806,7 @@ class NativeController(QObject):
         if self.connected and index < len(self.devices) and self.devices[index]["connected"]:
             if index == 0:
                 return
-            if self.castActive or self.expandActive:
+            if self.castActive or self.expandActive or self.keyMouse.running:
                 self.toast.emit("请先结束投屏或屏幕协同再切换设备")
                 return
             self.command("select " + target)
@@ -1457,6 +1462,12 @@ class NativeController(QObject):
 
     @Slot(int)
     def startExpand(self, mode):
+        if mode == 0:
+            self.keyMouse.start()
+            return
+        if self.keyMouse.running:
+            self.toast.emit("请先结束键鼠共享")
+            return
         if not self.data["connected"]:
             self.toast.emit("请先连接手机后再启动屏幕镜像或扩展")
             return
@@ -1476,6 +1487,9 @@ class NativeController(QObject):
 
     @Slot()
     def stopExpand(self):
+        if self.keyMouse.running:
+            self.keyMouse.stop()
+            return
         if self.command("expand stop"):
             self.toast.emit("已停止屏幕镜像 / 扩展")
 
@@ -1609,6 +1623,7 @@ class NativeController(QObject):
         self._search.clear()
         self._note_search.clear()
         self._cast.clear()
+        self._key_mouse.stop()
         self.transfer_queue.interrupt()
         self._recent_timeout.stop()
         self._notes_bridge.close()

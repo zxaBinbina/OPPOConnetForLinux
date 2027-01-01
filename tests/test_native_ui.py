@@ -18,7 +18,7 @@ class NativeUiTests(unittest.TestCase):
         # Other controller tests create a QCoreApplication. Qt requires a fresh
         # process for QApplication and the software scene graph.
         result = subprocess.run([sys.executable, __file__, "--qt"], cwd=ROOT,
-                                capture_output=True, text=True, timeout=75)
+                                capture_output=True, text=True, timeout=150)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
@@ -363,6 +363,61 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.device(False)
             self.assertEqual(self.win.property("section"), "devices")
             self.assertFalse(self.win.grabWindow().isNull())
+
+        def test_key_mouse_pad_uses_the_selected_phone_and_releases_focus(self):
+            import socket
+            self.win.resize(880, 620)
+            self.device()
+            self.ctrl._active_device = "aa"
+            self.ctrl._selection = 5
+            state = dict(connected=True, device_id="AA", selection=5, multi_device=True, key_mouse_api=1)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            link = self.ctrl.keyMouse
+            link.sync(state)
+            self.click("card-extend")
+            self.click("mode-0")
+            self.click("screenSettings", wait=150)
+            self.click("keyMouseSide-1")
+            self.item("keyMouseSpeed").setProperty("value", 125)
+            self.screenshot("keyboard-options")
+            self.click("keyMouseSave")
+            self.assertEqual((link.side, link.edge, link.speed), (1, False, 125))
+            self.click("beginScreen")
+            verb, options = self.command.call_args.args[0].split(" ", 1)
+            self.assertEqual(verb, "kms")
+            options = json.loads(options)
+            self.assertEqual((options["side"], options["selection"]), (1, 5))
+            self.assertFalse(self.item("mode-1").isEnabled())
+            with socket.socket(socket.AF_UNIX) as phone:
+                phone.settimeout(1)
+                phone.connect(str(self.paths.runtime / ("kms-" + options["instance"] + ".sock")))
+                phone.sendall(b'{"event":"connecting"}\n{"event":"waiting"}\n')
+                QTest.qWait(60)
+                self.assertFalse(link.ready)
+                phone.sendall(b'{"event":"ready","width":1000,"height":2100}\n')
+                QTest.qWait(80)
+                self.assertTrue(link.ready)
+                self.screenshot("keyboard-sharing")
+                self.click("keyMouseInput")
+                self.assertTrue(link.inWindow)
+                QTest.keyClick(self.win, Qt.Key_A)
+                QTest.keyClick(self.win, Qt.Key_F12)
+                QTest.qWait(100)
+                self.assertFalse(link.focused)
+                sent = [json.loads(line) for line in phone.recv(4096).splitlines()]
+                self.assertEqual(sent[0], dict(action="enter", side=1, fraction=.5))
+                self.assertEqual([x["down"] for x in sent if x.get("vk") == 65], [True, False])
+                self.assertEqual(sent[-1]["action"], "leave")
+                self.click("keyMouseInput")
+                phone.sendall(b'{"event":"returned","fraction":0.8}\n')
+                QTest.qWait(80)
+                self.assertFalse(link.focused)
+                self.click("keyMouseInput")
+                self.click("nav-files")
+                self.assertFalse(link.focused)
+                phone.sendall(b'{"event":"locked"}\n')
+                QTest.qWait(80)
+                self.assertFalse(link.running)
 
         def test_cast_decode_preference_and_shortcut_capture(self):
             self.win.resize(880, 620)

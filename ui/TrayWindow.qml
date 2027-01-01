@@ -109,7 +109,7 @@ Window {
                         model: [
                             { icon: "cast_screen_min", title: backend.castActive ? "结束投屏" : "手机投屏", active: backend.castActive },
                             { icon: "screen_joint", title: backend.expandActive ? "结束协同" : "电脑屏幕扩展", active: backend.expandActive },
-                            { icon: "union", title: "键鼠共享", active: false }
+                            { icon: "union", title: backend.keyMouse.running ? "结束键鼠共享" : "键鼠共享", active: backend.keyMouse.running }
                         ]
                         delegate: OButton {
                             id: button
@@ -118,7 +118,9 @@ Window {
                             objectName: "miniMode-" + index
                             text: modelData.title
                             width: 94; height: 74; quiet: true
-                            reason: index === 2 ? "Linux 版暂不支持独立键鼠共享" : ""
+                            reason: index === 2 ? (!backend.keyMouse.available ? "请连接支持键鼠共享的设备" :
+                                backend.castActive || backend.expandActive || backend.cast.pending ? "请先结束投屏或屏幕协同" : "")
+                                : backend.keyMouse.running ? "请先结束键鼠共享" : ""
                             contentItem: Column {
                                 spacing: 5; topPadding: 3; opacity: button.enabled ? 1 : 0.4
                                 Rectangle {
@@ -136,6 +138,14 @@ Window {
                             onClicked: {
                                 if (index === 0) backend.castActive ? backend.stopMirror() : backend.startMirror()
                                 if (index === 1) backend.expandActive ? backend.stopExpand() : backend.startExpand(1)
+                                if (index === 2) {
+                                    if (backend.keyMouse.running) backend.keyMouse.stop()
+                                    else {
+                                        backend.startExpand(0)
+                                        backend.navigate("extend")
+                                        backend.showWindow()
+                                    }
+                                }
                             }
                         }
                     }

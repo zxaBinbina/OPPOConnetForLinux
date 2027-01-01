@@ -343,7 +343,7 @@ class CastController(QObject):
         if existing:
             self._open(existing)
             return
-        if self.pending or self.ui.expandActive or self.game or (game and self._windows):
+        if self.pending or self.ui.expandActive or self.ui.keyMouse.running or self.game or (game and self._windows):
             self.ui.toast.emit("请先结束冲突的投屏或屏幕协同")
             return
         if game and (package or state.get("transport") == "usb" and state.get("peer") == "127.0.0.1"):

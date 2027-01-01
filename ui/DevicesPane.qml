@@ -169,7 +169,7 @@ Item {
                     visible: !card.selected && page.multi
                     text: card.online ? "切换到此设备" : "发起连接"; primary: true; implicitWidth: 180
                     reason: !backend.running ? "请先启动连接服务" : card.online
-                        ? (backend.castActive || backend.expandActive ? "请先结束投屏或屏幕协同" : "") : page.busyReason
+                        ? (backend.castActive || backend.expandActive || backend.keyMouse.running ? "请先结束投屏或屏幕协同" : "") : page.busyReason
                     onClicked: backend.connectDevice(card.index)
                 }
                 Row {

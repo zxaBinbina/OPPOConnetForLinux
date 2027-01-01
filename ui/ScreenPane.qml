@@ -6,12 +6,19 @@ import "."
 Item {
     id: pane
     property bool sharing: false
-    property int mode: backend.expandActive ? backend.expandMode : 2
+    property int mode: backend.keyMouse.running ? 0 : backend.expandActive ? backend.expandMode : 2
+    readonly property bool keys: pane.sharing && (mode === 0 || backend.keyMouse.running)
     readonly property string offline: backend.connected ? "" : "请先连接手机"
-    readonly property bool active: sharing ? backend.expandActive : backend.cast.mirror
+    readonly property bool active: sharing ? backend.expandActive || backend.keyMouse.running : backend.cast.mirror
     property bool gaming: backend.cast.game
     readonly property string blocked: offline || (backend.cast.pending ? "正在建立投屏窗口" :
-        sharing && backend.castActive ? "请先结束手机投屏" : !sharing && backend.expandActive ? "请先结束屏幕协同" : "")
+        sharing && backend.castActive ? "请先结束手机投屏" :
+        !sharing && (backend.expandActive || backend.keyMouse.running) ? "请先结束屏幕协同" :
+        keys && !backend.keyMouse.available ? "当前连接服务暂不支持键鼠共享" : "")
+    Connections {
+        target: backend.keyMouse
+        function onChanged() { if (backend.keyMouse.running) pane.mode = 0 }
+    }
     CastApps { id: appPicker }
     Connections {
         target: backend.cast
@@ -68,14 +75,14 @@ Item {
             Layout.preferredWidth: parent.width * 0.43
             spacing: 16
             OText {
-                text: pane.sharing ? "屏幕协同" : pane.gaming ? "投屏游戏画面" : "投屏手机画面"
+                text: pane.keys ? "键鼠共享" : pane.sharing ? "屏幕协同" : pane.gaming ? "投屏游戏画面" : "投屏手机画面"
                 font.pixelSize: 24; font.weight: Font.DemiBold
             }
             OText {
                 width: parent.width
                 wrapMode: Text.Wrap; lineHeight: 1.45; color: Theme.muted
                 font.pixelSize: pane.sharing ? 12 : 14
-                text: pane.sharing ? "可将电脑屏幕镜像到手机，或将手机用作副屏。"
+                text: pane.keys ? backend.keyMouse.status : pane.sharing ? "可将电脑屏幕镜像到手机，或将手机用作副屏。"
                     : backend.transport === "usb" && backend.peer === "127.0.0.1" ?
                         "通过已授权的 USB 调试在手机临时运行 scrcpy 服务，接收画面和所选音频。"
                     : pane.gaming ? "使用手机的电竞投屏模式。请在手机上打开支持的游戏并确认投屏。"
@@ -87,7 +94,8 @@ Item {
                     objectName: "beginScreen"
                     implicitWidth: 120
                     implicitHeight: 40
-                    text: pane.sharing ? pane.active ? "结束协同" : "开始协同" : pane.active ? "结束投屏" : "开始投屏"
+                    text: pane.keys ? pane.active ? "结束共享" : "开始共享" :
+                        pane.sharing ? pane.active ? "结束协同" : "开始协同" : pane.active ? "结束投屏" : "开始投屏"
                     primary: !pane.active
                     reason: pane.blocked
                     onClicked: {
@@ -103,8 +111,9 @@ Item {
                 OButton {
                     objectName: "screenSettings"; artwork: Theme.icon("sidebar_settings")
                     quiet: true; implicitHeight: 40; iconSize: 22
-                    hint: pane.sharing ? "屏幕协同设置" : "手机投屏设置"
-                    onClicked: pane.sharing ? shareOptions.open() : settings.open()
+                    hint: pane.keys ? "键鼠穿越偏好" : pane.sharing ? "屏幕协同设置" : "手机投屏设置"
+                    reason: pane.keys && pane.active ? "请先结束共享再调整设置" : ""
+                    onClicked: pane.keys ? keyOptions.open() : pane.sharing ? shareOptions.open() : settings.open()
                 }
             }
         }
@@ -116,8 +125,14 @@ Item {
                 width: Math.min(parent.height * 0.4, 155)
                 showClock: true
             }
+            KeyMousePad {
+                visible: pane.keys
+                anchors.fill: parent
+                anchors.topMargin: 10
+                anchors.bottomMargin: 12
+            }
             Row {
-                visible: pane.sharing
+                visible: pane.sharing && !pane.keys
                 anchors.centerIn: parent
                 width: Math.min(parent.width, 430)
                 height: width * 0.38
@@ -211,7 +226,8 @@ Item {
                 required property int index
                 objectName: "mode-" + index
                 text: modelData.name
-                reason: !index ? "Linux 版暂不支持独立键鼠共享" : pane.active ? "请先结束当前协同再切换模式" : ""
+                reason: !index && !backend.keyMouse.available ? "请先连接设备并使用支持键鼠共享的服务" :
+                    pane.active ? "请先结束当前协同再切换模式" : ""
                 width: (modes.width - 16) / 3
                 height: modes.height
                 active: pane.mode === index
@@ -222,7 +238,7 @@ Item {
                     border.color: modeButton.active ? "#770080ff" : modeButton.hovered ? Theme.hover : "transparent"
                 }
                 contentItem: ColumnLayout {
-                    opacity: modeButton.index ? 1 : 0.4
+                    opacity: modeButton.index || backend.keyMouse.available ? 1 : 0.4
                     spacing: 6
                     RowLayout {
                         Layout.topMargin: 16; Layout.leftMargin: 16; Layout.rightMargin: 16
@@ -250,6 +266,7 @@ Item {
     }
 
     CastSettings { id: settings }
+    KeyMouseSettings { id: keyOptions }
     OPanel {
         id: shareOptions
         title: "屏幕协同设置"
@@ -261,7 +278,11 @@ Item {
                 text: "开始协同后，请在系统共享对话框中选择要镜像的显示器，或选择虚拟输出以扩展桌面。"
             }
             OButton { objectName: "displaySettings"; text: "显示器布局与方向"; onClicked: backend.openDisplaySettings() }
-            OButton { text: "键鼠穿越偏好"; reason: "Linux 版暂不支持独立键鼠共享" }
+            OButton {
+                text: "键鼠穿越偏好"
+                reason: backend.keyMouse.running ? "请先结束共享再调整设置" : ""
+                onClicked: { shareOptions.close(); keyOptions.open() }
+            }
         }
     }
 }

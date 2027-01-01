@@ -1,0 +1,159 @@
+"""The Qt owner is bound to a single route, keyboard focus and portal activation."""
+import json
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from key_mouse import KeyMouse, PREFERENCES, owner
+from native_backend import NativePaths, save_private_json
+
+
+class Desktop(QObject):
+    toast = Signal(str)
+    _active_device, _selection = "aa", 1
+    castActive = expandActive = False
+    cast = type("Cast", (), dict(pending=False))
+
+
+class Keyboard(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication(["keyboard", "-platform", "offscreen"])
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.ui = Desktop()
+        self.ui.paths = NativePaths(*(root / k for k in ("config", "run", "dl", "bin", "log")))
+        self.ui.paths.prepare()
+        self.ui.command = MagicMock(return_value=True)
+        self.state = dict(device_id="AA", connected=True, multi_device=True, key_mouse_api=1, selection=1,
+                          transport="lan", peer="192.0.2.2")
+        self.write(**self.state)
+        self.link = KeyMouse(self.ui)
+        self.link.sync(self.state)
+        self.addCleanup(self.link.stop)
+        self.peer = self.enterContext(socket.socket(socket.AF_UNIX))
+        self.peer.settimeout(1)
+        self.process = self.enterContext(patch("key_mouse.QProcess")).return_value
+
+    def write(self, **changes):
+        save_private_json(self.ui.paths.runtime / "oplus-connectd-state.json", self.state | changes)
+
+    def connect(self, edge=False):
+        if edge:
+            self.assertTrue(self.link.configure(4, True, 50))
+        self.link.start()
+        self.assertTrue(self.link.running)
+        req = json.loads(self.ui.command.call_args.args[0].partition(" ")[2])
+        self.peer.connect(str(self.ui.paths.runtime / f"kms-{req['instance']}.sock"))
+        self.event("ready")
+        self.assertTrue(self.link.ready)
+        if edge:
+            self.process.start.assert_called_once()
+            self.feed(dict(action="ready"))
+            self.assertTrue(self.link.edgeReady)
+        else:
+            self.process.start.assert_not_called()
+
+    def event(self, name, **data):
+        self.peer.sendall((json.dumps(dict(event=name, **data)) + "\n").encode())
+        QTest.qWait(25)
+
+    def feed(self, *events):
+        self.process.canReadLine.side_effect = [True] * len(events) + [False]
+        self.process.readLine.side_effect = [(json.dumps(event) + "\n").encode() for event in events]
+        self.process.bytesAvailable.return_value = 0
+        self.process.write.return_value = 12
+        self.link._portal_data(self.process)
+
+    def actions(self):
+        return [json.loads(raw) for raw in self.peer.recv(4096).splitlines()]
+
+    def test_only_supported_sessions_start_and_route_cannot_change(self):
+        for values in (dict(multi_device=False), dict(connected=False), dict(selection=True),
+                       dict(key_mouse_api=True), dict(key_mouse_api=0), dict(device_id="")):
+            self.assertIsNone(owner(self.state | values))
+        for stale in (dict(device_id="ab"), dict(selection=3), dict(peer="192.0.2.3"), dict(transport="usb")):
+            self.write(**stale)
+            self.link.start()
+        self.write()
+        self.ui.castActive = True
+        self.link.start()
+        self.ui.command.assert_not_called()
+        self.ui.castActive = False
+        self.connect()
+        self.assertTrue(self.link.takeControl())
+        self.link.sync(self.state | dict(transport="usb"))
+        self.assertFalse(self.link.focused)
+        self.assertFalse(self.link.running)
+        self.assertEqual([a["action"] for a in self.actions()], ["enter", "stop"])
+
+    def test_portal_loss_releases_held_keys_and_permits_window_fallback(self):
+        self.connect(True)
+        self.feed(dict(action="enter", side=1, fraction=.75, activation=12),
+                  dict(action="key", activation=11, vk=65, down=True),
+                  dict(action="key", activation=12, vk=160, down=True))
+        self.assertFalse(self.link.inWindow)
+        self.assertFalse(self.link.takeControl())
+        self.link.leaveWindow()
+        self.assertTrue(self.link.focused)
+        self.link._portal_end(self.process)
+        self.assertFalse(self.link.focused)
+        self.assertFalse(self.link.edgeReady)
+        self.assertTrue(self.link.takeControl())
+        self.link.move(1, -1)
+        self.link.move(1, -1)
+        self.link.key(Qt.Key_F12, 0, True)
+        self.link.key(Qt.Key_A, 0, True)
+        self.assertEqual(self.actions(), [
+            dict(action="enter", side=1, fraction=.75), dict(action="key", vk=160, down=True),
+            dict(action="leave"), dict(action="enter", side=0, fraction=.5),
+            dict(action="motion", x=1, y=-1), dict(action="leave")])
+        self.event("ready")
+        self.process.start.assert_called_once()
+        self.assertIn("未启用", self.link.status)
+
+    def test_manual_focus_rejects_overlay_and_phone_return_is_scoped(self):
+        self.connect(True)
+        self.assertTrue(self.link.takeControl())
+        self.feed(dict(action="enter", activation=3, side=1, fraction=.1),
+                  dict(action="key", activation=3, vk=65, down=True))
+        self.process.write.assert_called_once_with(b"return 3 0.500000\n")
+        self.link.leaveWindow()
+        self.feed(dict(action="enter", activation=9, side=0, fraction=.4),
+                  dict(action="leave", activation=3))
+        self.event("returned", fraction=.6)
+        self.process.write.assert_called_with(b"return 9 0.600000\n")
+        self.assertFalse(self.link.focused)
+        self.assertEqual([a["action"] for a in self.actions()], ["enter", "leave", "enter"])
+        self.peer.close()
+        QTest.qWait(30)
+        self.assertFalse(self.link.running)
+        self.process.closeWriteChannel.assert_called_once()
+
+    def test_settings_are_private_and_immutable_during_capture(self):
+        self.assertFalse(self.link.configure(5, True, 120))
+        self.assertFalse(self.link.configure(0, True, 0))
+        self.connect(True)
+        self.assertFalse(self.link.configure(0, False, 200))
+        self.assertEqual((self.ui.paths.config / PREFERENCES).stat().st_mode & 0o777, 0o600)
+        other = KeyMouse(self.ui)
+        self.assertEqual((other.side, other.edge, other.speed), (4, True, 50))
+        self.event("waiting")
+        self.assertFalse(self.link.running)
+        self.assertFalse(self.link.takeControl())
+
+    def test_broken_pipe_and_oversize_frames_close_the_connection(self):
+        self.connect()
+        self.peer.sendall(b"A" * 5000)
+        QTest.qWait(25)
+        self.assertFalse(self.link.running)
+        self.assertFalse(self.link.ready)
