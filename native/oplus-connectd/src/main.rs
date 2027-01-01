@@ -834,6 +834,7 @@ async fn serve_datatrans(
             let mut oshare_provider_agent_id: Option<u16> = None;
             let mut oshare_router = oshare::OShareRouter::default();
             let mut thumbnails = thumbnails::Thumbnails::default();
+            let mut new_files = material_flow::Inbox::default();
             let mut pending_oshare_raw: Vec<String> = Vec::new();
             let clip_bridge = clipboard::ClipboardBridge::new();
             let (clip_tx, mut clip_rx) =
@@ -920,6 +921,8 @@ async fn serve_datatrans(
                         }
                         if connection.is_some() {
                             let selected = peers.selected(&oshare_router.peer_device_id);
+                            new_files.sync(&oshare_router.peer_device_id,&peers,
+                                databus::DataBusMsg::read_sync_switches().2);
                             notif_mgr.sync(&oshare_router.peer_device_id,
                                 cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game));
                             if selected != foreground {
@@ -1408,6 +1411,10 @@ async fn serve_datatrans(
                                         }
                                     }
                                 }
+                            }
+                            "clear_new_files" if arg.parse::<u64>().ok().is_some_and(|v|
+                                peers.selected(&oshare_router.peer_device_id)==Some(v)) => {
+                                new_files.clear(&oshare_router.peer_device_id,&peers);
                             }
                             "notifs" | "notice" | "dismiss" | "reply" => {
                                 notif_mgr.sync(&oshare_router.peer_device_id,
@@ -2460,16 +2467,17 @@ async fn serve_datatrans(
                                                                                     databus::PhoneClipboard::Rich(t,html) => clip_bridge.set_rich_from_phone(&t,&html).await,
                                                                                     databus::PhoneClipboard::Image(png) => clip_bridge.set_image_from_phone(&png).await,
                                                                                 }
-                                                                            } else if msg.payload_text().contains("MaterialFlow") {
+                                                                            } else if payload_str.contains("MaterialFlow") && Some(msg.local_src)==peer_dev_id {
                                                                                 let (clip_on, _, file_on) = databus::DataBusMsg::read_sync_switches();
-                                                                                if material_flow::new_file(&msg.payload_text(), file_on) {
-                                                                                    let owner = oshare_router.peer_device_id.clone();
+                                                                                let owner = oshare_router.peer_device_id.clone();
+                                                                                if new_files.accept(&payload_str,&owner,&peers,file_on) {
                                                                                     let mut queued = false;
                                                                                     if let (Some(req), Some(epoch), Some(generation), Some(sid)) = (
-                                                                                        material_flow::request(&msg.payload_text(), &owner), peers.selected(&owner),
-                                                                                        clip_on.then(clipboard::local_generation).flatten(), oshare_router.ctrl_sid
+                                                                                        material_flow::request(&payload_str, &owner), peers.selected(&owner),
+                                                                                        (clip_on && oshare_router.init_info.is_some()).then(clipboard::local_generation).flatten(), oshare_router.ctrl_sid
                                                                                     ) {
                                                                                         if let Ok(ticket) = oshare_router.transfers.register(&req, &owner) {
+                                                                                            let receipt=new_files.receipt(owner,epoch,generation,peers.clone(),clip_bridge.clone()).await;
                                                                                             let local = stream.local_addr().map(|a| a.ip().to_string()).unwrap_or_default();
                                                                                             queued = match oshare_router.start_transfer(&req, &ticket, &friendly_name, peer.ip(), &local).await {
                                                                                                 Ok(None) => true,
@@ -2480,11 +2488,11 @@ async fn serve_datatrans(
                                                                                                 Err(_) => false,
                                                                                             };
                                                                                             if !queued { ticket.finish("failed", None); }
-                                                                                            tokio::spawn(material_flow::on_receipt(ticket, owner, epoch, generation, peers.clone(), clip_bridge.clone()));
+                                                                                            tokio::spawn(material_flow::on_receipt(ticket, receipt));
                                                                                         }
                                                                                     }
                                                                                     if !queued {
-                                                                                        clipboard::notify_desktop("OPPO 互联", "手机有新增文件，可在最近文件中查看").await;
+                                                                                        tokio::spawn(clipboard::notify_desktop("OPPO 互联", "设备有新增文件，可在“内容同步”里查看"));
                                                                                     }
                                                                                 }
                                                                             } else if msg.payload_text().contains("Oplus_HeySynergy_ApplicationRelay_00") {

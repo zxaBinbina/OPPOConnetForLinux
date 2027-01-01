@@ -54,7 +54,9 @@ impl Seen {
     fn record(&mut self, hash: [u8; 32]) -> bool {
         let changed = self.last != Some(hash);
         self.last = Some(hash);
-        self.revision = self.revision.wrapping_add(1);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
         changed
     }
 }
@@ -279,6 +281,14 @@ impl ClipboardBridge {
     }
 
     pub async fn set_image_from_phone(&self, png: &[u8]) {
+        self.set_image_if_current(png, None).await;
+    }
+
+    pub async fn revision(&self) -> u64 {
+        self.seen.lock().await.revision
+    }
+
+    pub async fn set_image_if_current(&self, png: &[u8], revision: Option<u64>) {
         let Some(_guard) = local_guard() else {
             return;
         };
@@ -287,7 +297,7 @@ impl ClipboardBridge {
         }
         let hash = Sha256::digest(png).into();
         let mut seen = self.seen.lock().await;
-        if seen.last == Some(hash) {
+        if seen.last == Some(hash) || revision.is_some_and(|v| v != seen.revision) {
             return;
         }
         if !write_clipboard_bytes(Some("image/png"), png, false).await {

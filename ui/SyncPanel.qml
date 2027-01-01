@@ -9,6 +9,7 @@ OPanel {
     width: 452
     height: 352
     signal settings()
+    signal showNewFiles()
     signal navigate(string value)
     Column {
         x: 16; width: parent.width - 32
@@ -25,7 +26,7 @@ OPanel {
                 width: parent.width; height: 74
                 quiet: true
                 text: modelData.label
-                hint: modelData.route === "new" ? "设置新增文件提醒" : modelData.route === "clipboard" ? "打开剪贴板" : "查看手机通知"
+                hint: modelData.route === "new" ? "查看新增文件提醒" : modelData.route === "clipboard" ? "打开剪贴板" : "查看手机通知"
                 contentItem: RowLayout {
                     opacity: row.enabled ? 1 : 0.4
                     spacing: 12
@@ -37,14 +38,20 @@ OPanel {
                         OText { text: row.modelData.info; color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.Wrap }
                     }
                     OText {
-                        text: (row.modelData.route === "new" ? backend.fileReminders :
+                        text: row.modelData.route === "new" && backend.incomingFiles.items.length
+                               ? backend.incomingFiles.items.length + " 条提醒"
+                               : (row.modelData.route === "new" ? backend.fileReminders :
                                row.modelData.route === "clipboard" ? backend.clipboardOn : backend.notificationsOn)
                                ? "已开启" : "电脑端未开启"
                         font.pixelSize: 12; color: Theme.muted
                     }
                     Image { source: Qt.resolvedUrl(officialAssets + Theme.icon("arrow-right")); Layout.preferredWidth: 14; Layout.preferredHeight: 14; Layout.rightMargin: 8 }
                 }
-                onClicked: modelData.route === "new" ? panel.settings() : panel.navigate(modelData.route)
+                onClicked: {
+                    if (modelData.route !== "new") panel.navigate(modelData.route)
+                    else if (backend.incomingFiles.items.length) panel.showNewFiles()
+                    else panel.settings()
+                }
             }
         }
         OButton {

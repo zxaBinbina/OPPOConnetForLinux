@@ -6,6 +6,7 @@ import "."
 OPanel {
     id: verification
     function verifyFile(index, name, folder) {
+        incomingId = ""
         verification.task = ""
         verification.fileIndex = index
         verification.revision = backend.fileRevision
@@ -14,18 +15,28 @@ OPanel {
         verification.open()
     }
     function verifyTask(row) {
+        incomingId = ""
         fileIndex = -1
         task = row.id
         fileName = row.name
         isFolder = !!row.is_dir
         open()
     }
+    function verifyIncoming(row) {
+        incomingId = row.id
+        fileName = row.name
+        fileIndex = -1
+        task = ""
+        isFolder = false
+        open()
+    }
+    property string incomingId: ""
     property string task: ""
     property int fileIndex: -1
     property int revision: -1
     property string fileName: ""
     property bool isFolder: false
-    readonly property bool newDownload: fileIndex >= 0
+    readonly property bool newDownload: fileIndex >= 0 || !!incomingId
     title: newDownload ? (isFolder ? "验证并下载文件夹" : "验证并下载文件") : "验证手机传输证书"
     Connections {
         target: backend
@@ -76,7 +87,9 @@ OPanel {
                 primary: true
                 onClicked: {
                     verification.close()
-                    if (verification.newDownload)
+                    if (verification.incomingId)
+                        backend.incomingFiles.act(verification.incomingId, "verified")
+                    else if (verification.newDownload)
                         backend.downloadVerified(verification.fileIndex, verification.revision)
                     else backend.transferAction(verification.task, "verify")
                 }

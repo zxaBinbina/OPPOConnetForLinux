@@ -316,6 +316,46 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("sync-notifications")
             self.assertEqual(self.win.property("section"), "notifications")
 
+        def test_new_file_quick_update_and_verified_download_follow_the_active_event(self):
+            import time
+            self.win.resize(880, 620)
+            self.enterContext(patch.object(NativePaths, "backend_available", return_value=True))
+            state = dict(connected=True, device_id="021122334455", selection=3, multi_device=True, transport="lan",
+                         management_ready=True, file_ready=False, verified_download_api=2,
+                         devices=[{"device_id": "021122334455", "device_name": "演示手机"}])
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            ready = dict(id="a"*32, name="IMG_2026.jpg", path="/storage/emulated/0/DCIM/IMG_2026.jpg",
+                         size=123456, time=int(time.time()), selection=3, pending=False)
+            pending = ready | dict(id="b"*32, path="", name="IMG_2027.jpg", pending=True)
+            def publish(rows):
+                (self.paths.runtime / "oplus-connectd-new-files.json").write_text(json.dumps(rows))
+                self.ctrl.poll()
+                QTest.qWait(100)
+            publish([pending, ready])
+            download = self.enterContext(patch.object(self.ctrl.transfer_queue, "add", return_value=True))
+            self.click("card-sync", wait=200)
+            self.click("sync-new", wait=200)
+            self.screenshot("new-files")
+            self.assertFalse(any(i.objectName() == "newFileDownload-0" for i in self.items(self.win.contentItem())))
+            self.assertEqual(self.item("newFileDownload-1").property("text"), "验证并下载")
+            self.click("newFileDownload-1", wait=200)
+            self.assertEqual(self.item("verifiedName").property("text"), ready["name"])
+            download.assert_not_called()
+            publish([])
+            self.assertFalse(any(i.objectName() == "verifyAndRetry" for i in self.items(self.win.contentItem())))
+            download.assert_not_called()
+            publish([ready])
+            self.click("newFileDownload-0", wait=200)
+            self.click("verifyAndRetry")
+            download.assert_called_once_with("下载", [ready["path"]], device=state["device_id"], verify_adb=True)
+            self.click("newFileClear")
+            self.command.assert_called_with("clear_new_files 3")
+            self.assertFalse(self.ctrl.incomingFiles.items)
+            publish([ready])
+            self.click("newFileLocate-0")
+            self.assertEqual(self.win.property("section"), "files")
+            self.assertEqual(self.ctrl.remotePath, "/storage/emulated/0/DCIM")
+
         def test_notification_templates_expiry_reply_and_masking(self):
             self.win.resize(880, 620)
             self.enterContext(patch.object(NativePaths, "backend_available", return_value=True))

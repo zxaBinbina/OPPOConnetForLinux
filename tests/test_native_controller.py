@@ -100,6 +100,36 @@ class StartupReconnectTests(unittest.TestCase):
         preferences = json.loads((self.paths.config / "config.json").read_text())
         self.assertFalse(preferences["Automaticdeviceconnection"])
 
+    def test_new_file_actions_bind_to_an_unexpired_path_on_the_selected_peer(self):
+        import time
+        c = self.controller
+        c.data.update(connected=True, managementReady=True, fileReady=True, multiDevice=True)
+        c._active_device, c._selection, c._tracked = "aa", 3, True
+        state = dict(connected=True, device_id="AA", multi_device=True, file_ready=True, selection=3)
+        session = self.paths.runtime / "oplus-connectd-state.json"
+        session.write_text(json.dumps(state))
+        item = dict(id="1"*32, path="/storage/emulated/0/DCIM/测试.jpg", name="测试.jpg",
+                    selection=3, pending=False, time=int(time.time()), size=765)
+        snapshot = self.paths.runtime / "oplus-connectd-new-files.json"
+        snapshot.write_text(json.dumps([item, item | dict(id="2"*32, selection=2), None,
+                                        item | dict(id="3"*32, path="/storage/emulated/0/Android/data/测试.jpg"),
+                                        item | dict(id="4"*32, time=1),
+                                        item | dict(id="5"*32, name="不同.jpg")]))
+        c.incomingFiles.sync()
+        self.assertEqual([row["id"] for row in c.incomingFiles.items], [item["id"]])
+        with patch.object(c.transfer_queue, "add", return_value=True) as add:
+            self.assertTrue(c.incomingFiles.act(item["id"], "preview"))
+            add.assert_called_once_with("预览", [item["path"]], device="aa", verify_adb=False)
+            session.write_text(json.dumps(state | dict(selection=4)))
+            self.assertFalse(c.incomingFiles.act(item["id"], "download"))
+            session.write_text(json.dumps(state))
+            snapshot.write_text(json.dumps([item | dict(path="/storage/emulated/0/other/测试.jpg")]))
+            self.assertFalse(c.incomingFiles.act(item["id"], "download"))
+            add.assert_called_once()
+        c.data["fileReminders"] = False
+        c.incomingFiles.sync()
+        self.assertFalse(c.incomingFiles.items)
+
     def test_notification_commands_require_an_exact_active_row_and_target(self):
         c = self.controller
         c.data.update(connected=True, multiDevice=True)

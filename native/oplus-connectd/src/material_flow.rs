@@ -25,8 +25,24 @@ pub fn request(text: &str, device: &str) -> Option<transfers::Request> {
     let file = object(&inner["value"])?;
     let name = file["filename"].as_str()?;
     let path = file["fileuri"].as_str()?;
-    if file["filesize"].as_u64().unwrap_or(0) > MAX_SOURCE
-        || !path.starts_with("/storage/")
+    let lower = name.to_ascii_lowercase();
+    let directory = Path::new(path)
+        .parent()?
+        .file_name()?
+        .to_str()?
+        .to_ascii_lowercase();
+    if !matches!(
+        directory.as_str(),
+        "screenshots" | "screenshot" | "截屏" | "截图"
+    ) && !lower.starts_with("screenshot")
+        && !lower.starts_with("截屏")
+        && !lower.starts_with("截图")
+    {
+        return None;
+    }
+    if !(1..=MAX_SOURCE).contains(&file["filesize"].as_u64()?)
+        || !transfers::shared_item(path)
+        || file["type"].as_u64().is_some_and(|v| v != 0)
         || path.contains("/../")
         || path.contains("/./")
         || name.contains(['/', '\\'])
@@ -56,26 +72,228 @@ pub fn request(text: &str, device: &str) -> Option<transfers::Request> {
     Some(request)
 }
 
-/// Only actual file events qualify. Topic advertisements and pcAbility also
-/// contain "MaterialFlow", and must never trigger a reminder or a download.
-pub fn new_file(text: &str, enabled: bool) -> bool {
-    if !enabled {
-        return false;
+const SNAPSHOT: &str = "oplus-connectd-new-files.json";
+const LIMIT: usize = 12;
+
+struct Entry {
+    when: std::time::Instant,
+    name: String,
+    path: String,
+    size: u64,
+    pending: bool,
+    data: Value,
+}
+
+enum Event {
+    Add(Entry),
+    Remove,
+}
+
+fn thumbnail(value: &Value) -> Option<String> {
+    use base64::Engine;
+    let data = value.as_str().filter(|s| s.len() < 65536)?;
+    let data: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&data)
+        .ok()?;
+    if !bytes.starts_with(b"RIFF") || bytes.get(8..12) != Some(b"WEBP") {
+        return None;
     }
-    let Ok(msg) = serde_json::from_str::<Value>(text) else {
-        return false;
+    Some(format!("data:image/webp;base64,{data}"))
+}
+
+/// The legacy topic can omit the envelope key. ColorOS 17 uses the PC
+/// topic, including a temporary camera item before the actual file exists.
+fn parse(text: &str) -> Option<Event> {
+    if text.len() > 384 * 1024 {
+        return None;
+    }
+    let msg: Value = serde_json::from_str(text).ok()?;
+    let topic = msg.pointer("/dbs_msg_topic/dbs_topic_name")?.as_str()?;
+    let legacy = topic == "MaterialFlowTopic";
+    if !legacy && topic != "Oplus_PcConnect" {
+        return None;
+    }
+    if msg
+        .get("dbs_msg_type")
+        .is_some_and(|t| t != "msg_normal_topic_data")
+    {
+        return None;
+    }
+    let inner = object(&msg["dbs_msg_payload"])?;
+    let quick = match inner["key"].as_str() {
+        Some("MaterialFlow_Quick") => true,
+        Some("MaterialFlow") => false,
+        Some("MaterialFlow_DeleteFile") if inner["value"] == "deleteFile" => {
+            return Some(Event::Remove)
+        }
+        None if legacy => false,
+        _ => return None,
     };
-    if msg["dbs_msg_topic"]["dbs_topic_name"] != "MaterialFlowTopic" {
-        return false;
+    let file = object(&inner["value"])?;
+    let path = file["fileuri"].as_str().unwrap_or("");
+    let name = file["filename"]
+        .as_str()
+        .or_else(|| Path::new(path).file_name()?.to_str())?;
+    if name.is_empty()
+        || name.len() > 255
+        || name.starts_with('.')
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+        || path.len() > 4096
+        || path.chars().any(char::is_control)
+    {
+        return None;
     }
-    object(&msg["dbs_msg_payload"])
-        .and_then(|inner| object(&inner["value"]))
-        .is_some_and(|file| {
-            file["filename"]
-                .as_str()
-                .is_some_and(|name| !name.is_empty())
-                || file["fileuri"].as_str().is_some_and(|uri| !uri.is_empty())
-        })
+    if !path.is_empty()
+        && (!transfers::shared_item(path) || Path::new(path).file_name()?.to_str()? != name)
+    {
+        return None;
+    }
+    let pending = quick || file["waitfinal"] == true || file["waitfinal"] == "true";
+    if pending && !path.is_empty() {
+        return None;
+    }
+    let size = if pending {
+        0
+    } else {
+        file["filesize"].as_u64().unwrap_or(0)
+    };
+    let kind = match file["type"].as_u64() {
+        Some(0) => "image",
+        Some(1) => "video",
+        _ => "file",
+    };
+    let data = serde_json::json!({"id":hex::encode(rand::random::<[u8;16]>()),"name":name,
+        "path":path,"size":size,"kind":kind,"pending":pending,
+        "thumbnail":thumbnail(&file["thumbnail"]).unwrap_or_default(),
+        "time":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()});
+    Some(Event::Add(Entry {
+        when: std::time::Instant::now(),
+        name: name.to_owned(),
+        path: path.to_owned(),
+        size,
+        pending,
+        data,
+    }))
+}
+
+#[derive(Default)]
+pub struct Inbox {
+    selection: Option<u64>,
+    rows: Vec<Entry>,
+    newest: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Inbox {
+    fn next(&self) -> u64 {
+        self.newest
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .wrapping_add(1)
+    }
+
+    fn publish(&self, device: &str, peers: &SharedPeers) {
+        if let Some(epoch) = self.selection {
+            let rows = Value::Array(self.rows.iter().map(|r| r.data.clone()).collect());
+            peers.desktop_snapshot(device, epoch, SNAPSHOT, &rows);
+        }
+    }
+
+    pub fn sync(&mut self, device: &str, peers: &SharedPeers, enabled: bool) {
+        let selection = peers.selected(device);
+        let before = self.rows.len();
+        if self.selection != selection || !enabled {
+            self.rows.clear();
+            self.selection = selection;
+            if before != 0 {
+                self.next();
+            }
+        }
+        self.rows
+            .retain(|r| r.when.elapsed().as_secs() < if r.pending { 45 } else { 1800 });
+        if before != self.rows.len() {
+            self.publish(device, peers);
+        }
+    }
+
+    pub fn clear(&mut self, device: &str, peers: &SharedPeers) {
+        self.rows.clear();
+        self.next();
+        self.publish(device, peers);
+    }
+
+    pub fn accept(&mut self, text: &str, device: &str, peers: &SharedPeers, enabled: bool) -> bool {
+        self.sync(device, peers, enabled);
+        let Some(epoch) = self.selection.filter(|_| enabled) else {
+            return false;
+        };
+        let Some(event) = parse(text) else {
+            return false;
+        };
+        let Event::Add(mut new) = event else {
+            // DeleteFile carries neither a path nor an ID. Invalidate stale
+            // shortcuts; it is never an instruction to delete local files.
+            self.clear(device, peers);
+            return false;
+        };
+        if self.rows.iter().any(|r| {
+            r.name == new.name
+                && (new.pending
+                    || !r.pending
+                        && r.path == new.path
+                        && r.size == new.size
+                        && r.when.elapsed().as_secs() < 60)
+        }) {
+            return false;
+        }
+        self.rows
+            .retain(|r| r.name != new.name || (!r.pending && r.path != new.path));
+        new.data["selection"] = serde_json::json!(epoch);
+        let ready = !new.pending;
+        self.rows.insert(0, new);
+        self.rows.truncate(LIMIT);
+        self.publish(device, peers);
+        ready
+    }
+
+    pub async fn receipt(
+        &self,
+        device: String,
+        epoch: u64,
+        generation: std::time::SystemTime,
+        peers: SharedPeers,
+        bridge: clipboard::ClipboardBridge,
+    ) -> Receipt {
+        Receipt {
+            device,
+            epoch,
+            generation,
+            peers,
+            revision: bridge.revision().await,
+            bridge,
+            root: paths::download_dir(),
+            sequence: self.next(),
+            newest: self.newest.clone(),
+        }
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.next();
+    }
+}
+
+pub struct Receipt {
+    device: String,
+    epoch: u64,
+    generation: std::time::SystemTime,
+    peers: SharedPeers,
+    bridge: clipboard::ClipboardBridge,
+    revision: u64,
+    root: std::path::PathBuf,
+    sequence: u64,
+    newest: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 async fn read_image(path: &Path) -> io::Result<Vec<u8>> {
@@ -151,14 +369,7 @@ async fn read_image(path: &Path) -> io::Result<Vec<u8>> {
     Ok(png)
 }
 
-pub async fn on_receipt(
-    ticket: transfers::Ticket,
-    device: String,
-    epoch: u64,
-    generation: std::time::SystemTime,
-    peers: SharedPeers,
-    bridge: clipboard::ClipboardBridge,
-) {
+pub async fn on_receipt(ticket: transfers::Ticket, check: Receipt) {
     if tokio::time::timeout(Duration::from_secs(90), ticket.terminated())
         .await
         .is_err()
@@ -176,21 +387,23 @@ pub async fn on_receipt(
         return;
     }
     let current = || {
-        peers.selected(&device) == Some(epoch)
-            && clipboard::local_generation() == Some(generation)
+        check.peers.selected(&check.device) == Some(check.epoch)
+            && check.newest.load(std::sync::atomic::Ordering::SeqCst) == check.sequence
+            && clipboard::local_generation() == Some(check.generation)
+            && check.root == paths::download_dir()
             && crate::databus::DataBusMsg::read_sync_switches().2
     };
     if !current() {
         return;
     }
-    if let Ok(Ok(png)) = tokio::time::timeout(
-        Duration::from_secs(6),
-        read_image(&paths::download_dir().join(name)),
-    )
-    .await
+    if let Ok(Ok(png)) =
+        tokio::time::timeout(Duration::from_secs(6), read_image(&check.root.join(name))).await
     {
         if current() {
-            bridge.set_image_from_phone(&png).await;
+            check
+                .bridge
+                .set_image_if_current(&png, Some(check.revision))
+                .await;
         }
     }
 }
@@ -200,6 +413,7 @@ mod tests {
     use super::*;
     #[test]
     fn material_flow_ignores_ability_reports_and_honors_new_file_switch() {
+        let new_file = |s: &str, enabled: bool| enabled && matches!(parse(s), Some(Event::Add(_)));
         let event = |topic: &str| {
             serde_json::json!({
                 "dbs_msg_topic":{"dbs_topic_name":topic},
@@ -218,6 +432,80 @@ mod tests {
     }
 
     #[test]
+    fn pc_topic_quick_then_final_deduplicates_and_invalidates_on_delete_or_switch() {
+        let directory =
+            std::env::temp_dir().join(format!("oppo-material-{}", rand::random::<u64>()));
+        let peers = crate::peers::Peers::new(directory.clone());
+        let phone = "021122334455";
+        let other = "02AABBCCDDEE";
+        let a = peers
+            .register(phone, "127.0.0.1".parse().unwrap(), false)
+            .unwrap();
+        let b = peers
+            .register(other, "127.0.0.1".parse().unwrap(), false)
+            .unwrap();
+        let snapshot = || {
+            serde_json::from_slice::<Value>(&std::fs::read(directory.join(SNAPSHOT)).unwrap())
+                .unwrap()
+        };
+        let message = |key: &str, value: &str| {
+            serde_json::json!({
+            "dbs_msg_type":"msg_normal_topic_data","dbs_msg_topic":{"dbs_topic_name":"Oplus_PcConnect"},
+            "dbs_msg_payload":serde_json::json!({"key":key,"value":value}).to_string()
+        }).to_string()
+        };
+        let quick = message(
+            "MaterialFlow_Quick",
+            r#"{"type":0,"filename":"IMG.jpg","waitfinal":"true","mediaId":82,"fileuri":"","filesize":128}"#,
+        );
+        let finished = message(
+            "MaterialFlow",
+            r#"{"type":0,"filename":"IMG.jpg","filesize":365,"fileuri":"/storage/emulated/0/DCIM/IMG.jpg"}"#,
+        );
+        let mut inbox = Inbox::default();
+        assert!(!inbox.accept(&quick, phone, &peers, true));
+        let id = snapshot()[0]["id"].clone();
+        assert_eq!(snapshot()[0]["pending"], true);
+        assert!(inbox.accept(&finished, phone, &peers, true));
+        assert_eq!(snapshot().as_array().unwrap().len(), 1);
+        assert_eq!(snapshot()[0]["pending"], false);
+        assert_ne!(snapshot()[0]["id"], id);
+        assert!(!inbox.accept(&finished, phone, &peers, true));
+        assert!(!inbox.accept(&quick, phone, &peers, true));
+        assert_eq!(snapshot()[0]["size"], 365);
+        assert!(!inbox.accept(
+            &message("MaterialFlow_DeleteFile", "deleteFile"),
+            phone,
+            &peers,
+            true
+        ));
+        assert_eq!(snapshot(), serde_json::json!([]));
+        assert!(!inbox.accept(
+            &message("MaterialFlow_InitIcdf", "InitIcdf"),
+            phone,
+            &peers,
+            true
+        ));
+        assert!(!inbox.accept(
+            &finished.replace("IMG.jpg", "../a.jpg"),
+            phone,
+            &peers,
+            true
+        ));
+        assert!(!inbox.accept(&finished, phone, &peers, false));
+        assert!(inbox.accept(&finished, phone, &peers, true));
+        assert!(peers.select(other));
+        assert_eq!(snapshot(), serde_json::json!([]));
+        assert!(!inbox.accept(&finished, phone, &peers, true));
+        assert!(peers.select(phone));
+        assert!(inbox.accept(&finished, phone, &peers, true));
+        inbox.sync(phone, &peers, false);
+        assert_eq!(snapshot(), serde_json::json!([]));
+        drop((a, b));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn accepts_only_matching_shared_image_paths() {
         let msg = |name: &str, path: &str| {
             serde_json::json!({"dbs_msg_payload":serde_json::json!({"value":
@@ -230,6 +518,8 @@ mod tests {
             ("../a.png", "/storage/../a.png"),
             ("a.png", "/storage/b.png"),
             ("a.png", "file:///a.png"),
+            ("normal.png", "/storage/emulated/0/DCIM/Camera/normal.png"),
+            ("截图.png", "/storage/emulated/0/Android/data/截图.png"),
             ("script.sh", "/storage/script.sh"),
         ] {
             assert!(request(&msg(name, path), phone).is_none());

@@ -38,6 +38,7 @@ from remote_bridge import RemoteBridge
 from remote_paste import RemotePaste
 from phone_files import FileWorkspace
 from phone_thumbnails import PhoneThumbnails
+from incoming_files import IncomingFiles
 from transfer_queue import TransferQueue
 from device_search import SearchController
 from notes_search import NotesSearch
@@ -128,6 +129,7 @@ class NativeController(QObject):
     activeTransfers = value_property("activeTransfers", int, transfersChanged)
     files = value_property("files", "QVariantList", filesChanged)
     recentFiles = value_property("recentFiles", "QVariantList", recentChanged)
+    incomingFiles = Property(QObject, lambda self: self._incoming_files, constant=True)
     recentHint = value_property("recentHint", str, recentChanged)
     remotePath = value_property("remotePath", str, filesChanged)
     loading = value_property("loading", bool, filesChanged)
@@ -260,6 +262,7 @@ class NativeController(QObject):
         self._selection = None
         self._upload_target = None
         self.workspace = FileWorkspace(self)
+        self._incoming_files = IncomingFiles(self)
         self._search = SearchController(self)
         self._note_search = NotesSearch(self)
         self._support = ClientSupport(self)
@@ -330,7 +333,7 @@ class NativeController(QObject):
         self.initial_listing_requested = False
         self.oshare.abort()
         self.requests.clear()
-        for name in ["state", "files", "capabilities", "notifs", "screen", "connection"]:
+        for name in ["state", "files", "capabilities", "notifs", "screen", "connection", "new-files"]:
             (self.paths.runtime / f"oplus-connectd-{name}.json").unlink(missing_ok=True)
         if self.log_handle:
             self.log_handle.close()
@@ -360,6 +363,9 @@ class NativeController(QObject):
 
     def finished(self, code, _status):
         self.transfer_queue.interrupt()
+        self._incoming_files.reset()
+        self._handled_notices.clear()
+        self.update(self.notificationsChanged, notifications=[])
         self._key_mouse.sync({})
         self._share.sync({}, {})
         self.update(self.screenChanged, expandActive=False, expandMode=0)
@@ -531,6 +537,7 @@ class NativeController(QObject):
                                            state, self.notificationsOn, self.hideDetails)
         self._handled_notices.intersection_update(row["token"] for row in notices)
         self.update(self.notificationsChanged, notifications=notices)
+        self._incoming_files.sync()
         self.workspace.check_timeout(time.monotonic())
         if self.data["loading"] and time.monotonic() > self.request_deadline:
             self.requests.clear()
@@ -1404,6 +1411,9 @@ class NativeController(QObject):
     @Slot(bool)
     def setFileReminders(self, enabled):
         self.update(self.preferencesChanged, fileReminders=enabled)
+        if not enabled:
+            self._incoming_files.clear()
+            self._incoming_files.reset()
         self.save_preferences()
         if self.connected:
             self.command("push_ability")

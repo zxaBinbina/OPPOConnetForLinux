@@ -155,6 +155,11 @@ Window {
                 Layout.fillWidth: true
                 OText { text: "最近文件"; Layout.fillWidth: true; font.weight: Font.Medium }
                 OButton {
+                    objectName: "miniNewFiles"; visible: !!backend.incomingFiles.items.length
+                    text: backend.incomingFiles.items.length + " 条新增提醒"; textColor: Theme.blue
+                    quiet: true; font.pixelSize: 12; implicitHeight: 28; onClicked: mini.openMain("newFiles")
+                }
+                OButton {
                     objectName: "miniFiles"; text: "文件管理"; textColor: Theme.blue; font.pixelSize: 12
                     quiet: true; implicitHeight: 28; onClicked: mini.openMain("files")
                 }

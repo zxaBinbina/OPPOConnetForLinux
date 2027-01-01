@@ -70,6 +70,7 @@ impl Peers {
         if changed {
             state.epoch = state.epoch.wrapping_add(1);
             self.write("oplus-connectd-notifs.json", &json!([]));
+            self.write("oplus-connectd-new-files.json", &json!([]));
             self.write(
                 "oplus-connectd-screen.json",
                 &json!({"cast_active":false,"expand_active":false}),
@@ -139,9 +140,13 @@ impl Peers {
 
     /// A switch or disconnect and the notification snapshot are serialized.
     pub fn notifications(&self, id:&str, selection:u64, rows:&Value) {
+        self.desktop_snapshot(id, selection, "oplus-connectd-notifs.json", rows);
+    }
+
+    pub fn desktop_snapshot(&self, id:&str, selection:u64, file:&'static str, rows:&Value) {
         let state = self.lock();
         if state.epoch == selection && state.devices.first().is_some_and(|p| p["device_id"] == id) {
-            self.write("oplus-connectd-notifs.json", rows);
+            self.write(file, rows);
         }
     }
 

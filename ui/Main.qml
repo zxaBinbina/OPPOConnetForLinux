@@ -104,7 +104,8 @@ ApplicationWindow {
             if (route === "connect") {
                 window.section = "devices"
                 connectPanel.open()
-            } else if (route) window.setSection(route)
+            } else if (route === "newFiles") newFiles.open()
+            else if (route) window.setSection(route)
         }
     }
     function openSearch() {
@@ -336,8 +337,10 @@ ApplicationWindow {
     SyncPanel {
         id: syncDialog
         onSettings: { close(); window.openSettings("connect") }
+        onShowNewFiles: { close(); newFiles.open() }
         onNavigate: value => { close(); window.setSection(value) }
     }
+    NewFilesPanel { id: newFiles; onSettings: window.openSettings("connect") }
     Popup {
         id: accountPanel
         width: 226; height: 132
