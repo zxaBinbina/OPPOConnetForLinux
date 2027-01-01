@@ -40,6 +40,7 @@ ApplicationWindow {
         property bool minimizeToTray: true
         property bool connectionSound: false
         property bool dropWindow: false
+        property bool assistantBall: false
     }
     Binding { target: Theme; property: "mode"; value: uiPreferences.appearance }
     onClosing: close => {
@@ -58,10 +59,6 @@ ApplicationWindow {
         else login.close()
     }
     onSectionChanged: {
-        if (section === "assistant") {
-            section = previousSection
-            return
-        }
         if (section === "settings") settings.open()
         else {
             if (settings.visible) settings.close()
@@ -72,7 +69,7 @@ ApplicationWindow {
         if (value === "files") backend.openFiles()
         else if (value === "logs") backend.showLogs()
         else if (value === "account") accountPanel.open()
-        else if (value !== "assistant") section = value
+        else section = value
     }
     function openSettings(tab) {
         settings.tab = tab
@@ -95,6 +92,10 @@ ApplicationWindow {
     FilePreview { id: filePreview }
     PhoneDropPanel {}
     DropWindow { preferences: uiPreferences }
+    AssistantBall {
+        preferences: uiPreferences
+        onOpenAssistant: { backend.showWindow(); window.setSection("assistant") }
+    }
     TrayWindow {
         id: tray
         onOpenMain: route => {
@@ -282,6 +283,16 @@ ApplicationWindow {
             active: window.page === "remote"
             visible: active
             source: "RemoteControlPane.qml"
+        }
+        Loader {
+            anchors.fill: parent
+            active: window.page === "assistant"
+            visible: active
+            sourceComponent: AssistantPane {
+                preferences: uiPreferences
+                sidebarWidth: sidebar.width
+                onOpenSettings: window.openSettings("assistant")
+            }
         }
         Loader {
             id: utilityLoader

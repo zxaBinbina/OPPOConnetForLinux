@@ -121,7 +121,6 @@ OPanel {
                 height: 40
                 text: modelData.label
                 active: panel.tab === modelData.key
-                reason: modelData.key === "assistant" ? "Linux 版暂未接入小布助手服务" : ""
                 background: Rectangle {
                     radius: 20
                     color: nav.active ? Theme.selected : nav.hovered || nav.visualFocus ? Theme.hover : "transparent"
@@ -365,6 +364,20 @@ OPanel {
                         Accessible.name: "不允许通过密码连接"
                         onToggled: backend.setRemoteAllowPassword(!checked)
                     }
+                }
+            }
+            Group {
+                visible: panel.tab === "assistant"
+                Setting {
+                    label: "小布助手悬浮球"; info: "点击打开助手，拖动可改变位置，右键可隐藏"
+                    OSwitch {
+                        objectName: "assistantBallSwitch"; checked: panel.preferences.assistantBall
+                        onClicked: panel.preferences.assistantBall = checked
+                    }
+                }
+                Setting {
+                    label: "小布助手"; info: "主动打开后才会加载官方聊天页，使用当前 OPPO 账号"
+                    Link { objectName: "settingsOpenAssistant"; text: "进入"; onClicked: panel.navigate("assistant") }
                 }
             }
             Group {

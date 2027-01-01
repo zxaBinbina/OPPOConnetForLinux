@@ -130,15 +130,8 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                              devices=[{"name": "测试设备", "connected": connected}])
             QTest.qWait(280)
 
-        def test_welcome_pairing_login_and_disabled_hint(self):
+        def test_welcome_pairing_login(self):
             self.assertEqual((self.win.width(), self.win.height()), (960, 688))
-            assistant = self.item("nav-assistant")
-            self.assertFalse(assistant.isEnabled())
-            QTest.mouseMove(self.win, self.center("nav-assistant"))
-            QTest.qWait(650)
-            self.assertIn(assistant.property("reason"), [i.property("text") for i in self.items(self.win.contentItem())])
-            self.click("nav-assistant")
-            self.assertEqual(self.win.property("section"), "devices")
             self.click("welcomeManual", wait=200)
             self.assertTrue(self.item("usbTab").isEnabled())
             self.escape()
@@ -157,9 +150,38 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("usbConnect")
             self.command.assert_called_once_with("connect usb")
 
+        def test_chat_navigation_ball_and_lazy_official_page(self):
+            self.assertTrue(self.item("nav-assistant").isEnabled())
+            self.click("nav-assistant")
+            self.assertEqual(self.win.property("section"), "assistant")
+            self.assertFalse(self.ctrl.assistantWeb.active)
+            self.screenshot("assistant-welcome")
+            component = QQmlComponent(self.engine, QUrl.fromLocalFile(str(ROOT / "ui" / "AssistantChat.qml")))
+            self.assertTrue(component.isReady(), component.errorString())
+            self.assertEqual(self.item("assistantOpenWeb").property("text"), "登录 OPPO 账号")
+            with patch.object(self.ctrl, "openAccountLogin") as login:
+                self.click("assistantOpenWeb")
+                login.assert_called_once()
+            self.click("assistantSettings", wait=190)
+            self.click("assistantBallSwitch")
+            self.assertTrue(self.item("assistantBallSwitch").property("checked"))
+            self.escape()
+            self.click("nav-devices")
+            main = self.win
+            self.win = next(w for w in self.app.topLevelWindows() if w.objectName() == "assistantBall" and w.isVisible())
+            try:
+                self.click("assistantBallButton")
+            finally:
+                self.win = main
+            self.assertEqual(main.property("section"), "assistant")
+            self.assertFalse(self.ctrl.assistantWeb.active)
+            self.click("assistantSettings", wait=190)
+            self.click("assistantBallSwitch")
+            self.assertFalse(self.item("assistantBallSwitch").property("checked"))
+
         def test_preferences_and_content_sync(self):
             self.click("settings", wait=200)
-            self.assertFalse(self.item("settings-assistant").isEnabled())
+            self.assertTrue(self.item("settings-assistant").isEnabled())
             color = self.win.color()
             self.click("appearance")
             self.click("menu-2")

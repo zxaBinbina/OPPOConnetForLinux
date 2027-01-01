@@ -140,7 +140,7 @@ Rectangle {
             Rectangle { anchors.centerIn: parent; width: parent.width - 6; height: 1; color: Theme.line }
         }
         Nav { text: "便签"; route: "notes"; imageName: "sticky_notes" }
-        Nav { text: "小布助手"; route: "assistant"; imageName: "little_cloth"; reason: "Linux 版暂未接入小布助手服务" }
+        Nav { text: "小布助手"; route: "assistant"; imageName: "little_cloth" }
         Nav { text: "远程控制"; route: "remote"; imageName: "remote_control" }
     }
 
