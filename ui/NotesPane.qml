@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "."
 import QtWebEngine
 import QtWebChannel
 
@@ -58,56 +59,24 @@ Item {
 
     ColumnLayout {
         anchors.fill: parent
-        spacing: 10
-
-        Rectangle {
+        spacing: 6
+        RowLayout {
             Layout.fillWidth: true
-            Layout.preferredHeight: 46
-            radius: 10
-            color: "white"
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: 14
-                anchors.rightMargin: 12
-                spacing: 10
-                Text {
-                    text: backend.accountLoggedIn ? ("OPPO 云便签 · " + backend.accountName) : "OPPO 云便签 · 请登录账号"
-                    font.family: appFont
-                    font.pixelSize: 13
-                    font.weight: Font.Medium
-                    color: "#222222"
-                    Layout.fillWidth: true
-                    elide: Text.ElideRight
-                }
-                Button {
-                    text: "云便签"
-                    visible: notesRoot.mode !== "notes" && backend.accountLoggedIn
-                    onClicked: notesRoot.applyScriptsAndLoad("notes")
-                }
-                Button {
-                    text: backend.accountLoggedIn ? "切换账号" : "登录 OPPO 账号"
-                    onClicked: notesRoot.applyScriptsAndLoad("login")
-                }
-                Button {
-                    text: "刷新"
-                    onClicked: notesWeb.reload()
-                }
-                Button {
-                    text: "退出账号"
-                    visible: backend.accountLoggedIn
-                    onClicked: {
-                        backend.logoutAccount()
-                        notesRoot.applyScriptsAndLoad("login")
-                    }
-                }
+            Layout.leftMargin: 18; Layout.rightMargin: 12
+            OText { text: "便签"; font.pixelSize: 18; font.weight: Font.DemiBold; Layout.fillWidth: true }
+            OButton {
+                text: "云便签"; quiet: true
+                visible: notesRoot.mode !== "notes" && backend.accountLoggedIn
+                onClicked: notesRoot.applyScriptsAndLoad("notes")
+            }
+            OButton {
+                hint: "刷新"; artwork: Theme.icon("refresh"); glass: true
+                onClicked: notesWeb.reload()
             }
         }
-
         Rectangle {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            radius: 12
-            color: "white"
+            Layout.fillWidth: true; Layout.fillHeight: true
+            color: Theme.card
             clip: true
 
             WebEngineView {

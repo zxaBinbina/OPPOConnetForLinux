@@ -8,10 +8,9 @@ import os
 import signal
 import socket
 import sys
-import time
 
-from PySide6.QtCore import QTimer, QUrl
-from PySide6.QtGui import QFont, QFontDatabase, QIcon
+from PySide6.QtCore import QRect, QTimer, QUrl
+from PySide6.QtGui import QCursor, QFont, QFontDatabase, QIcon
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow
@@ -22,6 +21,32 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from native_backend import NativePaths, PROJECT_ROOT, command_output, file_command, send_control
 from native_controller import NativeController
 from app_metadata import APP_ID, APP_NAME, APP_NAME_EN, APP_VERSION
+
+
+ASSETS = PROJECT_ROOT / "ui/assets"
+
+
+def load_main_window(engine, controller, keep_in_tray=False):
+    """Use the same fonts and QML context in the desktop app and offline UI checks."""
+    app = QApplication.instance()
+    font_name = "Noto Sans CJK SC"
+    if (ASSETS / "OPPOSans.ttf").is_file():
+        font_id = QFontDatabase.addApplicationFont(str(ASSETS / "OPPOSans.ttf"))
+        families = QFontDatabase.applicationFontFamilies(font_id)
+        if families:
+            font_name = families[0]
+    app.setFont(QFont(font_name, 10, QFont.Weight.Normal))
+    engine.rootContext().setContextProperty("backend", controller)
+    engine.rootContext().setContextProperty("officialAssets", QUrl.fromLocalFile(str(ASSETS) + "/").toString())
+    engine.rootContext().setContextProperty("appFont", font_name)
+    engine.rootContext().setContextProperty("productName", APP_NAME)
+    engine.rootContext().setContextProperty("productNameEn", APP_NAME_EN)
+    engine.rootContext().setContextProperty("productVersion", APP_VERSION)
+    engine.rootContext().setContextProperty("keepInTray", keep_in_tray)
+    engine.load(QUrl.fromLocalFile(str(PROJECT_ROOT / "ui/Main.qml")))
+    if not engine.rootObjects():
+        raise SystemExit("界面加载失败，请查看 QML 错误日志。")
+    return engine.rootObjects()[0]
 
 
 def activate_existing(paths):
@@ -79,41 +104,39 @@ def main():
     app.setApplicationName(APP_ID)
     app.setApplicationDisplayName(APP_NAME)
     app.setDesktopFileName(APP_ID)
-    assets = PROJECT_ROOT / "dist/native-assets"
-    font_name = "Noto Sans CJK SC"
-    if (assets / "OPPOSans.ttf").is_file():
-        font_id = QFontDatabase.addApplicationFont(str(assets / "OPPOSans.ttf"))
-        families = QFontDatabase.applicationFontFamilies(font_id)
-        if families:
-            font_name = families[0]
-    app.setFont(QFont(font_name, 10, QFont.Weight.Normal))
     controller = NativeController(paths, attach=args.attach)
     engine = QQmlApplicationEngine()
-    engine.rootContext().setContextProperty("backend", controller)
-    engine.rootContext().setContextProperty("officialAssets", QUrl.fromLocalFile(str(assets) + "/").toString())
-    engine.rootContext().setContextProperty("appFont", font_name)
-    engine.rootContext().setContextProperty("productName", APP_NAME)
-    engine.rootContext().setContextProperty("productNameEn", APP_NAME_EN)
-    engine.rootContext().setContextProperty("productVersion", APP_VERSION)
     keep_in_tray = QSystemTrayIcon.isSystemTrayAvailable() and not args.smoke_test and not args.attach
-    engine.rootContext().setContextProperty("keepInTray", keep_in_tray)
-    engine.load(QUrl.fromLocalFile(str(PROJECT_ROOT / "ui/Main.qml")))
-    if not engine.rootObjects():
-        raise SystemExit("界面加载失败，请查看 QML 错误日志。")
-    window = engine.rootObjects()[0]
-    window.setProperty("section", args.section)
-    icon = QIcon(str(assets / "logo.png")) if (assets / "logo.png").is_file() else QIcon.fromTheme("smartphone")
+    window = load_main_window(engine, controller, keep_in_tray)
+
+    def select_section(section):
+        if section == "files":
+            controller.openFiles()
+        else:
+            window.setProperty("section", section)
+
+    select_section(args.section)
+    icon = QIcon(str(ASSETS / "logo.png")) if (ASSETS / "logo.png").is_file() else QIcon.fromTheme("smartphone")
     app.setWindowIcon(icon)
     tray = QSystemTrayIcon(icon, app)
     menu = QMenu()
     menu.addAction(f"打开{APP_NAME}", controller.showWindow.emit)
     menu.addAction("打开接收目录", controller.openDownloads)
     menu.addSeparator()
-    menu.addAction("退出并停止连接", app.quit)
+    menu.addAction("退出并停止连接", controller.exitRequested.emit)
     tray.setContextMenu(menu)
     tray.setToolTip(APP_NAME)
-    tray.activated.connect(lambda reason: controller.showWindow.emit()
-                           if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
+    def activate_tray(reason):
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            controller.showWindow.emit()
+        elif reason == QSystemTrayIcon.ActivationReason.Trigger:
+            anchor = tray.geometry()
+            if not anchor.isValid():
+                anchor = QRect(QCursor.pos(), QCursor.pos())
+            screen = app.screenAt(anchor.center()) or app.primaryScreen()
+            controller.trayRequested.emit(anchor, screen.availableGeometry())
+
+    tray.activated.connect(activate_tray)
     if keep_in_tray:
         tray.show()
 
@@ -135,9 +158,7 @@ def main():
                 if action == "show":
                     controller.showWindow.emit()
                 elif action == "section":
-                    window.setProperty("section", request["value"])
-                    if request["value"] == "files":
-                        controller.refreshFiles()
+                    select_section(request["value"])
                 elif action == "screenshot":
                     window.grabWindow().save(request["path"])
                 elif action == "appearance":

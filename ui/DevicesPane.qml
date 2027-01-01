@@ -1,0 +1,238 @@
+import QtQuick
+import QtQuick.Controls
+import "."
+
+Item {
+    id: page
+    signal navigate(string value)
+    signal addDevice()
+    signal sync()
+    signal help()
+    signal support()
+    signal disconnectDevice()
+    readonly property bool history: backend.connected || backend.hasPaired
+    readonly property bool wide: Window.width >= 1080
+    readonly property bool multi: backend.devices.length > 1
+    readonly property string busyReason: backend.connected ? "Linux 版暂时只支持同时连接一台设备，请先断开当前设备" : ""
+
+    WelcomePane {
+        anchors.fill: parent
+        visible: !page.history
+        onConnectManually: page.addDevice()
+        onHelp: page.help()
+        onSupport: page.support()
+    }
+    Item {
+        id: history
+        visible: page.history
+        width: Math.min(page.width - (page.wide ? 64 : 32), 1228)
+        height: Math.min(page.height, 1016)
+        anchors.horizontalCenter: parent.horizontalCenter
+        OText {
+            text: backend.accountLoggedIn ? "欢迎回来 " + backend.accountName : "开始你的自在互联体验吧"
+            height: 60
+            width: parent.width - 50
+            font.pixelSize: page.wide ? 32 : 24
+            font.weight: Font.DemiBold
+        }
+        OButton {
+            anchors.right: parent.right
+            artwork: Theme.icon("help")
+            glass: true; hint: "连接帮助"
+            onClicked: page.help()
+        }
+        Item {
+            id: tools
+            y: Window.height >= 900 ? 254 : Window.height >= 710 ? 160 : 140
+            width: parent.width
+            height: page.wide ? 58 : 38
+            Column {
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 2
+                Row {
+                    spacing: 4
+                    OText { text: "连接设备"; font.pixelSize: page.wide ? 16 : 14; font.weight: Font.DemiBold }
+                    OButton {
+                        objectName: "refreshDevices"
+                        artwork: Theme.icon("refresh"); quiet: true; hint: "刷新"
+                        iconSize: page.wide ? 18 : 14
+                        implicitHeight: 20
+                        onClicked: backend.refreshDevices()
+                    }
+                }
+                OText {
+                    text: "在同一 WLAN 下，本机可自动连接相同账号的手机/平板"
+                    font.pixelSize: page.wide ? 14 : 12
+                    color: Theme.muted
+                    ToolTip.visible: hover.hovered
+                    ToolTip.text: backend.autoConnectHint
+                    HoverHandler { id: hover }
+                }
+            }
+            OButton {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                objectName: "addDevice"
+                text: "添加新设备"
+                reason: page.busyReason
+                artwork: Theme.icon("adjunction")
+                textColor: Theme.blue
+                font.pixelSize: page.wide ? 16 : 14
+                quiet: true
+                onClicked: page.addDevice()
+            }
+        }
+        ListView {
+            id: list
+            anchors.top: tools.bottom
+            anchors.topMargin: 16
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 16
+            width: parent.width
+            orientation: ListView.Horizontal
+            boundsBehavior: Flickable.StopAtBounds
+            clip: true
+            spacing: 8
+            model: backend.devices
+            ScrollBar.horizontal: ScrollBar {}
+            delegate: Rectangle {
+                id: card
+                required property var modelData
+                required property int index
+                readonly property bool online: modelData.connected
+                width: page.multi ? Math.floor((list.width - 8) / 2) : list.width
+                height: list.height
+                color: Theme.card
+                radius: page.multi ? 20 : 16
+                Item {
+                    id: left
+                    width: page.multi ? card.width : Math.min(500, card.width * 0.4)
+                    height: page.multi ? (card.height - 98) * 0.67 : card.height
+                    PhoneVisual {
+                        anchors.centerIn: parent
+                        anchors.verticalCenterOffset: page.multi ? 5 : -6
+                        online: card.online
+                        width: Math.min((parent.height - 28) * 114 / 253, page.multi ? (page.wide ? 65 : 49)
+                            : Window.width >= 1440 && Window.height >= 800 ? 169 : page.wide || Window.height >= 640 ? 114 : 86)
+                    }
+                }
+                Column {
+                    x: page.multi ? 20 : left.width + (page.wide ? 64 : 40)
+                    width: card.width - x - (page.multi ? 20 : 64)
+                    y: page.multi ? left.height + (card.height - left.height - 98 - height) / 2 :
+                        (card.height - (card.online ? 98 : 0) - height) / 2
+                    spacing: 8
+                    OText {
+                        width: parent.width
+                        text: card.modelData.name
+                        font.weight: Font.DemiBold
+                        font.pixelSize: page.multi ? 18 : 28
+                        horizontalAlignment: page.multi ? Text.AlignHCenter : Text.AlignLeft
+                        ToolTip.visible: truncated && nameHover.hovered
+                        ToolTip.text: text
+                        HoverHandler { id: nameHover }
+                    }
+                    Rectangle {
+                        x: page.multi ? (parent.width - width) / 2 : 0
+                        width: tag.implicitWidth + 20
+                        height: 22; radius: 4
+                        color: card.online ? "#1a32b049" : Theme.faint
+                        Rectangle {
+                            x: 6; y: 9; width: 4; height: 4; radius: 2
+                            color: card.online ? "#55ba3a" : "gray"
+                        }
+                        OText {
+                            id: tag
+                            x: 14; height: parent.height
+                            text: card.online ? "已连接" : "最近连接"
+                            font.pixelSize: 12
+                            color: card.online ? "#32ac45" : Theme.ink
+                        }
+                    }
+                    OButton {
+                        visible: !card.online && !page.multi
+                        objectName: "reconnect"
+                        text: "发起连接"; primary: true; implicitWidth: 180
+                        reason: page.busyReason || (backend.running ? "" : "请先启动连接服务")
+                        onClicked: backend.connectDevice(card.index)
+                    }
+                }
+                OButton {
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 30
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: !card.online && page.multi
+                    text: "发起连接"; primary: true; implicitWidth: 180
+                    reason: page.busyReason || (backend.running ? "" : "请先启动连接服务")
+                    onClicked: backend.connectDevice(card.index)
+                }
+                Row {
+                    anchors.right: parent.right
+                    anchors.rightMargin: 4
+                    y: 4
+                    OButton {
+                        objectName: "disconnect"
+                        visible: card.online
+                        artwork: Theme.icon("device_disconnected"); hint: "断开连接"; quiet: true
+                        onClicked: page.disconnectDevice()
+                    }
+                    OButton {
+                        artwork: Theme.icon("remove_connected_devices"); hint: "更多"; quiet: true
+                        onClicked: menu.open()
+                        OMenu {
+                            id: menu
+                            x: parent.width - width; y: parent.height
+                            entries: (card.online ? [{key: "disconnect", label: "断开连接"}] : []).concat(
+                                [{key: "delete", label: "删除设备", danger: true, reason: "Linux 连接服务暂不支持删除配对记录"}])
+                            onPicked: key => { if (key === "disconnect") page.disconnectDevice() }
+                        }
+                    }
+                }
+                Row {
+                    visible: card.online
+                    x: page.multi ? 12 : left.width + 16
+                    width: card.width - x - 16
+                    height: 98
+                    anchors.bottom: parent.bottom
+                    Repeater {
+                        model: [{name: "文件管理", icon: "file_management", route: "files"},
+                                {name: "手机投屏", icon: "screen_mirroring", route: "mirror"},
+                                {name: "屏幕协同", icon: "screen_collaboration", route: "extend"},
+                                {name: "内容同步", icon: "content_synchronization", route: "sync"}]
+                        delegate: AbstractButton {
+                            id: shortcut
+                            required property var modelData
+                            objectName: "card-" + modelData.route
+                            width: parent.width / 4; height: 82
+                            text: modelData.name
+                            hoverEnabled: true
+                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                            contentItem: Column {
+                                topPadding: 16
+                                spacing: 8
+                                Rectangle {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    width: 44; height: 44; radius: 22
+                                    color: shortcut.hovered || shortcut.visualFocus ? Theme.selected : Theme.faint
+                                    Image {
+                                        anchors.centerIn: parent
+                                        width: page.wide ? 24 : 20; height: width
+                                        source: officialAssets + Theme.icon(shortcut.modelData.icon)
+                                        sourceSize: Qt.size(48, 48)
+                                    }
+                                }
+                                OText {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    font.pixelSize: page.wide ? 12 : 11
+                                    text: shortcut.text
+                                    color: shortcut.hovered ? Theme.blue : Theme.ink
+                                }
+                            }
+                            onClicked: modelData.route === "sync" ? page.sync() : page.navigate(modelData.route)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,257 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import "."
+
+OPanel {
+    id: panel
+    objectName: "settingsPanel"
+    title: "设置"
+    surface: Theme.panel
+    required property var preferences
+    property string tab: "general"
+    signal navigate(string value)
+    signal help()
+    signal support()
+    signal about()
+    onTabChanged: scroll.contentItem.contentY = 0
+    onAboutToShow: scroll.contentItem.contentY = 0
+
+    component Group: Column {
+        width: parent.width
+        spacing: 1
+    }
+    component Setting: Rectangle {
+        id: setting
+        required property string label
+        property string info: ""
+        property string reason: ""
+        default property alias controls: buttons.data
+        width: parent.width
+        implicitHeight: Math.max(52, lines.implicitHeight + 24)
+        topLeftRadius: y === 0 ? 16 : 0
+        topRightRadius: topLeftRadius
+        bottomLeftRadius: parent && parent.children[parent.children.length - 1] === this ? 16 : 0
+        bottomRightRadius: bottomLeftRadius
+        color: Theme.card
+        enabled: reason === ""
+        ToolTip.visible: hover.hovered && reason.length > 0
+        ToolTip.text: reason
+        ToolTip.delay: 400
+        data: [
+            HoverHandler { id: hover; cursorShape: setting.enabled ? Qt.ArrowCursor : Qt.ForbiddenCursor },
+            Column {
+                id: lines
+                anchors.left: parent.left
+                anchors.leftMargin: 16
+                anchors.right: buttons.left
+                anchors.rightMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                opacity: setting.enabled ? 1 : 0.4
+                spacing: 4
+                OText {
+                    text: setting.label
+                    font.pixelSize: 15; font.weight: Font.Medium; width: parent.width
+                    wrapMode: Text.Wrap
+                }
+                OText {
+                    text: setting.info; visible: text !== ""
+                    font.pixelSize: 13; color: Theme.muted; width: parent.width
+                    wrapMode: Text.Wrap; elide: Text.ElideNone; lineHeight: 1.15
+                }
+            },
+            Row {
+                id: buttons
+                anchors.right: parent.right
+                anchors.rightMargin: 16
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 6
+            }
+        ]
+    }
+    component Link: OButton {
+        textColor: Theme.blue
+        font.pixelSize: 13
+        quiet: true
+        implicitWidth: implicitContentWidth + 10
+        implicitHeight: 30
+    }
+    component Choice: OButton {
+        id: choice
+        required property var options
+        required property int selected
+        signal choose(int index)
+        text: options[selected] + "  ﹀"
+        implicitHeight: 32
+        font.pixelSize: 13
+        onClicked: menu.open()
+        OMenu {
+            id: menu
+            y: parent.height + 4
+            x: parent.width - width
+            entries: choice.options.map((value, index) => ({key: String(index), label: value, active: index === choice.selected}))
+            onPicked: key => choice.choose(Number(key))
+        }
+    }
+    Column {
+        x: 16; width: 150; spacing: 2
+        Repeater {
+            model: [{key: "general", label: "通用设置"}, {key: "connect", label: "跨屏互联"},
+                    {key: "remote", label: "远程控制"}, {key: "assistant", label: "小布助手"}, {key: "help", label: "帮助与反馈"}]
+            delegate: OButton {
+                id: nav
+                required property var modelData
+                objectName: "settings-" + modelData.key
+                width: parent.width
+                height: 40
+                text: modelData.label
+                active: panel.tab === modelData.key
+                reason: modelData.key === "assistant" ? "Linux 版暂未接入小布助手服务" : ""
+                background: Rectangle {
+                    radius: 20
+                    color: nav.active ? Theme.selected : nav.hovered || nav.visualFocus ? Theme.hover : "transparent"
+                }
+                contentItem: OText {
+                    leftPadding: 14
+                    text: nav.text
+                    opacity: nav.enabled ? 1 : 0.4
+                    font.weight: nav.active ? Font.Medium : Font.Normal
+                }
+                onClicked: panel.tab = modelData.key
+            }
+        }
+    }
+    ScrollView {
+        id: scroll
+        x: 186; width: parent.width - x - 6; height: parent.height - 12
+        contentWidth: availableWidth
+        clip: true
+        Column {
+            width: scroll.availableWidth - 10
+            spacing: 10
+            Group {
+                visible: panel.tab === "general"
+                Setting { label: "本机名称"; info: backend.computerName }
+                Setting {
+                    label: "开机自动启动"
+                    reason: "Linux 版暂不管理桌面会话的自启动项"
+                    OSwitch {}
+                }
+                Setting {
+                    label: "外观显示"
+                    Choice {
+                        objectName: "appearance"
+                        options: ["跟随系统", "浅色模式", "深色模式"]
+                        selected: panel.preferences.appearance
+                        onChoose: index => panel.preferences.appearance = index
+                    }
+                }
+                Setting {
+                    label: "关闭主窗口时"
+                    reason: !keepInTray ? "当前桌面或预览模式没有可用的系统托盘" : ""
+                    Choice {
+                        options: ["最小化到托盘", "直接退出"]
+                        selected: keepInTray && panel.preferences.minimizeToTray ? 0 : 1
+                        onChoose: index => panel.preferences.minimizeToTray = index === 0
+                    }
+                }
+                Setting { label: "连接提示音"; reason: "Linux 版暂不支持连接提示音"; OSwitch {} }
+            }
+            Group {
+                visible: panel.tab === "general"
+                Setting {
+                    label: "文件存储路径"
+                    info: backend.downloadsPath
+                    OButton {
+                        artwork: Theme.icon("panel-path-folder"); quiet: true
+                        hint: "打开文件夹"; onClicked: backend.openDownloads()
+                    }
+                    Link { text: "更改路径"; reason: "当前版本启动时读取接收目录，暂不支持在运行中更改" }
+                }
+                Setting {
+                    label: "客户端版本"
+                    info: productVersion
+                    Link { text: "检查更新"; reason: "非官方 Linux 版未接入官方更新服务" }
+                }
+                Setting { label: "关于 OPPO 互联"; Link { text: "查看"; onClicked: panel.about() } }
+                Setting { label: "加入用户体验改进计划"; reason: "非官方 Linux 版未接入官方体验改进计划"; OSwitch {} }
+            }
+            Group {
+                visible: panel.tab === "connect"
+                Setting {
+                    label: "设备自动连接"; info: backend.autoConnectHint
+                    OSwitch {
+                        objectName: "autoConnect"; checked: backend.autoConnect
+                        Accessible.name: "设备自动连接"
+                        onToggled: backend.setAutoConnect(checked)
+                    }
+                }
+            }
+            OText {
+                visible: panel.tab === "connect"; leftPadding: 10
+                text: "内容同步（需两端设备同时开启才可生效）"; color: Theme.muted; font.pixelSize: 13
+            }
+            Group {
+                visible: panel.tab === "connect"
+                Setting {
+                    label: "剪贴板同步"; info: "剪贴板复制的文字将在电脑和手机、电脑和平板间自动同步"
+                    OSwitch {
+                        objectName: "clipboardSwitch"; checked: backend.clipboardOn
+                        Accessible.name: "剪贴板同步"
+                        onToggled: backend.setPreferences(checked, backend.notificationsOn, backend.hideDetails)
+                    }
+                }
+                Setting {
+                    label: "通知同步"; info: "实时接收来自手机的通知"
+                    OSwitch {
+                        objectName: "notificationsSwitch"; checked: backend.notificationsOn
+                        Accessible.name: "通知同步"
+                        onToggled: backend.setPreferences(backend.clipboardOn, checked, backend.hideDetails)
+                    }
+                }
+                Setting {
+                    label: "隐藏手机通知内容"; info: "在桌面弹出通知时，将不显示通知内容"
+                    reason: backend.notificationsOn ? "" : "请先开启通知同步"
+                    OSwitch {
+                        objectName: "hideDetails"; checked: backend.hideDetails
+                        Accessible.name: "隐藏手机通知内容"
+                        onToggled: backend.setPreferences(backend.clipboardOn, backend.notificationsOn, checked)
+                    }
+                }
+                Setting { label: "新增文件提醒"; reason: "Linux 连接服务暂未提供新增文件提醒"; OSwitch {} }
+                Setting { label: "拖拽至悬浮窗发送文件"; reason: "Linux 版请将文件拖入设备管理或文件管理页面"; OSwitch {} }
+            }
+            Group {
+                visible: panel.tab === "remote"
+                Setting {
+                    label: "结束后锁定电脑屏幕"
+                    OSwitch {
+                        checked: backend.remoteLockAfterEnd
+                        Accessible.name: "结束后锁定电脑屏幕"
+                        onToggled: backend.setRemoteLockAfterEnd(checked)
+                    }
+                }
+                Setting {
+                    label: "不允许通过密码连接"
+                    reason: backend.remoteActive || backend.remoteBusy ? "请先结束当前远程连接" : ""
+                    OSwitch {
+                        checked: !backend.remoteAllowPassword
+                        Accessible.name: "不允许通过密码连接"
+                        onToggled: backend.setRemoteAllowPassword(!checked)
+                    }
+                }
+            }
+            Group {
+                visible: panel.tab === "help"
+                Setting { label: "连接帮助"; Link { text: "查看"; onClicked: panel.help() } }
+                Setting { label: "支持的设备"; Link { text: "查看"; onClicked: panel.support() } }
+                Setting { label: "意见反馈"; Link { text: "我要反馈"; reason: "非官方 Linux 版未接入官方反馈服务" } }
+            }
+            Group {
+                visible: panel.tab === "help"
+                Setting { label: "运行日志"; Link { text: "查看"; onClicked: panel.navigate("logs") } }
+                Setting { label: "连接服务"; info: backend.status; Link { text: "重启连接服务"; onClicked: backend.restart() } }
+            }
+        }
+    }
+}

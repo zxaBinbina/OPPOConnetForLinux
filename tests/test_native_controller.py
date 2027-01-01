@@ -6,10 +6,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QUrl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from native_backend import NativePaths
+from native_backend import NativePaths, PHONE_ROOT, file_command
 from native_controller import NativeController
 
 
@@ -64,6 +64,117 @@ class StartupReconnectTests(unittest.TestCase):
         self.paths.save_preferences(clipboard=False, notifications=True)
         preferences = json.loads((self.paths.config / "config.json").read_text())
         self.assertFalse(preferences["Automaticdeviceconnection"])
+
+    def test_device_model_uses_names_and_status_only_and_targets_the_selected_device(self):
+        store = {"devices": {"AA": {"device_name": "手机", "last_ip": "192.0.2.1"},
+                             "BB": {"device_name": "平板", "last_ip": "192.0.2.2"}}}
+        path = self.paths.config / "paired_devices.json"
+        path.write_text(json.dumps(store))
+        model = self.controller._device_list(True, "bb")
+        self.assertEqual(model["devices"], [{"name": "平板", "connected": True},
+                                           {"name": "手机", "connected": False}])
+        self.controller._device_list(False, "")
+        self.controller.connectDevice(1)
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"connect BB\n")
+        del store["devices"]["AA"]
+        path.write_text(json.dumps(store))
+        self.assertEqual(self.controller._device_list(True, "")["devices"], [{"name": "平板", "connected": True}])
+        path.write_text('{"devices":null}')
+        self.assertFalse(self.controller._device_list(False, "")["hasPaired"])
+
+    def test_device_change_and_disconnect_invalidate_files_and_edit_watches(self):
+        controller = self.controller
+        controller.attach = True
+        (self.paths.runtime / "oplus-connectd-capabilities.json").write_text('{"file_ready":true}')
+        state = self.paths.runtime / "oplus-connectd-state.json"
+        local = self.paths.runtime / "draft.txt"
+        local.write_text("sample")
+        with patch.object(NativePaths, "backend_available", return_value=True), patch.object(controller, "refreshRemoteStatus"):
+            state.write_text('{"connected":true,"device_id":"A"}')
+            controller.poll()
+            for next_state in ({"connected": True, "device_id": "B"}, {"connected": False}):
+                controller.data.update(files=[{"path": "/draft.txt"}], remotePath="/draft", loading=True)
+                controller.requests["old"] = ("/draft", 1)
+                controller.pending_edits["/other"] = {"name": "other"}
+                controller.watch_local_edit(local, "/draft.txt")
+                state.write_text(json.dumps(next_state))
+                controller.poll()
+                self.assertFalse(controller.files or controller.loading or controller.requests)
+                self.assertFalse(controller.pending_edits or controller.watchedEditCount)
+                self.assertEqual(controller.remotePath, PHONE_ROOT)
+
+    def test_album_navigation_and_stale_results(self):
+        controller = self.controller
+        controller.data.update(connected=True, fileReady=True)
+        controller.openFiles()
+        self.assertEqual((controller.fileCategory, controller.fileSort), (2048, 9))
+        controller.requests["stale"] = (PHONE_ROOT, 1)
+        controller.selectCategory(1)
+        self.assertFalse(controller.requests)
+        controller.data.update(files=[{"name": "相册", "is_dir": True, "bucket": "camera"}])
+        controller.openEntry(0)
+        self.assertEqual((controller.albumName, controller._album_key), ("相册", "camera"))
+        controller.parentDirectory()
+        self.assertEqual((controller.fileCategory, controller.albumName), (1, ""))
+        for path in ("relative", "/a/../b", "/a\nb"):
+            controller.goPath(path)
+            self.assertEqual(controller.fileCategory, 1)
+        controller.goPath(PHONE_ROOT + "/Download")
+        self.assertEqual(controller.fileCategory, 0)
+        controller.parentDirectory()
+        self.assertEqual(controller.remotePath, PHONE_ROOT)
+
+    def test_transfer_history_records_only_submitted_requests_and_no_full_paths(self):
+        controller = self.controller
+        paths = ["/Download/中文 文件.txt", "/Download/notes.pdf"]
+        controller.data.update(connected=True, fileReady=True, files=[{"path": p} for p in paths])
+        controller.downloadFiles([1, -1, 0, 99])
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024).decode().strip(), file_command("get", paths[::-1]))
+        source = self.paths.runtime / "upload.txt"
+        source.write_text("sample")
+        controller.upload([QUrl.fromLocalFile(str(source))])
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024).decode().strip(), file_command("put", [str(source)]))
+        with patch.object(controller, "command", return_value=False):
+            controller.downloadFiles([0])
+        self.assertEqual([(t["action"], t["name"]) for t in controller.transfers],
+                         [("导入", "upload.txt"), ("下载", "notes.pdf"), ("下载", "中文 文件.txt")])
+        self.assertNotIn("/", str(controller.transfers))
+
+    def test_tray_and_directory_requests_can_finish_out_of_order(self):
+        controller = self.controller
+        path = self.paths.runtime / "oplus-connectd-oshare.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(1)
+            controller.oshare.connectToServer(str(path))
+            self.assertTrue(controller.oshare.waitForConnected(1000))
+            controller.data.update(connected=True, fileReady=True)
+            with listener.accept()[0] as connection, connection.makefile("rb") as reader:
+                connection.settimeout(1)
+                controller.goPath(PHONE_ROOT + "/Documents")
+                controller.refreshRecent()
+                controller.oshare.flush()
+                main, mini = json.loads(reader.readline()), json.loads(reader.readline())
+                self.assertEqual(main["api"], "file.path.list")
+                self.assertEqual(mini["body"]["categoryId"], 2049)
+                self.assertEqual(mini["body"]["pageSize"], 3)
+                for request, filename in ((mini, "photo.jpg"), (main, "notes.txt")):
+                    message = {"sessionId": request["sessionId"], "result": [{"fileName": filename}]}
+                    connection.sendall((json.dumps(message) + "\n").encode())
+                    self.assertTrue(controller.oshare.waitForReadyRead(1000))
+                    if request is mini:
+                        self.assertTrue(controller.loading)
+                        self.assertEqual(controller.files, [])
+                self.assertEqual(controller.recentFiles[0]["name"], "photo.jpg")
+                self.assertEqual(controller.files[0]["name"], "notes.txt")
+                self.assertEqual(controller.remotePath, PHONE_ROOT + "/Documents")
+                controller.downloadRecent(0)
+                with self.listener.accept()[0] as client:
+                    self.assertEqual(client.recv(1024).decode().strip(), "get " + PHONE_ROOT + "/photo.jpg")
 
     def test_edit_watch_detects_local_modification_and_sends_put_edit(self):
         self.controller.data.update(connected=True, fileReady=True)

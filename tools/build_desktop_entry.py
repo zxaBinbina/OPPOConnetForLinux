@@ -14,7 +14,7 @@ destination = root / ('dist/oppo-connect-wine.desktop' if args.compat else 'dist
 destination.parent.mkdir(exist_ok=True)
 launcher_path = root / ('scripts/run-client.sh' if args.compat else 'scripts/run-native.sh')
 launcher = str(launcher_path).replace('\\', '\\\\').replace('"', '\\"')
-icon = root / 'work/gui-runtime/resources/icon.png' if args.compat else root / 'dist/native-assets/logo.png'
+icon = root / 'work/gui-runtime/resources/icon.png' if args.compat else root / 'ui/assets/logo.png'
 name = f'{APP_NAME}（Wine 兼容实验）' if args.compat else APP_NAME
 comment = 'O+ Connect 的 Wine 兼容实验构建' if args.compat else '连接手机、收发文件并同步剪贴板和通知'
 destination.write_text(f'''[Desktop Entry]

@@ -58,6 +58,40 @@ class NativeBackendTests(unittest.TestCase):
         self.assertEqual(first["body"]["filePath"], "/storage/emulated/0/中文 目录")
         self.assertNotEqual(first["sessionId"], second["sessionId"])
 
+    def test_file_categories_keep_the_desktop_page_and_phone_category_distinct(self):
+        for page, category, package in [(2048, 2049, None), (4, 4, None),
+                                        (512, 512, "com.tencent.mm"), (513, 512, "com.tencent.mobileqq")]:
+            with self.subTest(page=page):
+                request = file_list_request("A", "/", 2, category=page, sort_order=9)
+                self.assertEqual(request["api"], "file.category.query")
+                body = request["body"]
+                self.assertNotIn("filePath", body)
+                self.assertEqual((body["pageName"], body["categoryId"], body.get("categoryName")),
+                                 (page, category, package))
+                self.assertEqual((body["pageNo"], body["sortOrder"]), (2, 9))
+
+    def test_photo_album_uses_bucket_key_and_formats_phone_timestamp(self):
+        message = {"result": {"data": {"list": [{"bucketName": "相机", "bucketId": 34,
+                    "key": "DCIM/Camera", "dataModified": 1750000000000}]}}}
+        album, = normalize_file_response(message, "/")
+        self.assertTrue(album["is_dir"])
+        self.assertEqual(album["name"], "相机")
+        self.assertRegex(album["modified"], r"^2025/06/\d\d \d\d:\d\d$")
+        request = file_list_request("A", "/", category=1, bucket=album["bucket"])
+        self.assertEqual(request["api"], "album.set")
+        self.assertEqual(request["body"]["bucketKey"], "DCIM/Camera")
+        self.assertNotIn("categoryId", request["body"])
+
+    def test_invalid_or_unsupported_listing_is_not_presented_as_empty(self):
+        for params in ({"category": 1001}, {"bucket": "x"}, {"category": 4, "bucket": "x"}):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                file_list_request("A", "/", **params)
+        with self.assertRaisesRegex(ValueError, "全部文件"):
+            normalize_file_response({"result": {"code": 404}}, "/")
+        for entry in (None, {}, {"path": "/x/../y"}, {"fileName": "x\ny"}, {"name": "a", "fileSize": {1: 2}}):
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                normalize_file_response({"result": [entry]}, "/")
+
     def test_phone_list_formats_and_permission_errors(self):
         response = {"statusCode": 200, "result": {"data": {"result": [
             {"fileName": "中文.txt", "fileSize": 3},

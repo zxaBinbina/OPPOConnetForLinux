@@ -117,3 +117,14 @@ NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
 DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK OR THE USE
 OR OTHER DEALINGS IN THE WORK.
+
+
+Project scope notice (outside the license text above)
+
+The preceding license applies only to the project's own work. It expressly
+excludes all OPPO Connect artwork, icons, fonts, animations and other
+third-party materials in ui/assets/ and their copies or conversions,
+including those staged in dist/native-assets/. These materials remain the
+property of their respective rights holders. This project grants no rights
+to use or redistribute them or to use any third-party trademarks. See
+ui/assets/NOTICE.md for provenance and the scope of this exclusion.

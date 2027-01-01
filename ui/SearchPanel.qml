@@ -1,0 +1,114 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import "."
+
+Popup {
+    id: panel
+    objectName: "searchPanel"
+    parent: Overlay.overlay
+    x: 0; y: 48
+    width: 310; height: 330
+    padding: 12
+    topPadding: 16
+    focus: true
+    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+    signal preview(string term)
+    signal clearRequested()
+    property var recent: []
+
+    function show(term) {
+        input.text = term
+        open()
+        input.forceActiveFocus()
+        input.selectAll()
+    }
+    function record(term) {
+        const value = term.trim()
+        if (value) recent = [value].concat(recent.filter(item => item !== value)).slice(0, 10)
+    }
+    function search(term) {
+        input.text = term
+        preview(term)
+        close()
+    }
+    onClosed: record(input.text)
+    background: Rectangle { color: Theme.card; radius: 10; border.color: Theme.line }
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 8
+        TextField {
+            id: input
+            objectName: "sideQuery"
+            Layout.fillWidth: true
+            Layout.preferredHeight: 32
+            leftPadding: 32; rightPadding: 32
+            maximumLength: 200
+            selectByMouse: true
+            placeholderText: "搜索"
+            onTextEdited: panel.preview(text)
+            onAccepted: panel.search(text)
+            background: Rectangle { radius: 8; color: Theme.card; border.color: "#99ccff" }
+            LineIcon {
+                x: 10; width: 16; height: 16
+                anchors.verticalCenter: parent.verticalCenter
+                source: officialAssets + "search.svg"
+            }
+            OButton {
+                visible: input.text.length > 0
+                hint: "清空"; artwork: Theme.icon("close-line")
+                iconSize: 12; implicitHeight: 26; quiet: true
+                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                onClicked: { input.clear(); panel.preview(""); input.forceActiveFocus() }
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
+            OText { text: "按名称搜索已加载的手机文件"; font.pixelSize: 11; color: Theme.muted }
+            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            OText { text: "最近搜索"; font.pixelSize: 12; leftPadding: 4; Layout.fillWidth: true }
+            OButton {
+                visible: panel.recent.length > 0
+                objectName: "clearRecent"
+                text: "清除全部"; implicitHeight: 26; quiet: true; font.pixelSize: 12; textColor: Theme.muted
+                onClicked: panel.clearRequested()
+            }
+        }
+        ListView {
+            id: history
+            Layout.fillWidth: true; Layout.fillHeight: true
+            clip: true
+            model: panel.recent
+            ScrollBar.vertical: ScrollBar {}
+            delegate: OButton {
+                id: row
+                required property string modelData
+                required property int index
+                objectName: "recent-" + index
+                width: history.width; height: 40
+                quiet: true; text: modelData
+                contentItem: RowLayout {
+                    spacing: 8
+                    LineIcon { Layout.leftMargin: 6; Layout.preferredWidth: 16; Layout.preferredHeight: 16; source: officialAssets + Theme.icon("history") }
+                    OText { text: row.text; Layout.fillWidth: true }
+                    OButton {
+                        hint: "删除此条记录"; artwork: Theme.icon("close-line")
+                        iconSize: 12; implicitHeight: 26; quiet: true
+                        onClicked: panel.recent = panel.recent.filter(item => item !== row.text)
+                    }
+                }
+                onClicked: panel.search(modelData)
+            }
+            Column {
+                visible: !history.count
+                anchors.centerIn: parent; spacing: 8
+                Image { source: officialAssets + "search_nodata.png"; width: 60; height: 60; fillMode: Image.PreserveAspectFit }
+                OText { anchors.horizontalCenter: parent.horizontalCenter; text: "无记录"; font.pixelSize: 13; color: Theme.muted }
+            }
+        }
+    }
+}

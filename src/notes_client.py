@@ -248,7 +248,7 @@ class NotesWindow(QMainWindow):
         self.store = AccountSessionStore(paths.config)
         self.setWindowTitle("OPPO 便签 · 云同步")
         self.resize(1040, 720)
-        icon_path = PROJECT_ROOT / "dist/native-assets/logo.png"
+        icon_path = PROJECT_ROOT / "ui/assets/logo.png"
         if icon_path.is_file():
             self.setWindowIcon(QIcon(str(icon_path)))
 

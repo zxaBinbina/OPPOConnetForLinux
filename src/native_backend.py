@@ -1,5 +1,6 @@
 """Linux-native daemon configuration and its local control/OShare protocols."""
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 import hashlib
 import ipaddress
@@ -192,14 +193,35 @@ def send_control(paths: NativePaths, command: str) -> None:
         connection.sendall(data)
 
 
-def file_list_request(device_id: str, path: str, page: int = 1, page_size: int = 200) -> dict:
+FILE_CATEGORIES = {2048, 1, 4, 2, 3, 32, 16, 512, 513, 64, 1004, 1005, 256}
+FILE_SOURCES = {512: "com.tencent.mm", 513: "com.tencent.mobileqq"}
+
+
+def file_list_request(device_id: str, path: str, page: int = 1, page_size: int = 200,
+                      *, category: int = 0, bucket: str = "", sort_order: int = 0) -> dict:
     validate_line(path)
-    if not path.startswith("/") or page < 1:
+    if not path.startswith("/") or ".." in PurePosixPath(path).parts or page < 1 or page_size < 1:
         raise ValueError("手机目录和页码无效。")
-    return {"api": "file.path.list", "deviceId": device_id,
+    if (category and category not in FILE_CATEGORIES) or (bucket and category != 1):
+        raise ValueError("手机文件分类无效。")
+    api = "file.path.list"
+    body = {"deviceId": device_id, "pageNo": page, "pageSize": page_size,
+            "pageName": category or "sn", "sortOrder": sort_order, "needThumbnail": False}
+    if not category:
+        body["filePath"] = path
+    else:
+        api = "file.category.query"
+        if bucket:
+            api = "album.set"
+            body["bucketKey"] = bucket
+        elif category in FILE_SOURCES:
+            body.update(categoryId=512, categoryName=FILE_SOURCES[category])
+        else:
+            # The desktop's recent-files tab (2048) asks for category 2049.
+            body["categoryId"] = 2049 if category == 2048 else category
+    return {"api": api, "deviceId": device_id,
             "header": {"clientVersion": "1.0.0", "apilevel": "1"},
-            "body": {"deviceId": device_id, "filePath": path, "pageNo": page, "pageSize": page_size,
-                     "pageName": "sn", "sortOrder": 0, "needThumbnail": False},
+            "body": body,
             "sessionId": f"linux-{uuid.uuid4().hex}"}
 
 
@@ -208,6 +230,8 @@ def normalize_file_response(message: dict, path: str) -> list[dict]:
     if str(status) not in ("0", "200"):
         raise ValueError(f"手机文件接口返回 {status}：{message.get('message', message.get('msg', '请求失败'))}")
     result = message.get("result", {})
+    if isinstance(result, dict) and str(result.get("code", 200)) not in ("0", "200"):
+        raise ValueError(str(result.get("message") or "手机未能读取此分类，请尝试“全部文件”"))
     data = result.get("data", []) if isinstance(result, dict) else result
     if isinstance(data, dict):
         data = data.get("result", data.get("list", []))
@@ -215,12 +239,30 @@ def normalize_file_response(message: dict, path: str) -> list[dict]:
         raise ValueError("手机返回了无法识别的文件列表。")
     normalized = []
     for item in data:
-        name = str(item.get("fileName", item.get("name", "")))
-        remote = str(item.get("filePath", item.get("path", ""))) or str(PurePosixPath(path) / name)
+        if not isinstance(item, dict):
+            raise ValueError("手机返回了无法识别的文件信息。")
+        name = str(item.get("fileName") or item.get("name") or "")
+        album = str(item.get("bucketName") or "") if not name else ""
+        remote = str(item.get("filePath") or item.get("path") or "")
+        if not (album or name or remote):
+            raise ValueError("手机返回的文件缺少名称和路径。")
+        remote = validate_line(remote or str(PurePosixPath(path) / name))
+        if ".." in PurePosixPath(remote).parts:
+            raise ValueError("手机文件路径无效。")
+        modified = str(item.get("lastModifyDate") or item.get("dataModified") or "")
+        if modified.isdecimal() and len(modified) in (10, 13):
+            timestamp = int(modified) / (1000 if len(modified) == 13 else 1)
+            modified = datetime.fromtimestamp(timestamp).strftime("%Y/%m/%d %H:%M")
         is_dir = bool(item.get("isDir", item.get("isFolder", item.get("folder", False))))
         is_dir |= str(item.get("fileType", "")).lower() in ("files", "folder", "dir", "directory")
         if not is_dir:
             name = PurePosixPath(remote).name or name
-        normalized.append({"name": name or PurePosixPath(remote).name, "path": remote, "is_dir": is_dir,
-                           "size": int(item.get("fileSize", item.get("size", 0)) or 0)})
+        try:
+            size = int(item.get("fileSize", item.get("size", 0)) or 0)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("手机返回的文件大小无效。") from error
+        normalized.append({"name": album or name or PurePosixPath(remote).name, "path": remote,
+                           "bucket": str(item.get("key") or item.get("bucketId") or album) if album else "",
+                           "modified": modified,
+                           "is_dir": is_dir or bool(album), "size": size})
     return normalized

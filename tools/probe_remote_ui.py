@@ -12,13 +12,12 @@ root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "src"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
-from PySide6.QtCore import QTimer, QUrl
-from PySide6.QtGui import QFontDatabase
+from PySide6.QtCore import QTimer
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWebEngineQuick import QtWebEngineQuick
 from PySide6.QtWidgets import QApplication
-from app_metadata import APP_NAME, APP_NAME_EN, APP_VERSION
+from quick_client import load_main_window
 from native_backend import NativePaths
 from native_controller import NativeController
 
@@ -46,24 +45,10 @@ def main():
                                remoteMessage="远控接收服务尚未就绪" if args.state == "unavailable" else "",
                                remoteDeviceCode="123 456 789" if args.state in ("ready", "active") else "",
                                remotePassword="sample123", remotePeer="测试手机")
-        assets = root / "dist/native-assets"
-        font = "Noto Sans CJK SC"
-        font_id = QFontDatabase.addApplicationFont(str(assets / "OPPOSans.ttf"))
-        families = QFontDatabase.applicationFontFamilies(font_id)
-        if families:
-            font = families[0]
         engine = QQmlApplicationEngine()
-        context = engine.rootContext()
-        for name, value in {"backend": controller, "officialAssets": QUrl.fromLocalFile(str(assets) + "/").toString(),
-                            "appFont": font, "productName": APP_NAME, "productNameEn": APP_NAME_EN,
-                            "productVersion": APP_VERSION, "keepInTray": False}.items():
-            context.setContextProperty(name, value)
         warnings = []
         engine.warnings.connect(lambda errors: warnings.extend(error.toString() for error in errors))
-        engine.load(QUrl.fromLocalFile(str(root / "ui/Main.qml")))
-        if not engine.rootObjects():
-            raise SystemExit("QML could not load")
-        window = engine.rootObjects()[0]
+        window = load_main_window(engine, controller)
         window.setWidth(args.width)
         window.setHeight(args.height)
         window.setProperty("section", "remote")

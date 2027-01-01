@@ -365,7 +365,7 @@ class MirrorWindow(QMainWindow):
         self.cid = cid
         self.setWindowTitle("OPPO 互联 · 手机投屏")
         self.resize(420, 820)
-        icon_path = PROJECT_ROOT / "dist/native-assets/logo.png"
+        icon_path = PROJECT_ROOT / "ui/assets/logo.png"
         if icon_path.is_file():
             self.setWindowIcon(QIcon(str(icon_path)))
 
