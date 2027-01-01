@@ -1,0 +1,303 @@
+//! Live, authenticated OAF peers. Only the foreground peer owns desktop integration.
+//! A background phone keeps its OShare connection and explicitly addressed transfers.
+use crate::paths;
+use serde_json::{json, Value};
+use std::{
+    net::IpAddr,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+};
+
+#[derive(Default)]
+struct State {
+    // Foreground first. Keep connection order for deterministic failover.
+    devices: Vec<Value>,
+    epoch: u64,
+}
+
+pub struct Peers {
+    state: Mutex<State>,
+    directory: PathBuf,
+    pub any: Arc<AtomicBool>,
+    pub usb: crate::usb::Slot,
+}
+
+pub struct Connection {
+    peers: Arc<Peers>,
+    id: String,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let mut state = self.peers.lock();
+        let was_selected = state
+            .devices
+            .first()
+            .is_some_and(|p| p["device_id"] == self.id);
+        state.devices.retain(|p| p["device_id"] != self.id);
+        self.peers.publish(&mut state, was_selected);
+    }
+}
+
+impl Peers {
+    pub fn new(directory: PathBuf) -> Arc<Self> {
+        let peers = Arc::new(Self {
+            directory,
+            state: Mutex::new(State::default()),
+            any: Arc::new(AtomicBool::new(false)),
+            usb: crate::usb::Slot::default(),
+        });
+        peers.publish(&mut peers.lock(), true);
+        peers
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write(&self, file: &str, value: &Value) {
+        if let Err(error) = paths::write_private(&self.directory.join(file), &value.to_string()) {
+            tracing::warn!(%file, %error, "Cannot publish device status");
+        }
+    }
+
+    fn publish(&self, state: &mut State, changed: bool) {
+        if changed {
+            state.epoch = state.epoch.wrapping_add(1);
+            self.write("oplus-connectd-notifs.json", &json!([]));
+            self.write(
+                "oplus-connectd-screen.json",
+                &json!({"cast_active":false,"expand_active":false}),
+            );
+            self.write("oplus-connectd-files.json", &json!({}));
+            if let Some(cache) = crate::DATABUS_REPLAY_CACHE.get() {
+                if let Ok(mut cache) = cache.lock() {
+                    cache.clear();
+                }
+            }
+        }
+        let first = state.devices.first();
+        self.any.store(first.is_some(), Ordering::SeqCst);
+        // Preserve the two single-device snapshots for older UI and shell clients.
+        self.write(
+            "oplus-connectd-capabilities.json",
+            &first.cloned().unwrap_or(json!({"file_ready":false})),
+        );
+        let mut status = first.cloned().unwrap_or(json!({}));
+        status["connected"] = json!(first.is_some());
+        status["devices"] = json!(state.devices);
+        status["multi_device"] = json!(true);
+        status["selection"] = json!(state.epoch);
+        self.write("oplus-connectd-state.json", &status);
+    }
+
+    pub fn register(
+        self: &Arc<Self>,
+        device_id: &str,
+        peer: IpAddr,
+        usb: bool,
+    ) -> Option<Connection> {
+        let id = crate::discovery::normalize_protocol_device_id(device_id)?;
+        let mut state = self.lock();
+        if state.devices.iter().any(|p| p["device_id"] == id) {
+            return None;
+        }
+        let first = state.devices.is_empty();
+        state
+            .devices
+            .push(json!({"device_id":id, "peer":peer.to_string(),
+            "transport":if usb {"usb"} else {"lan"}, "file_ready":false}));
+        self.publish(&mut state, first);
+        Some(Connection {
+            peers: self.clone(),
+            id,
+        })
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        let id = id.to_ascii_uppercase();
+        self.lock().devices.iter().any(|p| p["device_id"] == id)
+    }
+
+    pub fn selected(&self, id: &str) -> Option<u64> {
+        let state = self.lock();
+        state
+            .devices
+            .first()
+            .filter(|p| p["device_id"] == id)
+            .map(|_| state.epoch)
+    }
+
+    pub fn select(&self, id: &str) -> bool {
+        let id = id.to_ascii_uppercase();
+        let mut state = self.lock();
+        let Some(index) = state.devices.iter().position(|p| p["device_id"] == id) else {
+            return false;
+        };
+        if index != 0 {
+            let device = state.devices.remove(index);
+            state.devices.insert(0, device);
+            self.publish(&mut state, true);
+        }
+        true
+    }
+
+    pub fn ready(&self, id: &str, info: &crate::oshare::OShareInitInfo) {
+        let mut state = self.lock();
+        if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
+            entry["file_ready"] = json!(true);
+            entry["transfer_api"] = json!(1);
+            entry["thumbnail_api"] = json!(1);
+            entry["default_path"] = json!(info.default_path);
+            entry["permissions"] = json!(info.permissions);
+            entry["version"] = json!(info.file_mgr_version);
+            self.publish(&mut state, false);
+        }
+    }
+
+    // Freeze the destination of old CLI commands before broadcasting. A disconnect or
+    // selection change between enqueue and dispatch must never redirect user data.
+    pub fn scoped(&self, line: &str) -> String {
+        match line.split_whitespace().next().unwrap_or_default() {
+            "account" | "discovery" | "connect" | "senseless" | "forget" | "peer" | "transfer"
+            | "cancel_transfer" | "oshare_raw" => line.to_owned(),
+            _ => {
+                let state = self.lock();
+                let target = state
+                    .devices
+                    .first()
+                    .and_then(|p| p["device_id"].as_str())
+                    .unwrap_or("-");
+                format!("peer {target} {line}")
+            }
+        }
+    }
+
+    pub fn command<'a>(&self, id: &str, line: &'a str) -> Option<&'a str> {
+        let (verb, arg) = line.split_once(' ').unwrap_or((line, ""));
+        match verb {
+            "account" | "cancel_transfer" => Some(line),
+            "transfer" | "oshare_raw" => {
+                let body: Value = serde_json::from_str(arg).ok()?;
+                let target = body[if verb == "transfer" {
+                    "device"
+                } else {
+                    "deviceId"
+                }]
+                .as_str()?;
+                (id.eq_ignore_ascii_case(target)
+                    && (verb == "transfer" || self.selected(id).is_some()))
+                .then_some(line)
+            }
+            "peer" => {
+                let (target, command) = arg.split_once(' ')?;
+                (id.eq_ignore_ascii_case(target)
+                    && (matches!(command, "disconnect")
+                        || command.starts_with("cancel_transfer ")
+                        || self.selected(id).is_some()))
+                .then_some(command)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn oshare_event(id: &str, plain: &[u8]) -> Option<String> {
+    let mut body: Value = serde_json::from_slice(plain).ok()?;
+    // Bootstrap credentials belong only to the authenticated transport.
+    if body["api"] == "init.connected"
+        || body.get("result").is_some_and(|result| {
+            ["clientPriKey", "clientCert", "caCert"]
+                .iter()
+                .any(|key| result.get(key).is_some())
+        })
+    {
+        return None;
+    }
+    body.as_object_mut()?.insert("deviceId".into(), json!(id));
+    Some(body.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_sessions_keep_foreground_and_transfers_isolated() {
+        let dir = std::env::temp_dir().join(format!("oppo-peers-{}", rand::random::<u64>()));
+        let peers = Peers::new(dir.clone());
+        let status = || -> Value {
+            serde_json::from_slice(&std::fs::read(dir.join("oplus-connectd-state.json")).unwrap())
+                .unwrap()
+        };
+        let a = "021122334455";
+        let b = "02FFEEDDCCBB";
+        let first = peers
+            .register(a, "172.31.42.31".parse().unwrap(), false)
+            .unwrap();
+        let second = peers
+            .register(b, "127.0.0.1".parse().unwrap(), true)
+            .unwrap();
+        assert!(peers
+            .register(b, "127.0.0.1".parse().unwrap(), false)
+            .is_none());
+        assert_eq!(status()["transport"], "lan");
+        assert!(peers.contains(b) && peers.contains(a));
+        peers.ready(
+            b,
+            &crate::oshare::OShareInitInfo {
+                default_path: "/storage/emulated/0".into(),
+                file_mgr_version: 123,
+                permissions: 1,
+                ip: "".into(),
+                port: 12,
+                ca_cert: "private".into(),
+                client_cert: "private".into(),
+                client_pri_key: "private".into(),
+                app_name: "".into(),
+                app_version: "".into(),
+            },
+        );
+        assert_eq!(status()["device_id"], a);
+        assert_eq!(status()["file_ready"], false);
+        assert_eq!(status()["devices"][1]["file_ready"], true);
+        assert!(!status().to_string().contains("private"));
+        let clip = peers.scoped("reply 1 x");
+        assert_eq!(peers.command(a, &clip), Some("reply 1 x"));
+        assert_eq!(peers.command(b, &clip), None);
+        let transfer = format!("transfer {}", json!({"device":b.to_ascii_lowercase()}));
+        assert_eq!(peers.command(b, &transfer), Some(transfer.as_str()));
+        assert_eq!(peers.command(a, &transfer), None);
+        let raw = format!("oshare_raw {}", json!({"deviceId":b}));
+        assert_eq!(peers.command(b, &raw), None);
+        assert!(peers.select(b));
+        assert_eq!(peers.command(a, &clip), None);
+        assert_eq!(peers.command(b, &clip), None);
+        assert_eq!(peers.command(b, &raw), Some(raw.as_str()));
+        assert_eq!(status()["device_id"], b);
+        assert_eq!(status()["transport"], "usb");
+        assert_eq!(status()["file_ready"], true);
+        drop(second);
+        assert_eq!(status()["device_id"], a);
+        assert!(peers.any.load(Ordering::SeqCst));
+        drop(first);
+        assert_eq!(status()["connected"], false);
+        assert!(!peers.any.load(Ordering::SeqCst));
+        assert_eq!(
+            oshare_event(b, br#"{"deviceId":"spoofed"}"#),
+            Some(json!({"deviceId":b}).to_string())
+        );
+        assert!(oshare_event(
+            b,
+            br#"{"api":"init.connected","result":{"caCert":"private"}}"#
+        )
+        .is_none());
+        assert!(oshare_event(b, br#"{"result":{"clientPriKey":"private"}}"#).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -61,6 +61,7 @@ class SdkDesktopHost:
         self.setup_controls = {}
         self.discard_setup_tail = False
         self.controlling = True
+        self.desktop_services = None
         self.screen_switch_deadline = None
         self.receiver = SdkPeerReceiver(self._control, receive_sequence=receive_sequence)
         self.handshake = HostPluginHandshake(self._send_sdk, permission_data=permission_data)
@@ -163,6 +164,12 @@ class SdkDesktopHost:
     def _send_desktop(self, data):
         self._send_sdk(SdkSessionData(data).message())
 
+    def send_data(self, data):
+        self._check()
+        if not self.data_bound:
+            raise ProtocolError("DataTrans session required")
+        self._send_sdk(SdkSessionData(data).message())
+
     def _start_capture(self):
         if self.active or self.starting_capture:
             return
@@ -218,9 +225,15 @@ class SdkDesktopHost:
 
     def _desktop_message(self, message):
         tag = (message.group, message.kind)
+        if message.group == 7:
+            if self.active and self.controlling and self.screen_switch_deadline is None and self.desktop_services:
+                self.desktop_services.receive(message)
+            return 0
         if tag in CONTROL_MODE:
             if len(message.body) == 4 and message.body[:2] in (b'\x01\0', b'\0\x01'):
                 self.controlling = bool(message.body[0])
+                if self.desktop_services:
+                    self.desktop_services.set_control(self.controlling and self.screen_switch_deadline is None)
                 if not self.controlling and self.screen_switch_deadline is None and hasattr(self.media.capture, 'release_input'):
                     self.media.capture.release_input()
                 self._send_desktop(DesktopMessage(0xF2, 0x09 if self.controlling else 0x0A, b'').encode())
@@ -257,6 +270,8 @@ class SdkDesktopHost:
             elif (self.screen_switch_deadline is None and self.controlling
                   and hasattr(self.media.capture, 'switch_screen') and self.media.capture.switch_screen(index)):
                 self.screen_switch_deadline = self.clock() + 15
+                if self.desktop_services:
+                    self.desktop_services.set_control(False)
             else:
                 self._send_desktop(screen_switch_result(False).encode())
             return 0
@@ -512,6 +527,21 @@ class SdkDesktopHost:
     def pump(self, timeout=.1):
         try:
             self._check()
+            if self.file_bound:
+                if len(self.pending) < self.max_pending - 2:
+                    response = self.file_receiver.resume_pending()
+                    if response is not None:
+                        self._send_desktop(response)
+                        return True
+                sender = self.file_receiver.sender
+                if sender is None:
+                    return False
+                budget = max(0, min(16, self.max_pending - 2) - len(self.pending))
+                sent = False
+                for packet in sender.pump(budget):
+                    self._send_desktop(packet)
+                    sent = True
+                return sent
             if self.sound_bound:
                 self.opening_failure = 'sound_capture'
                 # Keep audio latency bounded when the peer stops acknowledging.
@@ -546,6 +576,11 @@ class SdkDesktopHost:
                 self.media.change_screen(geometry)
                 self.opening_controls['screen_switched'] += 1
                 return False
+            if (self.desktop_services and self.controlling and self.screen_switch_deadline is None
+                    and self.desktop_services.status() is False and len(self.pending) < self.max_pending - 2):
+                item = self.desktop_services.protocol.pop()
+                if item is not None:
+                    self._send_desktop(item.encode())
             self.opening_failure = "media_pump"
             had_frame = self.media.sent_frame
             sent = self.media.pump(timeout)
@@ -568,6 +603,9 @@ class SdkDesktopHost:
         if self.closed:
             return
         self.closed = True
+        if self.desktop_services:
+            self.desktop_services.set_control(False)
+            self.desktop_services = None
         # A failed candidate must not revoke another already bound business.
         if self.binding is not None:
             self.binding.revoke()

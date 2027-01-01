@@ -177,7 +177,10 @@ class SdkDirectPeers:
 
     @property
     def authorized(self):
-        return any(binding.session_type == 0 and not binding.revoked
+        # A file-only grant has no desktop business. If a desktop was
+        # issued, its end still revokes the dependent auxiliary channels.
+        primary = 0 if any(b.session_type == 0 for b in self.registry.bindings) else 7
+        return any(binding.session_type == primary and not binding.revoked
                    and (binding.connection is not None or self.clock() < binding.deadline)
                    for binding in self.registry.bindings)
 

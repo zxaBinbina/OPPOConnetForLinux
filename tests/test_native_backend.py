@@ -83,7 +83,7 @@ class NativeBackendTests(unittest.TestCase):
         self.assertNotIn("categoryId", request["body"])
 
     def test_invalid_or_unsupported_listing_is_not_presented_as_empty(self):
-        for params in ({"category": 1001}, {"bucket": "x"}, {"category": 4, "bucket": "x"}):
+        for params in ({"category": 9999}, {"bucket": "x"}, {"category": 4, "bucket": "x"}):
             with self.subTest(params=params), self.assertRaises(ValueError):
                 file_list_request("A", "/", **params)
         with self.assertRaisesRegex(ValueError, "全部文件"):

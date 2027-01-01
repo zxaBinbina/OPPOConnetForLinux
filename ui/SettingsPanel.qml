@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Dialogs
 import "."
 
 OPanel {
@@ -14,6 +15,11 @@ OPanel {
     signal help()
     signal support()
     signal about()
+    FolderDialog {
+        id: sharePicker
+        title: "选择供远控设备浏览和下载的文件夹"
+        onAccepted: backend.setRemoteShare(selectedFolder)
+    }
     onTabChanged: scroll.contentItem.contentY = 0
     onAboutToShow: scroll.contentItem.contentY = 0
 
@@ -224,7 +230,42 @@ OPanel {
             Group {
                 visible: panel.tab === "remote"
                 Setting {
+                    label: "远控文件共享"
+                    info: backend.remoteShare || "默认关闭。开启后，已授权设备可浏览和下载所选文件夹中的文件。"
+                    reason: backend.remoteActive || backend.remoteBusy ? "请先结束当前远程连接" : ""
+                    Link {
+                        objectName: "chooseRemoteShare"
+                        text: backend.remoteShare ? "更改" : "选择文件夹"
+                        onClicked: sharePicker.open()
+                    }
+                    Link { visible: !!backend.remoteShare; text: "关闭"; onClicked: backend.setRemoteShare("") }
+                }
+                Setting {
+                    label: "远控剪贴板"
+                    info: "仅同步控制期间新复制的文本。锁屏和只看模式下暂停。"
+                    reason: backend.remoteActive || backend.remoteBusy ? "请先结束当前远程连接" : ""
+                    OSwitch {
+                        objectName: "remoteClipboardSwitch"
+                        checked: backend.remoteClipboard
+                        Accessible.name: "远控剪贴板"
+                        onToggled: backend.setRemoteClipboard(checked)
+                    }
+                }
+                Setting {
+                    label: "唤起系统解锁界面"
+                    info: "允许已授权设备请求唤醒锁屏。仍需通过 Linux 系统认证，不支持一键解锁。"
+                    reason: backend.remoteActive || backend.remoteBusy ? "请先结束当前远程连接" : ""
+                    OSwitch {
+                        objectName: "remoteUnlockPromptSwitch"
+                        checked: backend.remoteUnlockPrompt
+                        Accessible.name: "唤起系统解锁界面"
+                        onToggled: backend.setRemoteUnlockPrompt(checked)
+                    }
+                }
+                Setting {
                     label: "结束后锁定电脑屏幕"
+                    info: "仅在已授予桌面控制权的连接结束时锁屏。"
+                    reason: backend.remoteActive || backend.remoteBusy ? "请先结束当前远程连接" : ""
                     OSwitch {
                         checked: backend.remoteLockAfterEnd
                         Accessible.name: "结束后锁定电脑屏幕"

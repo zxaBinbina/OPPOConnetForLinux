@@ -56,6 +56,48 @@ def activate_existing(paths):
         connection.sendall(b'{"action":"show"}\n')
 
 
+def send_files(paths, files):
+    """Hand Dolphin selections to the same queue, pinned to the selected phone."""
+    state = paths.connection_state()
+    if not state.get("connected"):
+        raise OSError(f"未连接到手机，请先打开{APP_NAME}并完成连接。")
+    capability = state if state.get("multi_device") else paths.read_json("oplus-connectd-capabilities.json", {})
+    if (not capability.get("file_ready") or capability.get("device_id") and
+            str(capability.get("device_id")).casefold() != str(state.get("device_id")).casefold()):
+        raise OSError("手机文件服务尚未就绪，请确认手机端已授予文件访问权限。")
+    if (state.get("multi_device") or capability.get("transfer_api") == 1) and not state.get("device_id"):
+        raise ValueError("请重新选择要接收文件的手机")
+    if capability.get("transfer_api") != 1:
+        target = f"peer {state['device_id']} " if state.get("multi_device") else ""
+        send_control(paths, target + file_command("put", files))
+        return
+    request = {"action": "send", "device": state["device_id"], "files": files}
+    if "selection" in state:
+        request["selection"] = state["selection"]
+    payload = (json.dumps(request, ensure_ascii=False) + "\n").encode()
+    if len(payload) > 1024 * 1024:
+        raise ValueError("所选文件过多，请分批发送")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(5)
+        connection.connect(str(paths.runtime / "ui.sock"))
+        connection.sendall(payload)
+        with connection.makefile("rb") as reply:
+            result = json.loads(reply.readline(4096))
+        if not isinstance(result, dict):
+            raise ValueError("客户端响应无效")
+        if not result.get("ok"):
+            raise ValueError(result.get("error") or "无法加入发送队列")
+
+
+def enqueue_selections(controller, request):
+    files, device = request.get("files"), request.get("device")
+    if (not controller._tracked or not isinstance(device, str) or not device
+            or "selection" in request and request["selection"] != controller._selection
+            or not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files)):
+        raise ValueError("设备或文件列表不可用")
+    controller.transfer_queue.add("导入", files, device=device.casefold())
+
+
 def main():
     parser = argparse.ArgumentParser(description=APP_NAME)
     parser.add_argument("--send", nargs="+", metavar="FILE")
@@ -68,14 +110,13 @@ def main():
     paths.prepare()
     if args.send:
         try:
-            state = paths.connection_state()
-            capability = paths.read_json("oplus-connectd-capabilities.json", {}) if state.get("backend_running") else {}
-            if not state.get("connected"):
-                raise OSError(f"未连接到手机，请先打开{APP_NAME}并完成连接。")
-            if not capability.get("file_ready"):
-                raise OSError("手机文件服务尚未就绪，请确认手机端已授予文件访问权限。")
-            files = [str(Path(name).expanduser().resolve(strict=True)) for name in args.send]
-            send_control(paths, file_command("put", files))
+            files = []
+            for name in args.send:
+                path = Path(name).expanduser()
+                if path.is_symlink():
+                    raise ValueError("请选择实际文件或文件夹，不能直接发送符号链接")
+                files.append(str(path.resolve(strict=True)))
+            send_files(paths, files)
             command_output(["notify-send", "-a", APP_NAME, "文件发送请求已提交",
                             f"已向手机发送 {len(files)} 个项目，请等待接收完成。"])
         except (OSError, ValueError) as error:
@@ -149,14 +190,24 @@ def main():
         connection = server.nextPendingConnection()
         connections.append(connection)
         def read():
+            if connection.bytesAvailable() > 1024 * 1024:
+                connection.disconnectFromServer()
+                return
             if not connection.canReadLine():
                 return
             try:
                 request = json.loads(bytes(connection.readLine()))
+                if not isinstance(request, dict):
+                    raise ValueError("invalid request")
                 action = request.get("action")
                 response = {"ok": True}
                 if action == "show":
                     controller.showWindow.emit()
+                elif action == "send":
+                    try:
+                        enqueue_selections(controller, request)
+                    except (OSError, ValueError) as error:
+                        response = {"ok": False, "error": str(error)}
                 elif action == "section":
                     select_section(request["value"])
                 elif action == "screenshot":

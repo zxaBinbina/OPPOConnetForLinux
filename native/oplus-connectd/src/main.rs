@@ -1,4 +1,9 @@
 mod paths;
+mod peers;
+mod thumbnails;
+mod material_flow;
+#[cfg(test)]
+mod peers_integration;
 mod account;
 mod ndsf;
 mod trustring;
@@ -17,12 +22,14 @@ mod remote_media;
 mod discovery;
 mod usb_cast;
 mod usb_tun;
+mod usb;
 mod clipboard;
 mod databus;
 mod notifications;
 mod oaf;
 mod oshare;
 mod oshare_transfer;
+mod transfers;
 mod qr;
 mod scp;
 mod oobkey;
@@ -31,14 +38,14 @@ mod ukey2;
 
 use clap::Parser;
 use prost::Message;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
-type SharedKsc = Arc<RwLock<Option<Vec<u8>>>>;
+type SharedPeers = Arc<peers::Peers>;
 type SharedStore = Arc<RwLock<store::PairedDeviceStore>>;
 
 static OSHARE_RX_TX: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>> =
@@ -213,11 +220,11 @@ mod seamless_integration_tests {
         let (server, _) = listener.accept().await.unwrap();
         let mut lease = fixture.policy.try_manual("", "127.0.0.1", seamless::Direction::Inbound).unwrap();
         let policy = fixture.policy.clone();
+        let peers = peers::Peers::new(fixture.directory.clone());
         let handler = tokio::spawn(async move {
             tokio::select! {
                 _ = lease.cancelled() => {},
-                _ = handle_scp_client(server, "Test PC".to_string(), Arc::new(RwLock::new(None)),
-                    Arc::new(RwLock::new(store::PairedDeviceStore::default())), policy) => {},
+                _ = handle_scp_client(server, "Test PC".to_string(), Arc::new(RwLock::new(store::PairedDeviceStore::default())), policy, peers) => {},
             }
         });
         let hello = scp::ScpHelloData {
@@ -331,9 +338,9 @@ fn suppress_manual_reconnect(policy: &seamless::SenselessPolicy, device_id: &str
 async fn handle_scp_client(
     mut stream: TcpStream,
     pc_name: String,
-    shared_ksc: SharedKsc,
     device_store: SharedStore,
     policy: Arc<seamless::SenselessPolicy>,
+    peers: SharedPeers,
 ) {
     let peer = stream.peer_addr().ok();
     info!("SCP TCP connection accepted from {:?}", peer);
@@ -354,10 +361,10 @@ async fn handle_scp_client(
     let mut peer_model_id = String::new();
     let mut peer_protocol_id = String::new();
     let handshake_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut interaction_accepted = false;
+    let mut candidate: Option<store::PairedDevice> = None;
 
     loop {
-        match read_scp_chunk(&mut stream, &mut tmp, handshake_deadline, interaction_accepted).await {
+        match read_scp_chunk(&mut stream, &mut tmp, handshake_deadline, false).await {
             Ok(0) => {
                 info!("SCP peer {:?} closed connection", peer);
                 break;
@@ -460,11 +467,15 @@ async fn handle_scp_client(
                                         }
                                         .encode();
                                         info!("  <- TX Encrypted PairAction 'accept' ({}B)", resp.len());
+                                        let Some(dev) = candidate.take() else { return; };
+                                        let mut devices = device_store.write().await;
+                                        if peers.contains(&dev.device_id) { return; }
                                         if let Err(error) = stream.write_all(&resp).await {
                                             warn!("SCP failed to send interaction acceptance: {error}");
                                             return;
                                         }
-                                        interaction_accepted = true;
+                                        devices.stage(dev);
+                                        drop(devices);
                                         // ColorOS CloudProbeConnection listens on phone_ip:10153 (0x27a9)
                                         // for 2 seconds right after 'accept' to verify bidirectional LAN reachability.
                                         if let Some(peer_addr) = peer {
@@ -487,6 +498,13 @@ async fn handle_scp_client(
                                                 }
                                             });
                                         }
+                                        // Keep the accepted socket alive while OAF connects, without
+                                        // retaining the global pairing lease or processing a second
+                                        // handshake on this connection.
+                                        tokio::spawn(async move {
+                                            let _ = read_scp_chunk(&mut stream, &mut tmp, handshake_deadline, true).await;
+                                        });
+                                        return;
                                     }
                                     Err(e) => warn!("  Failed encrypting 'accept': {e}"),
                                 }
@@ -572,11 +590,6 @@ async fn handle_scp_client(
                                             sec.ksc_alias.len()
                                         );
                                         {
-                                            let mut guard = shared_ksc.write().await;
-                                            *guard = Some(sec.ksc.clone());
-                                        }
-                                        {
-                                            let mut st = device_store.write().await;
                                             let dev = store::PairedDevice {
                                                 device_id: sec.device_id.to_uppercase(),
                                                 device_name: peer_device_name.clone(),
@@ -589,15 +602,7 @@ async fn handle_scp_client(
                                                 last_lan_ip: String::new(),
                                                 account_digest: String::new(),
                                             };
-                                            if let Err(e) = st.upsert(dev) {
-                                                warn!("  Failed to persist paired device: {e}");
-                                            } else {
-                                                info!(
-                                                    "  Persisted KSC for {} to {:?}",
-                                                    sec.device_id,
-                                                    store::PairedDeviceStore::default_path()
-                                                );
-                                            }
+                                            candidate = Some(dev);
                                         }
                                         if let Some(ref keys) = session_keys {
                                             let resp_sec = scp::ScpSyncSecure {
@@ -761,45 +766,41 @@ async fn serve_oshare_bridge(
 
 async fn run_datatrans_server(
     port: u16,
-    shared_ksc: SharedKsc,
     device_store: SharedStore,
     pc_name: String,
     cmd_tx: tokio::sync::broadcast::Sender<String>,
-    is_connected: Arc<AtomicBool>,
+    peers: SharedPeers,
     policy: Arc<seamless::SenselessPolicy>,
 ) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(("0.0.0.0", port)).await?;
-    info!("OAF DataTrans TCP listener bound on 0.0.0.0:{port}");
+    let usb_reverse = port == usb::REVERSE_PORT;
+    let bind = if usb_reverse { "127.0.0.1" } else { "0.0.0.0" };
+    let listener = TcpListener::bind((bind, port)).await?;
+    info!("OAF DataTrans TCP listener bound on {bind}:{port}");
+    serve_datatrans(listener, usb_reverse, device_store, pc_name, cmd_tx, peers, policy).await
+}
+
+async fn serve_datatrans(
+    listener: TcpListener,
+    usb_reverse: bool,
+    device_store: SharedStore,
+    pc_name: String,
+    cmd_tx: tokio::sync::broadcast::Sender<String>,
+    peers: SharedPeers,
+    policy: Arc<seamless::SenselessPolicy>,
+) -> anyhow::Result<()> {
+    let port = listener.local_addr()?.port();
     loop {
         let (mut stream, peer) = listener.accept().await?;
         enable_tcp_keepalive(&stream);
         info!("*** OAF DataTrans TCP connection ACCEPTED on :{port} from {peer} ***");
-        let ksc_store = shared_ksc.clone();
         let dev_store = device_store.clone();
         let friendly_name = pc_name.clone();
         let mut cmd_rx = cmd_tx.subscribe();
-        let cmd_tx_c = cmd_tx.clone();
-        let conn_flag = is_connected.clone();
+        let peers = peers.clone();
         let policy = policy.clone();
         tokio::spawn(async move {
-            struct ConnGuard {
-                flag: Arc<AtomicBool>, authenticated: bool,
-                policy: Arc<seamless::SenselessPolicy>,
-            }
-            impl Drop for ConnGuard {
-                fn drop(&mut self) {
-                    if self.authenticated {
-                        self.flag.store(false, Ordering::SeqCst);
-                        self.policy.set_connected(false);
-                        let _ = std::fs::write(crate::paths::runtime_file("oplus-connectd-state.json"), r#"{"connected":false}"#);
-                        let _ = std::fs::write(crate::paths::runtime_file("oplus-connectd-capabilities.json"), r#"{"file_ready":false}"#);
-                    }
-                    info!("OAF DataTrans connection closed (authenticated={})", self.authenticated);
-                }
-            }
-            let mut conn_guard = ConnGuard {
-                flag: conn_flag.clone(), authenticated: false, policy: policy.clone(),
-            };
+            let mut connection: Option<peers::Connection> = None;
+            let mut foreground = None;
             let epi_offer = oaf::build_epi_offer(
                 &paths::epi_uuid(),
                 &friendly_name,
@@ -819,20 +820,19 @@ async fn run_datatrans_server(
             let mut account_tick = tokio::time::interval(std::time::Duration::from_secs(1));
             let mut oshare_provider_agent_id: Option<u16> = None;
             let mut oshare_router = oshare::OShareRouter::default();
+            let mut thumbnails = thumbnails::Thumbnails::default();
             let mut pending_oshare_raw: Vec<String> = Vec::new();
             let clip_bridge = clipboard::ClipboardBridge::new();
             let (clip_tx, mut clip_rx) =
-                tokio::sync::mpsc::unbounded_channel::<clipboard::ClipboardItem>();
+                tokio::sync::mpsc::unbounded_channel::<clipboard::Change>();
             let (notif_out_tx, mut notif_out_rx) =
                 tokio::sync::mpsc::unbounded_channel::<notifications::OutboundNotifMsg>();
             let notif_mgr = notifications::NotificationManager::new(notif_out_tx).await;
-            notif_mgr.dump_state().await;
             let mut cast_servers: std::collections::HashMap<u32, cast::OdmfSignalingServer> =
                 std::collections::HashMap::new();
             let mut usb_casts: std::collections::HashMap<u32, usb_cast::UsbCastSession> =
                 std::collections::HashMap::new();
             let mut expand_session: Option<expand_cast::ExpandCastSession> = None;
-            write_screen_state(&cast_servers, &usb_casts, &expand_session);
             let mut pending_unlock_screen_off = false;
             let mut clip_watcher_started = false;
             let mut reassembler = oaf::TlReassembler::default();
@@ -843,7 +843,37 @@ async fn run_datatrans_server(
 
             loop {
                 tokio::select! {
+                    Some(result) = oshare_router.preparing.join_next(), if !oshare_router.preparing.is_empty() => {
+                        let Ok((ticket, prepared)) = result else {
+                            warn!("OShare upload preparation worker stopped");
+                            continue;
+                        };
+                        if ticket.stopped() { continue; }
+                        let sent: anyhow::Result<()> = async {
+                            let msg = prepared?;
+                            let sid = oshare_router.ctrl_sid.ok_or_else(|| anyhow::anyhow!("file service offline"))?;
+                            let cipher = app_cipher.as_mut().ok_or_else(|| anyhow::anyhow!("disconnected"))?;
+                            let enc = cipher.encrypt_frame_compact(&msg).map_err(|_| anyhow::anyhow!("encode"))?;
+                            stream.write_all(&oaf::frame_tl_data(sid, &enc)).await?;
+                            Ok(())
+                        }.await;
+                        if sent.is_err() {
+                            ticket.finish("failed", None);
+                            if let Some(server) = &oshare_router.upload_server {
+                                server.cancel(ticket.id()).await;
+                            }
+                            warn!("Unable to prepare OShare upload {}", ticket.id());
+                        }
+                    }
                     _ = account_tick.tick() => {
+                        if connection.is_some() {
+                            let selected = peers.selected(&oshare_router.peer_device_id);
+                            if selected != foreground {
+                                foreground = selected;
+                                pending_oshare_raw.clear();
+                                if selected.is_some() { notif_mgr.dump_state().await; }
+                            }
+                        }
                         if oob_account_binding.as_ref().is_some_and(|session| account::read_session().as_ref() != Some(session)) {
                             info!("Closed same-account OAF connection after account session changed");
                             let _ = stream.shutdown().await;
@@ -851,7 +881,8 @@ async fn run_datatrans_server(
                         }
                     }
                     Ok(cmdline) = cmd_rx.recv() => {
-                        let line = cmdline.trim();
+                        if connection.is_none() { continue; }
+                        let Some(line) = peers.command(&oshare_router.peer_device_id, cmdline.trim()) else { continue; };
                         if line.is_empty() {
                             continue;
                         }
@@ -867,6 +898,13 @@ async fn run_datatrans_server(
                                     info!("Closed same-account OAF connection after account sync");
                                     let _ = stream.shutdown().await;
                                     return;
+                                }
+                            }
+                            "select" => {
+                                if cast_servers.is_empty() && usb_casts.is_empty() && expand_session.is_none() {
+                                    peers.select(arg);
+                                } else {
+                                    warn!("Stop casting or screen extension before changing device");
                                 }
                             }
                             "disconnect" => {
@@ -885,7 +923,6 @@ async fn run_datatrans_server(
                                 if let Some(mut exp) = expand_session.take() {
                                     exp.stop();
                                 }
-                                write_screen_state(&cast_servers, &usb_casts, &expand_session);
                                 let _ = stream.shutdown().await;
                                 break;
                             }
@@ -958,7 +995,8 @@ async fn run_datatrans_server(
                                         .map(|a| a.ip().to_string())
                                         .unwrap_or_else(|_| "192.168.1.138".to_string());
                                     if local_ip == "127.0.0.1" {
-                                        match usb_cast::start_usb_cast(client_id_u32, &component).await {
+                                        let Some(link) = &oshare_router.usb else { warn!("No USB transport for selected peer"); continue; };
+                                        match usb_cast::start_usb_cast(client_id_u32, &component, link.serial.clone()).await {
                                             Ok(sess) => {
                                                 info!("  *** USB cast started via scrcpy-server -> {} ***", cast_webrtc::video_stream_sock(client_id_u32));
                                                 usb_casts.insert(client_id_u32, sess);
@@ -970,7 +1008,11 @@ async fn run_datatrans_server(
                                     }
                                     match cast::OdmfSignalingServer::start(client_id, component.clone()).await {
                                         Ok(srv) => {
-                                            maybe_adb_reverse_usb_port(&local_ip, srv.port).await;
+                                            if let Some(link) = &oshare_router.usb {
+                                                    if let Err(error) = link.reverse(srv.port).await {
+                                                        warn!("USB reverse mapping failed: {error}"); continue;
+                                                    }
+                                                }
                                             let pc_id = paths::device_id_bytes();
                                             let now_ms = std::time::SystemTime::now()
                                                 .duration_since(std::time::UNIX_EPOCH)
@@ -1472,6 +1514,28 @@ async fn run_datatrans_server(
                                     warn!("OShare not ready yet (wait for '*** OSHARE READY! ***')");
                                 }
                             }
+                            "thumbnail" => thumbnails.request(arg, &oshare_router, &peers, peer.ip()),
+                            "cancel_transfer" => {
+                                oshare_router.cancel_transfer(arg).await;
+                            }
+                            "transfer" => {
+                                let Ok(req) = serde_json::from_str::<transfers::Request>(arg) else { continue; };
+                                let Ok(ticket) = oshare_router.transfers.register(&req, &oshare_router.peer_device_id) else { continue; };
+                                let sent: anyhow::Result<()> = async {
+                                    let sid = oshare_router.ctrl_sid.ok_or_else(|| anyhow::anyhow!("file service offline"))?;
+                                    let cipher = app_cipher.as_mut().ok_or_else(|| anyhow::anyhow!("disconnected"))?;
+                                    let local = stream.local_addr()?.ip().to_string();
+                                    if let Some(msg) = oshare_router.start_transfer(&req, &ticket, &friendly_name, peer.ip(), &local).await? {
+                                        let enc = cipher.encrypt_frame_compact(&msg).map_err(|_| anyhow::anyhow!("encode"))?;
+                                        stream.write_all(&oaf::frame_tl_data(sid, &enc)).await?;
+                                    }
+                                    Ok(())
+                                }.await;
+                                if sent.is_err() {
+                                    ticket.finish("failed", None);
+                                    warn!("Unable to submit OShare task {}", ticket.id());
+                                }
+                            }
                             "oshare_raw" => {
                                 if !arg.is_empty() {
                                     if let (Some(sid), Some(ref mut cipher)) = (oshare_router.ctrl_sid, app_cipher.as_mut()) {
@@ -1493,7 +1557,7 @@ async fn run_datatrans_server(
                                     warn!("Usage: get <phone_path> [phone_path2 ...]  (e.g. get /storage/emulated/0/Download/file.jpg)");
                                 } else if let (Some(sid), Some(ref mut cipher)) = (oshare_router.ctrl_sid, app_cipher.as_mut()) {
                                     let paths = split_cli_paths(arg);
-                                    let ws_msg = oshare::OShareRouter::build_download_request_ws_msg(&paths, &friendly_name);
+                                    let ws_msg = oshare::OShareRouter::build_download_request_ws_msg(&paths, &friendly_name, None, false);
                                     if let Some(ref tx) = oshare_router.ws_client_tx {
                                         info!("  <- Queuing `get` ({} file(s)) on active OShare WS: {:?}", paths.len(), paths);
                                         let _ = tx.send(ws_msg);
@@ -1532,8 +1596,8 @@ async fn run_datatrans_server(
                                         })
                                         .collect();
                                     if oshare_router.upload_server.is_none() {
-                                        match oshare_transfer::OShareUploadServer::start(&init_info).await {
-                                            Ok(srv) => oshare_router.upload_server = Some(srv),
+                                        match oshare_transfer::OShareUploadServer::start(&init_info, peer.ip()).await {
+                                            Ok(srv) => oshare_router.upload_server = Some(srv.into()),
                                             Err(e) => {
                                                 warn!("Failed to start OShare Upload Server: {e}");
                                                 continue;
@@ -1541,13 +1605,17 @@ async fn run_datatrans_server(
                                         }
                                     }
                                     if let Some(ref srv) = oshare_router.upload_server {
-                                        match srv.queue_files(expanded_paths, &friendly_name).await {
+                                        match srv.queue_files(expanded_paths, &friendly_name, "", None).await {
                                             Ok(task) => {
                                                 let local_ip = stream
                                                     .local_addr()
                                                     .map(|a| a.ip().to_string())
                                                     .unwrap_or_else(|_| "192.168.1.138".to_string());
-                                                maybe_adb_reverse_usb_port(&local_ip, srv.port).await;
+                                                if let Some(link) = &oshare_router.usb {
+                                                    if let Err(error) = link.reverse(srv.port).await {
+                                                        warn!("USB reverse mapping failed: {error}"); continue;
+                                                    }
+                                                }
                                                 cmd_seq += 1;
                                                 let req_json = oshare_router.build_ws_serverstart_req(
                                                     &local_ip,
@@ -1591,8 +1659,8 @@ async fn run_datatrans_server(
                                     };
                                     let remote_path = raw_paths[1].clone();
                                     if oshare_router.upload_server.is_none() {
-                                        match oshare_transfer::OShareUploadServer::start(&init_info).await {
-                                            Ok(srv) => oshare_router.upload_server = Some(srv),
+                                        match oshare_transfer::OShareUploadServer::start(&init_info, peer.ip()).await {
+                                            Ok(srv) => oshare_router.upload_server = Some(srv.into()),
                                             Err(e) => {
                                                 warn!("Failed to start OShare Upload Server: {e}");
                                                 continue;
@@ -1600,13 +1668,17 @@ async fn run_datatrans_server(
                                         }
                                     }
                                     if let Some(ref srv) = oshare_router.upload_server {
-                                        match srv.queue_edit_file(local_path, remote_path.clone(), &friendly_name).await {
+                                        match srv.queue_edit_file(local_path, remote_path.clone(), &friendly_name, None).await {
                                             Ok(task) => {
                                                 let local_ip = stream
                                                     .local_addr()
                                                     .map(|a| a.ip().to_string())
                                                     .unwrap_or_else(|_| "192.168.1.138".to_string());
-                                                maybe_adb_reverse_usb_port(&local_ip, srv.port).await;
+                                                if let Some(link) = &oshare_router.usb {
+                                                    if let Err(error) = link.reverse(srv.port).await {
+                                                        warn!("USB reverse mapping failed: {error}"); continue;
+                                                    }
+                                                }
                                                 cmd_seq += 1;
                                                 let req_json = oshare_router.build_ws_serverstart_req(
                                                     &local_ip,
@@ -1658,6 +1730,7 @@ async fn run_datatrans_server(
                         }
                     }
                     Some(out_notif) = notif_out_rx.recv() => {
+                        if connection.is_none() || peers.selected(&oshare_router.peer_device_id).is_none() { continue; }
                         if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
                             let now_ms = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -1678,7 +1751,9 @@ async fn run_datatrans_server(
                             }
                         }
                     }
-                    Some(new_clip) = clip_rx.recv() => {
+                    Some((epoch, generation, new_clip)) = clip_rx.recv() => {
+                        if clipboard::local_generation() != Some(generation) { continue; }
+                        if connection.is_none() || peers.selected(&oshare_router.peer_device_id) != Some(epoch) { continue; }
                         if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
                             let now_ms = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -1686,7 +1761,6 @@ async fn run_datatrans_server(
                                 .unwrap_or(1);
                             let (clip_msg, summary) = match new_clip {
                                 clipboard::ClipboardItem::Text(text) => {
-                                    let preview: String = text.chars().take(60).collect();
                                     (
                                         databus::DataBusMsg::build_clipboard_text(
                                             paths::device_id_bytes(),
@@ -1694,7 +1768,7 @@ async fn run_datatrans_server(
                                             &text,
                                             now_ms,
                                         ),
-                                        format!("text ({} chars): {:?}", text.len(), preview),
+                                        format!("text ({} bytes)", text.len()),
                                     )
                                 }
                                 clipboard::ClipboardItem::Image { png_bytes, width, height } => (
@@ -1753,13 +1827,8 @@ async fn run_datatrans_server(
                                             dev_id_hex,
                                             hex::encode(req.ksc_alias)
                                         );
-                                        let ksc_opt = match ksc_store.read().await.clone() {
-                                            Some(k) => Some(k),
-                                            None => dev_store
-                                                .read()
-                                                .await
-                                                .find_ksc_by_device_id(&dev_id_hex),
-                                        };
+                                        if pending_auth.is_some() || peers.contains(&dev_id_hex) { return; }
+                                        let ksc_opt = dev_store.read().await.find_ksc_by_device_id(&dev_id_hex);
                                         if let Some(ksc) = ksc_opt {
                                             if account::peer_has_account_binding(&dev_id_hex) {
                                                 if !account::peer_authenticated(&dev_id_hex) {
@@ -1797,27 +1866,34 @@ async fn run_datatrans_server(
                                             cfm.status,
                                             hex::encode(cfm.rc2)
                                         );
-                                        let proof_valid = pending_auth.take().map(|(ksc, qs, tc)|
-                                            oaf::verify_ksc_nonce(&ksc, &qs, tc, &cfm.rc2)).unwrap_or(false);
-                                        if cfm.status == 0 && app_cipher.is_some() && proof_valid {
+                                        let Some((ksc, qs, tc)) = pending_auth.take() else { return; };
+                                        if cfm.status == 0 && app_cipher.is_some() && oaf::verify_ksc_nonce(&ksc, &qs, tc, &cfm.rc2) {
                                             if oob_account_binding.as_ref().is_some_and(|session| account::read_session().as_ref() != Some(session)) {
                                                 warn!("OAF account session changed before authentication confirmation"); return;
                                             }
-                                            if conn_flag.swap(true, Ordering::SeqCst) {
-                                                warn!("Another authenticated OAF connection is already active");
+                                            let id = &oshare_router.peer_device_id;
+                                            let usb = peers.usb.for_peer(id, peer.ip(), usb_reverse).await;
+                                            if usb_reverse && usb.is_none() {
+                                                warn!("OAF USB reverse listener rejected an unbound device");
                                                 return;
                                             }
-                                            conn_guard.authenticated = true;
-                                            policy.set_connected(true);
+                                            // Serialize confirmation with unpairing and key rotation.
+                                            let mut store = dev_store.write().await;
+                                            if peers.contains(id) { return; }
+                                            if store.find_ksc_by_device_id(id).as_ref() != Some(&ksc) { return; }
+                                            if let Err(error) = store.confirm(id) {
+                                                warn!("Cannot persist authenticated device: {error}"); return;
+                                            }
+                                            connection = peers.register(id, peer.ip(), usb.is_some());
+                                            drop(store);
+                                            if connection.is_none() { return; }
+                                            oshare_router.usb = usb;
+                                            oshare_router.peer_address = Some(peer.ip());
                                             if let Err(error) = policy.note_success(&oshare_router.peer_device_id, false) {
                                                 warn!("Unable to update automatic-connection policy: {error}");
                                             }
                                             state = OafConnState::Connected;
                                             info!("KSC proofs verified -> OAF CONNECTED");
-                                            let _ = std::fs::write(
-                                                paths::runtime_file("oplus-connectd-state.json"),
-                                                serde_json::json!({"connected":true,"peer":peer.ip().to_string(),"device_id":oshare_router.peer_device_id}).to_string(),
-                                            );
                                             // Match OPPO's own "delay 50ms to send capex sync query" — wait 150ms
                                             // so the phone finishes reconfigureConnection (AuthHandler -> TransportManager)
                                             // and registers reserved sessionId=1 before our Capex Query arrives.
@@ -2060,13 +2136,13 @@ async fn run_datatrans_server(
                                                                     match databus::DataBusMsg::parse(&pt) {
                                                                         Ok(msg) => {
                                                                             info!(
-                                                                                "  -> *** DataBus RX (t={t}, type={}, src={}, dest={}) *** payload={}",
+                                                                                "  -> *** DataBus RX (t={t}, type={}, src={}, dest={}) *** bytes={}",
                                                                                 msg.msg_type,
                                                                                 hex::encode(msg.local_src).to_uppercase(),
                                                                                 hex::encode(msg.local_des).to_uppercase(),
-                                                                                msg.payload_text()
+                                                                                pt.len()
                                                                             );
-                                                                            if let Some(tx) = DATABUS_RX_TX.get() {
+                                                                            if let Some(tx) = DATABUS_RX_TX.get().filter(|_| peers.selected(&oshare_router.peer_device_id).is_some()) {
                                                                                 let payload_str = msg.payload_text();
                                                                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload_str) {
                                                                                     let topic = v
@@ -2341,8 +2417,10 @@ async fn run_datatrans_server(
                                                                                     }
                                                                                 }
                                                                                 clip_watcher_started = true;
-                                                                                clip_bridge.spawn_watcher(clip_tx.clone());
+                                                                                clip_bridge.spawn_watcher(clip_tx.clone(), peers.clone(), oshare_router.peer_device_id.clone());
                                                                                 info!("  Wayland clipboard watcher started (bidirectional sync active)");
+                                                                            } else if peers.selected(&oshare_router.peer_device_id).is_none() {
+                                                                                // Continue service negotiation on background phones without desktop side effects.
                                                                             } else if msg.payload_text().contains("vdc_phone_init") {
                                                                                 let pc_id = paths::device_id_bytes();
                                                                                 let now_ms = std::time::SystemTime::now()
@@ -2577,81 +2655,32 @@ async fn run_datatrans_server(
                                                                             } else if let Some(ev) = notifications::parse_notification_event(&msg.payload_text()) {
                                                                                 notif_mgr.handle_event(ev).await;
                                                                             } else if msg.payload_text().contains("MaterialFlow") {
-                                                                                let pt_txt = msg.payload_text();
-                                                                                info!("  -> *** MaterialFlow RX *** {}", &pt_txt[..pt_txt.len().min(300)]);
-                                                                                let mut queued_img_clip = false;
-                                                                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pt_txt) {
-                                                                                    if let Some(p_str) = v.get("dbs_msg_payload").and_then(|x| x.as_str()) {
-                                                                                        if let Ok(inner) = serde_json::from_str::<serde_json::Value>(p_str) {
-                                                                                            let val_obj = match inner.get("value") {
-                                                                                                Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(s).ok(),
-                                                                                                Some(o) => Some(o.clone()),
-                                                                                                None => None,
-                                                                                            };
-                                                                                            if let Some(mf) = val_obj {
-                                                                                                let fname = mf.get("filename").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                                                                                                let furi = mf.get("fileuri").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                                                                                                let fsize = mf.get("filesize").and_then(|x| x.as_u64()).unwrap_or(0);
-                                                                                                let flc = fname.to_lowercase();
-                                                                                                let is_img = flc.ends_with(".jpg") || flc.ends_with(".jpeg") || flc.ends_with(".png") || flc.ends_with(".webp");
-                                                                                                if is_img && !furi.is_empty() && fsize <= 15 * 1024 * 1024 {
-                                                                                                    queued_img_clip = true;
-                                                                                                    let _ = cmd_tx_c.send(format!("get \"{}\"", furi.replace('"', "\\\"")));
-                                                                                                    let clip_c = clip_bridge.clone();
-                                                                                                    tokio::spawn(async move {
-                                                                                                        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-                                                                                                        let dl_path = std::path::PathBuf::from(&home)
-                                                                                                            .join("Downloads")
-                                                                                                            .join("O+Connect")
-                                                                                                            .join(&fname);
-                                                                                                        let mut last_len = 0u64;
-                                                                                                        let mut stable = 0u8;
-                                                                                                        for _ in 0..40 {
-                                                                                                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                                                                                                            if let Ok(md) = tokio::fs::metadata(&dl_path).await {
-                                                                                                                let cur = md.len();
-                                                                                                                if cur > 0 && ((fsize > 0 && cur >= fsize) || (cur == last_len && stable >= 2)) {
-                                                                                                                    let png_res = if flc.ends_with(".png") {
-                                                                                                                        tokio::fs::read(&dl_path).await.ok()
-                                                                                                                    } else {
-                                                                                                                        tokio::process::Command::new("ffmpeg")
-                                                                                                                            .args(["-v", "error", "-i"])
-                                                                                                                            .arg(&dl_path)
-                                                                                                                            .args(["-f", "image2pipe", "-vcodec", "png", "-"])
-                                                                                                                            .output()
-                                                                                                                            .await
-                                                                                                                            .ok()
-                                                                                                                            .filter(|o| o.status.success() && !o.stdout.is_empty())
-                                                                                                                            .map(|o| o.stdout)
-                                                                                                                    };
-                                                                                                                    if let Some(png) = png_res {
-                                                                                                                        clip_c.set_image_from_phone(&png).await;
-                                                                                                                    }
-                                                                                                                    break;
-                                                                                                                } else if cur == last_len && cur > 0 {
-                                                                                                                    stable += 1;
-                                                                                                                } else {
-                                                                                                                    last_len = cur;
-                                                                                                                    stable = 0;
-                                                                                                                }
-                                                                                                            }
-                                                                                                        }
-                                                                                                    });
-                                                                                                }
-                                                                                            }
-                                                                                        }
+                                                                                let owner = oshare_router.peer_device_id.clone();
+                                                                                let mut queued = false;
+                                                                                if let (Some(req), Some(epoch), Some(generation), Some(sid)) = (
+                                                                                    material_flow::request(&msg.payload_text(), &owner), peers.selected(&owner),
+                                                                                    clipboard::local_generation(), oshare_router.ctrl_sid
+                                                                                ) {
+                                                                                    if let Ok(ticket) = oshare_router.transfers.register(&req, &owner) {
+                                                                                        let local = stream.local_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+                                                                                        queued = match oshare_router.start_transfer(&req, &ticket, &friendly_name, peer.ip(), &local).await {
+                                                                                            Ok(None) => true,
+                                                                                            Ok(Some(json)) => match cipher.encrypt_frame_compact(&json) {
+                                                                                                Ok(enc) => stream.write_all(&oaf::frame_tl_data(sid, &enc)).await.is_ok(),
+                                                                                                Err(_) => false,
+                                                                                            },
+                                                                                            Err(_) => false,
+                                                                                        };
+                                                                                        if !queued { ticket.finish("failed", None); }
+                                                                                        tokio::spawn(material_flow::on_receipt(ticket, owner, epoch, generation, peers.clone(), clip_bridge.clone()));
                                                                                     }
                                                                                 }
-                                                                                if !queued_img_clip {
-                                                                                    clipboard::notify_desktop(
-                                                                                        "O+ Connect • New Media on Phone",
-                                                                                        "New screenshot or photo ready in O+ Connect",
-                                                                                    )
-                                                                                    .await;
+                                                                                if !queued {
+                                                                                    clipboard::notify_desktop("OPPO 互联", "手机有新的照片或截图，可在最近文件中查看").await;
                                                                                 }
                                                                             } else if msg.payload_text().contains("Oplus_HeySynergy_ApplicationRelay_00") {
                                                                                 let pt_txt = msg.payload_text();
-                                                                                info!("  -> *** AppRelay Handoff RX *** {}", &pt_txt[..pt_txt.len().min(300)]);
+                                                                                info!("AppRelay handoff received");
                                                                                 // If the handoff payload contains an http(s) URL, open it in the default browser
                                                                                 if let Some(start) = pt_txt.find("https://").or_else(|| pt_txt.find("http://")) {
                                                                                     let url: String = pt_txt[start..]
@@ -2659,14 +2688,14 @@ async fn run_datatrans_server(
                                                                                         .take_while(|c| !matches!(c, '"' | '\\' | ' ' | '}' | ',' | '\n' | '\r'))
                                                                                         .collect();
                                                                                     if url.len() > 10 {
-                                                                                        info!("  -> AppRelay opening URL in browser: {url}");
+                                                                                        info!("AppRelay opening web link in browser");
                                                                                         let _ = tokio::process::Command::new("xdg-open").arg(&url).spawn();
                                                                                         clipboard::notify_desktop("O+ Connect • App Relay", &format!("Opened {url}")).await;
                                                                                     }
                                                                                 }
                                                                             } else if msg.payload_text().contains("Oplus_Wifi_NetShare") {
                                                                                 let pt_txt = msg.payload_text();
-                                                                                info!("  -> *** Instant Hotspot (Oplus_Wifi_NetShare) RX *** {}", &pt_txt[..pt_txt.len().min(300)]);
+                                                                                info!("Hotspot configuration received");
                                                                                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pt_txt) {
                                                                                     if let Some(p_str) = v.get("dbs_msg_payload").and_then(|x| x.as_str()) {
                                                                                         if let Ok(p) = serde_json::from_str::<serde_json::Value>(p_str) {
@@ -2761,7 +2790,7 @@ async fn run_datatrans_server(
                                                                                 use std::io::Read;
                                                                                 let mut dec = flate2::read::GzDecoder::new(pt.as_slice());
                                                                                 let mut out = Vec::new();
-                                                                                if dec.read_to_end(&mut out).is_ok() {
+                                                                                if dec.by_ref().take(16 * 1024 * 1024 + 1).read_to_end(&mut out).is_ok() && out.len() <= 16 * 1024 * 1024 {
                                                                                     out
                                                                                 } else {
                                                                                     pt
@@ -2769,13 +2798,15 @@ async fn run_datatrans_server(
                                                                             } else {
                                                                                 pt
                                                                             };
-                                                                            let preview: String = String::from_utf8_lossy(&plain).chars().take(600).collect();
+
                                                                             info!(
-                                                                                "  -> *** DECRYPTED OSHARE (sid={sid}, t={t}, {}B) *** text={preview}",
+                                                                                "  -> *** DECRYPTED OSHARE (sid={sid}, t={t}, {}B) ***",
                                                                                 plain.len(),
                                                                             );
-                                                                            if let Some(tx) = OSHARE_RX_TX.get() {
-                                                                                let _ = tx.send(String::from_utf8_lossy(&plain).into_owned());
+                                                                            if let Some(tx) = OSHARE_RX_TX.get().filter(|_| peers.selected(&oshare_router.peer_device_id).is_some()) {
+                                                                                if let Some(line) = peers::oshare_event(&oshare_router.peer_device_id, &plain) {
+                                                                            let _ = tx.send(line);
+                                                                        }
                                                                             }
                                                                             Some(plain)
                                                                         }
@@ -2791,7 +2822,14 @@ async fn run_datatrans_server(
                                                                 None
                                                             };
                                                             let payload_for_router = decrypted.as_deref().unwrap_or(&full_msg);
+                                                            let ready = oshare_router.init_info.is_some();
+                                                            oshare_router.foreground = peers.selected(&oshare_router.peer_device_id).is_some();
                                                             let replies = oshare_router.handle_data(sid, payload_for_router);
+                                                            if !ready {
+                                                                if let Some(info) = &oshare_router.init_info {
+                                                                    peers.ready(&oshare_router.peer_device_id, info);
+                                                                }
+                                                            }
                                                             for reply_bytes in replies {
                                                                 let out_bytes = if decrypted.is_some() {
                                                                     if let Some(ref mut cipher) = app_cipher {
@@ -2806,7 +2844,7 @@ async fn run_datatrans_server(
                                                                 info!("  <- TX OShare RPC on session={sid} ({}B)", frame.len());
                                                                 let _ = stream.write_all(&frame).await;
                                                             }
-                                                            if !pending_oshare_raw.is_empty() {
+                                                            if oshare_router.foreground && !pending_oshare_raw.is_empty() {
                                                                 if let (Some(os_sid), Some(ref mut cipher)) = (oshare_router.ctrl_sid, app_cipher.as_mut()) {
                                                                     for queued in pending_oshare_raw.drain(..) {
                                                                         if let Ok(enc) = cipher.encrypt_frame_compact(queued.as_bytes()) {
@@ -2854,37 +2892,6 @@ async fn run_datatrans_server(
 }
 
 /// Parse one or more file paths from a CLI argument string (handles quotes and `\ ` escapes).
-/// When the phone is connected over USB (`adb reverse` -> `127.0.0.1`), dynamically reverse-forward
-/// ephemeral server ports (Odmf cast signaling / OShare upload server) over the USB ADB cable.
-async fn maybe_adb_reverse_usb_port(local_ip: &str, port: u16) {
-    if local_ip != "127.0.0.1" {
-        return;
-    }
-    if let Ok(out) = tokio::process::Command::new("adb").arg("devices").output().await {
-        let serial = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .skip(1)
-            .find_map(|line| {
-                let mut parts = line.split_whitespace();
-                let s = parts.next()?;
-                let st = parts.next()?;
-                if st == "device" && !s.contains(':') {
-                    Some(s.to_string())
-                } else {
-                    None
-                }
-            });
-        if let Some(serial) = serial {
-            let spec = format!("tcp:{port}");
-            let _ = tokio::process::Command::new("adb")
-                .args(["-s", &serial, "reverse", &spec, &spec])
-                .output()
-                .await;
-            info!("  USB ADB reverse enabled for {serial} port {port}");
-        }
-    }
-}
-
 fn split_cli_paths(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -3164,15 +3171,48 @@ async fn run_udp_lansdp_and_senseless(
     }
 }
 
-async fn wait_for_oaf_connection(connected: &AtomicBool, device_id: &str, budget: std::time::Duration) -> anyhow::Result<()> {
+fn connection_status(status: &str, usb: &[usb::Device]) {
+    let event = serde_json::json!({"status":status,"usb":usb,"seq":rand::random::<u64>().to_string()});
+    let _ = paths::write_private(&paths::runtime_file("oplus-connectd-connection.json"), &event.to_string());
+}
+
+async fn manual_target(arg: &str, default_port: u16, store: &SharedStore, discovery: &discovery::SharedDiscovery)
+    -> Option<(store::PairedDevice, String, u16)> {
+    let (target,port) = match arg.split_once([' ',':']) {
+        Some((query,port)) => (query,Some(port.trim().parse::<u16>().ok().filter(|port| *port>0)?)),
+        None => (arg,None),
+    };
+    let explicit_ip = target.parse::<std::net::Ipv4Addr>().ok();
+    let dev = {
+        let store = store.read().await;
+        if target.is_empty() && store.devices.len() == 1 {
+            store.devices.values().next()?.clone()
+        } else if let Some(id) = discovery::normalize_protocol_device_id(target) {
+            store.devices.get(&id)?.clone()
+        } else {
+            let ip = explicit_ip?;
+            let mut matching = store.devices.values().filter(|d| d.last_ip==target || d.last_lan_ip==target);
+            let selected = matching.next()?.clone();
+            if matching.next().is_some() || ip.is_unspecified() || ip.is_multicast() { return None; }
+            selected
+        }
+    };
+    let (ip,service) = if explicit_ip.is_some() {
+        (target.to_string(),default_port)
+    } else if let Some(found) = discovery.read().await.resolve_target(&dev.device_id) {
+        found
+    } else {
+        let saved = if !dev.last_lan_ip.is_empty() { &dev.last_lan_ip } else { &dev.last_ip };
+        if saved.starts_with("172.31.") || saved.parse::<std::net::Ipv4Addr>().ok()?.is_loopback() {return None;}
+        (saved.clone(),default_port)
+    };
+    Some((dev,ip,port.unwrap_or(if service==0 {default_port} else {service})))
+}
+
+async fn wait_for_oaf_connection(peers: &peers::Peers, device_id: &str, budget: std::time::Duration) -> anyhow::Result<()> {
     let deadline=tokio::time::Instant::now()+budget;
     loop {
-        let target_connected=connected.load(Ordering::SeqCst)
-            && std::fs::read(paths::runtime_file("oplus-connectd-state.json")).ok()
-                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
-                .is_some_and(|state| state["connected"]==true
-                    && state["device_id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(device_id)));
-        if target_connected {return Ok(());}
+        if peers.contains(device_id) { return Ok(()); }
         if tokio::time::Instant::now()>=deadline {anyhow::bail!("Authenticated OAF connection for target device did not arrive");}
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -3184,12 +3224,11 @@ async fn wait_for_oaf_connection(connected: &AtomicBool, device_id: &str, budget
 async fn run_senseless_state_loop(
     policy: Arc<seamless::SenselessPolicy>,
     discovery_reg: discovery::SharedDiscovery,
-    is_connected: Arc<AtomicBool>,
+    peers: SharedPeers,
     ui_clients: Arc<AtomicUsize>,
     databus_tx: tokio::sync::broadcast::Sender<String>,
     qr_base_url: String,
     pc_name: String,
-    shared_ksc: SharedKsc,
     device_store: SharedStore,
 ) {
     let system_bus = zbus::Connection::system().await.ok();
@@ -3204,8 +3243,7 @@ async fn run_senseless_state_loop(
         }
         let identity = account::identity_scope();
         policy.set_account(identity.as_deref(), account::auth_ready());
-        let connected = is_connected.load(Ordering::SeqCst);
-        policy.set_connected(connected);
+        let connected = peers.any.load(Ordering::SeqCst);
         let ui_active = ui_clients.load(Ordering::SeqCst) > 0;
         policy.refresh_ui_active(&ui_clients);
         let network_online = if let Some(bus) = system_bus.as_ref() {
@@ -3233,6 +3271,7 @@ async fn run_senseless_state_loop(
         let candidates = discovery_reg.read().await.same_account_candidates(std::time::Instant::now());
         let mut blocked = std::collections::BTreeMap::<String, usize>::new();
         for candidate in &candidates {
+            if peers.contains(&candidate.device_id) { continue; }
             match policy.try_auto(&candidate.device_id, &candidate.ip, seamless::Direction::Outbound, true) {
                 Ok(mut lease) => {
                     let Some(session) = account::read_session() else { continue; };
@@ -3246,19 +3285,19 @@ async fn run_senseless_state_loop(
                     });
                     dev.last_ip = candidate.ip.clone(); dev.last_lan_ip = candidate.ip.clone();
                     let port = if candidate.port == 0 { 10152 } else { candidate.port };
-                    let policy = policy.clone(); let connected = is_connected.clone();
-                    let ksc = shared_ksc.clone(); let store = device_store.clone(); let name = pc_name.clone();
+                    let policy = policy.clone(); let connected = peers.clone();
+                    let store = device_store.clone(); let name = pc_name.clone();
                     *blocked.entry("attempt_started".to_string()).or_default() += 1;
                     tokio::spawn(async move {
                         let attempt = async {
-                            connect_to_phone_scp(&dev.last_ip, port, &name, &dev, ksc, store,
-                                OutboundAuthentication::SameAccount { credentials, session }).await?;
+                            connect_to_phone_scp(&dev.last_ip, port, &name, &dev, store,
+                                OutboundAuthentication::SameAccount { credentials, session }, &connected).await?;
                             wait_for_oaf_connection(&connected,&dev.device_id,std::time::Duration::from_secs(15)).await?;
                             anyhow::Ok(())
                         };
                         tokio::select! {
                             _ = lease.cancelled() => {
-                                if connected.load(Ordering::SeqCst) && account::peer_authenticated(&dev.device_id)
+                                if connected.contains(&dev.device_id) && account::peer_authenticated(&dev.device_id)
                                     && wait_for_oaf_connection(&connected,&dev.device_id,std::time::Duration::from_secs(1)).await.is_ok() {
                                     let _ = policy.note_success(&dev.device_id,false);
                                     info!("Silent SCP and OAF authentication completed");
@@ -3478,7 +3517,8 @@ async fn main() -> anyhow::Result<()> {
         },
     };
 
-    let _ = std::fs::write(crate::paths::runtime_file("oplus-connectd-state.json"), r#"{"connected":false}"#);
+    let peers = peers::Peers::new(paths::runtime_dir());
+    connection_status("idle", &[]);
     if let Ok(qr_json) = serde_json::to_string(&qr_payload) {
         let _ = std::fs::write(crate::paths::runtime_file("oplus-connectd-qr.json"), qr_json);
     }
@@ -3499,7 +3539,6 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => error!("Failed to render QR: {e}"),
     }
 
-    let shared_ksc: SharedKsc = Arc::new(RwLock::new(None));
     let device_store: SharedStore = Arc::new(RwLock::new(store::PairedDeviceStore::load()));
     {
         let count = device_store.read().await.devices.len();
@@ -3511,17 +3550,19 @@ async fn main() -> anyhow::Result<()> {
     let (cmd_tx, _) = tokio::sync::broadcast::channel::<String>(32);
     {
         let cmd_tx_stdin = cmd_tx.clone();
+        let peers = peers.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let _ = cmd_tx_stdin.send(line);
+                let _ = cmd_tx_stdin.send(peers.scoped(line.trim()));
             }
         });
     }
 
     {
         let cmd_tx_ctl = cmd_tx.clone();
+        let peers = peers.clone();
         let ctl_path = args.ctl_sock.clone();
         tokio::spawn(async move {
             let _ = std::fs::remove_file(&ctl_path);
@@ -3531,13 +3572,14 @@ async fn main() -> anyhow::Result<()> {
                     loop {
                         if let Ok((stream, _)) = listener.accept().await {
                             let tx = cmd_tx_ctl.clone();
+                            let peers = peers.clone();
                             tokio::spawn(async move {
                                 use tokio::io::AsyncBufReadExt;
                                 let mut lines = tokio::io::BufReader::new(stream).lines();
                                 while let Ok(Some(line)) = lines.next_line().await {
                                     let trimmed = line.trim();
                                     if !trimmed.is_empty() {
-                                        let _ = tx.send(trimmed.to_string());
+                                        let _ = tx.send(peers.scoped(trimmed));
                                     }
                                 }
                             });
@@ -3623,7 +3665,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let is_connected = Arc::new(AtomicBool::new(false));
+    let is_connected = peers.any.clone();
 
     {
         let disc_eng = discovery_reg.clone();
@@ -3639,15 +3681,14 @@ async fn main() -> anyhow::Result<()> {
     {
         let policy = seamless_policy.clone();
         let registry = discovery_reg.clone();
-        let connected = is_connected.clone();
+        let connected = peers.clone();
         let clients = ui_clients.clone();
         let tx = databus_rx_tx.clone();
         let qr_base_url = base_url.to_string();
         let name = args.name.clone();
-        let ksc = shared_ksc.clone();
         let store = device_store.clone();
         tokio::spawn(async move {
-            run_senseless_state_loop(policy, registry, connected, clients, tx, qr_base_url, name, ksc, store).await;
+            run_senseless_state_loop(policy, registry, connected, clients, tx, qr_base_url, name, store).await;
         });
     }
 
@@ -3656,17 +3697,19 @@ async fn main() -> anyhow::Result<()> {
         let mut ctl_rx = cmd_tx.subscribe();
         let scp_p = args.scp_port;
         let pc_n = args.name.clone();
-        let ksc_c = shared_ksc.clone();
         let st_c = device_store.clone();
-        let conn_c = is_connected.clone();
+        let conn_c = peers.clone();
         let coord_c = connect_coord.clone();
         let disc_c = discovery_reg.clone();
         let policy_c = seamless_policy.clone();
         let qr_base_url = base_url.to_string();
-        let usb_tun_slot: Arc<tokio::sync::Mutex<Option<usb_tun::UsbTunHandle>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
         tokio::spawn(async move {
-            while let Ok(cmdline) = ctl_rx.recv().await {
+            loop {
+                let cmdline = match ctl_rx.recv().await {
+                    Ok(line) => line,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                };
                 let trimmed = cmdline.trim();
                 if trimmed == "account sync" {
                     if let Err(error) = account::sync() {
@@ -3693,132 +3736,87 @@ async fn main() -> anyhow::Result<()> {
                     // The periodic LanSdp task discovers fresh same-account peers.
                     continue;
                 }
-                if trimmed == "disconnect" {
-                    if let Ok(raw) = std::fs::read(paths::runtime_file("oplus-connectd-state.json")) {
-                        if let Ok(state) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                            let mut device_id = state.get("device_id").and_then(serde_json::Value::as_str)
-                                .and_then(discovery::normalize_protocol_device_id);
-                            if device_id.is_none() {
-                                if let Some(peer) = state.get("peer").and_then(serde_json::Value::as_str) {
-                                    device_id = st_c.read().await.devices.values()
-                                        .find(|device| device.last_ip == peer || device.last_lan_ip == peer)
-                                        .map(|device| device.device_id.clone());
-                                }
-                            }
-                            if let Some(device_id) = device_id {
-                                if let Err(error) = suppress_manual_reconnect(&policy_c, &device_id) {
-                                    warn!("Unable to persist manual-disconnect suppression: {error}");
-                                }
-                            }
-                        }
+                if let Some(id) = trimmed.strip_prefix("forget ").and_then(discovery::normalize_protocol_device_id) {
+                    let mut store = st_c.write().await;
+                    if conn_c.contains(&id) || !store.devices.contains_key(&id) {
+                        connection_status("forget_busy", &[]);
+                        continue;
                     }
+                    if policy_c.manual_disconnect(&id, true).is_err() || store.forget(&id).is_err() {
+                        connection_status("forget_failed", &[]);
+                        continue;
+                    }
+                    account::clear_peer_authenticated(&id);
+                    drop(store);
+                    disc_c.write().await.remove_device(&id);
+                    connection_status("forgotten", &[]);
                     continue;
                 }
                 if trimmed == "connect" || trimmed.starts_with("connect ") {
-                    if conn_c.load(Ordering::SeqCst) {
-                        info!("Control `connect` ignored: already connected");
-                        continue;
-                    }
                     let arg = trimmed.strip_prefix("connect").unwrap_or("").trim().to_string();
-                    let target_query = arg.split_whitespace().next().unwrap_or("");
-                    let target_query = target_query.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(target_query);
-                    let dev = {
-                        let st = st_c.read().await;
-                        discovery::normalize_protocol_device_id(&arg).and_then(|id| st.devices.get(&id).cloned())
-                            .or_else(|| st.devices.values().find(|device| device.last_ip == target_query || device.last_lan_ip == target_query).cloned())
-                            .or_else(|| if arg.is_empty() || arg == "usb" || st.devices.len() == 1 {
-                                st.devices.values().next().cloned()
-                            } else { None })
-                    };
-                    let Some(dev) = dev else {
-                        warn!("Control `connect` requested but no paired device is stored yet");
-                        continue;
-                    };
-                    let is_usb_req = arg == "usb" || arg.starts_with("127.0.0.1:");
-                    let tokens: Vec<&str> = arg.split_whitespace().collect();
-                    let (mut target_ip, mut target_port) = if arg.is_empty() || arg == "usb" {
-                        (dev.last_ip.clone(), scp_p)
-                    } else if tokens.len() >= 2 {
-                        let p = tokens[1].parse::<u16>().unwrap_or(scp_p);
-                        (tokens[0].to_string(), p)
-                    } else if let Some((ip, p_str)) = arg.rsplit_once(':') {
-                        (ip.to_string(), p_str.parse::<u16>().unwrap_or(scp_p))
-                    } else if let Some((resolved_ip, resolved_port)) =
-                        disc_c.read().await.resolve_target(&arg)
-                    {
-                        (resolved_ip, resolved_port)
-                    } else {
-                        (arg, scp_p)
-                    };
                     let pc_name = pc_n.clone();
-                    let ksc = ksc_c.clone();
                     let store = st_c.clone();
-                    let tun_slot = usb_tun_slot.clone();
-                    let conn_flag = conn_c.clone();
+                    let peers = conn_c.clone();
                     let coord = coord_c.clone();
                     let policy = policy_c.clone();
-                    let authentication = if !is_usb_req {
-                        account::read_session().and_then(|session| {
-                            let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
-                            trustring::credentials_for_session(&session,now).filter(|credentials|credentials.registered)
-                                .map(|credentials|OutboundAuthentication::SameAccount {credentials,session})
-                        }).unwrap_or(OutboundAuthentication::Manual)
-                    } else {OutboundAuthentication::Manual};
+                    let discovery = disc_c.clone();
                     tokio::spawn(async move {
-                        let _discovery_pause = policy.pause();
-                        if is_usb_req {
-                            // Try official `usbtun_ipv4` / `vgate0` tunnel first for full native TCP+UDP over USB
-                            let mut guard = tun_slot.lock().await;
-                            if let Some(old) = guard.take() {
-                                old.stop();
-                            }
-                            match usb_tun::start_usb_tun().await {
-                                Ok(handle) => {
-                                    target_ip = handle.phone_ip.to_string();
-                                    target_port = scp_p;
-                                    *guard = Some(handle);
-                                    drop(guard);
-                                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                                }
-                                Err(e) => {
-                                    drop(guard);
-                                    info!("USB TUN (`usbtun_ipv4`) unavailable ({e}); falling back to ADB TCP loopback {target_ip}:{target_port}");
+                        let _pause = policy.pause();
+                        connection_status("connecting", &[]);
+                        let link = if arg == "usb" || arg.starts_with("usb ") {
+                            match peers.usb.connect(arg[3..].trim(), scp_p).await {
+                                Ok(link) => Some(link),
+                                Err(error) => {
+                                    let choices = match &error { usb::Error::Choose(devices) => devices.as_slice(), _ => &[] };
+                                    connection_status(error.status(), choices);
+                                    return;
                                 }
                             }
-                        }
-                        if target_ip.is_empty() {
-                            warn!("Control `connect` has no target IP");
-                            return;
-                        }
-                        let Some(_lease) = coord
-                            .try_acquire(&conn_flag, &target_ip, &dev.device_id)
-                            .await
-                        else {
-                            info!("Control `connect` deduplicated: already connected or connecting to {target_ip} ({})", dev.device_id);
-                            return;
-                        };
-                        let mut policy_lease = match policy.try_manual(&dev.device_id, &target_ip, seamless::Direction::Outbound) {
-                            Ok(lease) => lease,
-                            Err(reason) => {
-                                info!("Control `connect` blocked: {reason:?}");
+                        } else { None };
+                        let (dev, target_ip, target_port) = if let Some(link) = link.as_ref() {
+                            // The attached phone's identity is unknown until authenticated
+                            // SYNC_SECURE. Do not send it any other pairing's secret.
+                            (store::PairedDevice::default(),link.ip.clone(),link.port)
+                        } else {
+                            let Some(target) = manual_target(&arg, scp_p, &store, &discovery).await else {
+                                connection_status("no_target", &[]);
                                 return;
-                            }
+                            };
+                            target
                         };
-                        info!("Control `connect`: dialing phone SCP at {target_ip}:{target_port}...");
-                        let attempt=async {
-                            connect_to_phone_scp(&target_ip,target_port,&pc_name,&dev,ksc,store,authentication).await?;
-                            wait_for_oaf_connection(&conn_flag,&dev.device_id,std::time::Duration::from_secs(15)).await
+                        let Some(_lease) = coord.try_acquire(peers.contains(&dev.device_id), &target_ip, &dev.device_id).await else {
+                            connection_status("busy", &[]);
+                            return;
+                        };
+                        let Ok(mut lease) = policy.try_manual(&dev.device_id, &target_ip, seamless::Direction::Outbound) else {
+                            connection_status("busy", &[]);
+                            return;
+                        };
+                        let authentication = if let Some(usb) = &link {
+                            OutboundAuthentication::Usb(usb.clone())
+                        } else if target_ip != "127.0.0.1" {
+                            account::read_session().and_then(|session| {
+                                let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
+                                trustring::credentials_for_session(&session,now).filter(|credentials|credentials.registered)
+                                    .map(|credentials|OutboundAuthentication::SameAccount {credentials,session})
+                            }).unwrap_or(OutboundAuthentication::Manual)
+                        } else {OutboundAuthentication::Manual};
+                        if link.is_some() { connection_status("usb_confirm", &[]); }
+                        let attempt = async {
+                            let id = connect_to_phone_scp(&target_ip,target_port,&pc_name,&dev,store,authentication,&peers).await?;
+                            wait_for_oaf_connection(&peers,&id,std::time::Duration::from_secs(15)).await?;
+                            policy.note_success(&id, true)?;
+                            anyhow::Ok(())
                         };
                         tokio::select! {
-                            _ = policy_lease.cancelled() => info!("Control `connect` cancelled after account/session change"),
-                            result = attempt => match result {
-                                Ok(()) => {
-                                    if let Err(error) = policy.note_success(&dev.device_id, true) {
-                                        warn!("Unable to clear manual-disconnect suppression: {error}");
-                                    }
-                                    info!("Control `connect` authenticated successfully");
+                            _ = lease.cancelled() => connection_status("cancelled", &[]),
+                            result = tokio::time::timeout(std::time::Duration::from_secs(65), attempt) => match result {
+                                Ok(Ok(())) => connection_status("connected", &[]),
+                                Ok(Err(error)) => {
+                                    warn!("Manual connection failed: {error}");
+                                    connection_status(if link.is_some() {"usb_failed"} else {"failed"}, &[]);
                                 }
-                                Err(error) => warn!("Control `connect` to {target_ip}:{target_port} failed: {error}"),
+                                Err(_) => connection_status("timeout", &[]),
                             },
                         }
                     });
@@ -3827,15 +3825,14 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    for dt_port in [46888u16, 47888, 48888, 46890] {
-        let ksc_clone = shared_ksc.clone();
+    for dt_port in [46888u16, 47888, 48888, usb::REVERSE_PORT] {
         let store_clone = device_store.clone();
         let pc_name_dt = args.name.clone();
         let cmd_tx_dt = cmd_tx.clone();
-        let conn_dt = is_connected.clone();
+        let conn_dt = peers.clone();
         let policy_dt = seamless_policy.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_datatrans_server(dt_port, ksc_clone, store_clone, pc_name_dt, cmd_tx_dt, conn_dt, policy_dt).await {
+            if let Err(e) = run_datatrans_server(dt_port, store_clone, pc_name_dt, cmd_tx_dt, conn_dt, policy_dt).await {
                 error!("OAF DataTrans server on :{dt_port} failed: {e}");
             }
         });
@@ -3927,13 +3924,13 @@ async fn main() -> anyhow::Result<()> {
             }
         };
         let pc_name = args.name.clone();
-        let ksc = shared_ksc.clone();
         let store = device_store.clone();
         let policy = seamless_policy.clone();
+        let inbound_peers = peers.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = lease.cancelled() => info!("Inbound SCP cancelled after account/session change"),
-                _ = handle_scp_client(stream, pc_name, ksc, store, policy) => {},
+                _ = handle_scp_client(stream, pc_name, store, policy, inbound_peers) => {},
             }
         });
     }

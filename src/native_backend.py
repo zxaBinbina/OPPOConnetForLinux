@@ -17,6 +17,14 @@ PHONE_ROOT = "/storage/emulated/0"
 PHONE_INBOX = f"{PHONE_ROOT}/Download/OPPO Connect"
 
 
+def private_directories():
+    """Find the app's private paths without starting desktop helpers."""
+    suffix = hashlib.sha256(os.fsencode(PROJECT_ROOT)).hexdigest()[:10]
+    runtime_root = Path(os.environ.get("XDG_RUNTIME_DIR", PROJECT_ROOT / "work"))
+    return (Path(os.environ.get("OPPO_CONFIG_DIR", PROJECT_ROOT / "work/native-config")),
+            Path(os.environ.get("OPPO_RUNTIME_DIR", runtime_root / f"oppo-connect-{suffix}")))
+
+
 @dataclass(frozen=True)
 class LanInterface:
     name: str
@@ -91,12 +99,10 @@ class NativePaths:
 
     @classmethod
     def default(cls) -> "NativePaths":
-        suffix = hashlib.sha256(os.fsencode(PROJECT_ROOT)).hexdigest()[:10]
-        runtime_root = Path(os.environ.get("XDG_RUNTIME_DIR", PROJECT_ROOT / "work"))
+        config, runtime = private_directories()
         download_root = command_output(["xdg-user-dir", "DOWNLOAD"])
         return cls(
-            Path(os.environ.get("OPPO_CONFIG_DIR", PROJECT_ROOT / "work/native-config")),
-            Path(os.environ.get("OPPO_RUNTIME_DIR", runtime_root / f"oppo-connect-{suffix}")),
+            config, runtime,
             Path(os.environ.get("OPPO_DOWNLOAD_DIR", Path(download_root or Path.home() / "Downloads") / "O+Connect")),
             PROJECT_ROOT / "dist/native/oplus-connectd",
             PROJECT_ROOT / "logs/native-backend.log",
@@ -193,7 +199,7 @@ def send_control(paths: NativePaths, command: str) -> None:
         connection.sendall(data)
 
 
-FILE_CATEGORIES = {2048, 1, 4, 2, 3, 32, 16, 512, 513, 64, 1004, 1005, 256}
+FILE_CATEGORIES = {2048, 1, 4, 2, 3, 32, 16, 512, 513, 64, 1004, 1005, 256, 1001, 2050}
 FILE_SOURCES = {512: "com.tencent.mm", 513: "com.tencent.mobileqq"}
 
 
@@ -249,7 +255,7 @@ def normalize_file_response(message: dict, path: str) -> list[dict]:
         remote = validate_line(remote or str(PurePosixPath(path) / name))
         if ".." in PurePosixPath(remote).parts:
             raise ValueError("手机文件路径无效。")
-        modified = str(item.get("lastModifyDate") or item.get("dataModified") or "")
+        modified = str(item.get("lastModifyDate") or item.get("dataModified") or item.get("lastModified") or "")
         if modified.isdecimal() and len(modified) in (10, 13):
             timestamp = int(modified) / (1000 if len(modified) == 13 else 1)
             modified = datetime.fromtimestamp(timestamp).strftime("%Y/%m/%d %H:%M")
@@ -261,7 +267,11 @@ def normalize_file_response(message: dict, path: str) -> list[dict]:
             size = int(item.get("fileSize", item.get("size", 0)) or 0)
         except (TypeError, ValueError, OverflowError) as error:
             raise ValueError("手机返回的文件大小无效。") from error
+        if not 0 <= size < 2**64 or not remote.startswith("/"):
+            raise ValueError("手机文件路径或大小无效。")
         normalized.append({"name": album or name or PurePosixPath(remote).name, "path": remote,
+                           "file_id": str(item.get("fileId") or "thum"),
+                           "recycleId": item.get("recycleId", item.get("id")),
                            "bucket": str(item.get("key") or item.get("bucketId") or album) if album else "",
                            "modified": modified,
                            "is_dir": is_dir or bool(album), "size": size})

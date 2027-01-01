@@ -29,7 +29,7 @@ Item {
     ]
     readonly property var results: {
         let items = pane.directory
-        const keyword = searching ? query.text.trim().toLowerCase() : ""
+        const keyword = searching && !backend.searchWord ? query.text.trim().toLowerCase() : ""
         const indices = []
         for (let i = 0; i < items.length; ++i) {
             if (!keyword || items[i].name.toLowerCase().includes(keyword)) indices.push(i)
@@ -72,8 +72,10 @@ Item {
     }
     function openEntry(index) {
         if (index === undefined || !backend.fileReady) return
-        if (searching && pane.directory[index].is_dir) query.clear()
+        if (trash) { pane.selected = [index]; operate("restore"); return }
+        const folder = searching && pane.directory[index].is_dir
         backend.openEntry(index)
+        if (folder) backend.navigate("files")
     }
     function selectCategory(category) {
         if (category === -1) typesOpen = !typesOpen
@@ -83,6 +85,7 @@ Item {
             editingPath = false
             query.clear()
             backend.selectCategory(category)
+            if (searching) backend.navigate("files")
         }
     }
     function sortBy(key) {
@@ -93,6 +96,26 @@ Item {
     Shortcut { sequence: "Ctrl+A"; enabled: view.activeFocus; onActivated: pane.selected = pane.results.slice() }
     Shortcut { sequence: "Ctrl+L"; enabled: !pane.searching && !pane.offline; onActivated: pane.editPath() }
     Shortcut { sequence: "F5"; enabled: backend.fileReady; onActivated: backend.refreshFiles() }
+    readonly property bool trash: backend.fileCategory === 1001 && !backend.searchWord
+    readonly property string actionReason: pane.offline || (backend.fileBusy ? "正在等待手机完成操作" :
+        backend.loading ? "正在读取手机文件" : "")
+    readonly property string folderReason: actionReason || (backend.fileCategory || pane.searching ? "请先打开目标目录" : "")
+    readonly property string selectionReason: actionReason || (!selected.length ? "请先选择文件" :
+        selected.some(i => pane.directory[i]?.bucket) ? "请进入相册选择文件" : "")
+    readonly property bool actionKeys: view.activeFocus && !selectionReason && !phoneDialog.visible
+    function operate(action) {
+        if (action === "duplicate" || action === "cut")
+            backend.fileAction(action, selected, "", backend.fileRevision)
+        else phoneDialog.prepare(action, selected, pane.entry?.name || "")
+    }
+    Shortcut { sequence: "Ctrl+Shift+N"; enabled: !pane.folderReason && !phoneDialog.visible; onActivated: pane.operate("new") }
+    Shortcut { sequence: "Ctrl+C"; enabled: pane.actionKeys && !pane.trash; onActivated: pane.operate("duplicate") }
+    Shortcut { sequence: "Ctrl+X"; enabled: pane.actionKeys && !pane.trash; onActivated: pane.operate("cut") }
+    Shortcut { sequence: "Ctrl+V"; enabled: view.activeFocus && !pane.folderReason && !phoneDialog.visible && !!backend.clipboardLabel; onActivated: pane.operate("paste") }
+    Shortcut { sequence: "F2"; enabled: pane.actionKeys && !!pane.entry && !pane.trash; onActivated: pane.operate("rename") }
+    Shortcut { sequence: "Delete"; enabled: pane.actionKeys; onActivated: pane.operate(pane.trash ? "purge" : "delete") }
+    PhoneFileDialog { id: phoneDialog }
+    onSearchingChanged: if (!searching) backend.endSearch()
     function editPath() {
         clearSelection()
         pathField.text = backend.remotePath
@@ -111,9 +134,10 @@ Item {
             objectName: "query"
             Layout.fillWidth: true
             leftPadding: 14; rightPadding: 34
-            placeholderText: "在当前已加载的文件中搜索名称"
+            placeholderText: "按回车搜索手机文件和相册"
             maximumLength: 200
-            onAccepted: pane.submitted(text)
+            onAccepted: { pane.submitted(text); backend.searchPhone(text) }
+            onTextChanged: if (backend.searchWord && text.trim() !== backend.searchWord) backend.endSearch()
             selectByMouse: true
             Keys.onEscapePressed: pane.back()
             background: Rectangle { radius: 18; color: Theme.card; border.color: query.activeFocus ? Theme.blue : Theme.line }
@@ -125,6 +149,7 @@ Item {
                 onClicked: { query.clear(); query.forceActiveFocus() }
             }
         }
+        OButton { text: "搜索手机"; objectName: "searchPhone"; reason: pane.offline; primary: true; onClicked: query.accepted() }
         OButton { text: "电脑本地"; reason: "Linux 版暂未接入本地文件索引"; quiet: true }
         OButton { text: "AI 搜索"; reason: "Linux 版暂未接入 AI 搜索服务"; quiet: true }
     }
@@ -157,8 +182,7 @@ Item {
                         width: side.width - 18
                         text: modelData[1]; quiet: true
                         active: key === backend.fileCategory
-                        reason: key === 1001 ? "Linux 版暂不支持管理最近删除的文件"
-                            : key === 2050 ? "Linux 版暂未接入随身工作台" : group ? "" : pane.offline
+                        reason: group ? "" : pane.offline
                         contentItem: Row {
                             opacity: category.enabled ? 1 : 0.38
                             leftPadding: category.group || category.index < 2 || category.key === 1001 ? 9 : 17
@@ -280,6 +304,7 @@ Item {
                 Keys.onEscapePressed: pane.editingPath = false
             }
             OButton {
+                visible: !pane.trash && !pane.searching
                 text: "导入文件 ﹀"
                 objectName: "import"
                 reason: pane.offline
@@ -289,14 +314,21 @@ Item {
                     id: importMenu
                     y: parent.height + 4; x: parent.width - width
                     entries: [{key:"file", label:"导入电脑文件"}, {key:"folder", label:"导入电脑文件夹"}]
-                    onPicked: key => key === "file" ? upload.open() : folderUpload.open()
+                    onPicked: key => pane.chooseUpload(key === "folder")
                 }
             }
-            Tool { artwork: "transfer_record.svg"; hint: "传输记录"; onClicked: transfers.open() }
+            OButton {
+                visible: !!backend.clipboardLabel && !pane.folderReason
+                text: "粘贴"; hint: backend.clipboardLabel; quiet: true; textColor: Theme.blue
+                onClicked: pane.operate("paste")
+            }
+            Tool { objectName: "showTransfers"; artwork: "transfer_record.svg"; hint: "传输记录"; onClicked: transfers.open() }
             Tool {
-                visible: !backend.fileCategory
+                objectName: "newFolder"
+                visible: !backend.fileCategory && !pane.searching
                 artwork: "menu_header_addfolder.svg"; hint: "新建文件夹"
-                reason: "Linux 版暂不支持在手机上新建文件夹"
+                reason: pane.folderReason
+                onClicked: pane.operate("new")
             }
             Tool {
                 artwork: "menu_header_sort.svg"; hint: "排序"
@@ -339,9 +371,11 @@ Item {
             visible: pane.selected.length > 0
             spacing: 6
             OText { text: "已选择 " + pane.selected.length + " 项"; font.pixelSize: 12; Layout.fillWidth: true }
-            OButton { objectName: "download"; text: "保存至电脑"; quiet: true; textColor: Theme.blue; reason: pane.downloadReason; onClicked: backend.downloadFiles(pane.selected) }
-            OButton { text: "编辑并回写"; quiet: true; reason: pane.editReason; onClicked: backend.editFile(pane.selected[0]) }
-            OButton { text: "打开下载副本"; quiet: true; reason: pane.editReason; onClicked: backend.openCopy(pane.selected[0]) }
+            OButton { visible: !pane.trash; objectName: "download"; text: "保存至电脑"; quiet: true; textColor: Theme.blue; reason: pane.downloadReason; onClicked: backend.downloadFiles(pane.selected) }
+            OButton { visible: !pane.trash; text: "编辑并回写"; quiet: true; reason: pane.editReason; onClicked: backend.editFile(pane.selected[0]) }
+            OButton { visible: pane.trash; text: "恢复"; quiet: true; textColor: Theme.blue; reason: pane.selectionReason; onClicked: pane.operate("restore") }
+            OButton { text: pane.trash ? "彻底删除" : "删除"; quiet: true; textColor: Theme.danger; reason: pane.selectionReason; onClicked: pane.operate(pane.trash ? "purge" : "delete") }
+            Tool { artwork: "transfer_record.svg"; hint: "传输记录"; onClicked: transfers.open() }
             Tool { artwork: Theme.icon("close-line"); objectName: "clearSelection"; hint: "取消选择"; onClicked: pane.clearSelection() }
         }
         Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.line }
@@ -404,11 +438,30 @@ Item {
                 }
                 Image {
                     id: image
+                    objectName: "file-icon-" + cell.modelData
+                    property string thumbnail: ""
+                    readonly property string requestKey: backend.fileRevision + "/" + cell.modelData
+                    function loadThumbnail() {
+                        thumbnail = cell.file.path ? backend.fileThumbnail(cell.modelData, backend.fileRevision) : ""
+                    }
+                    onRequestKeyChanged: Qt.callLater(loadThumbnail)
+                    Component.onCompleted: Qt.callLater(loadThumbnail)
+                    Connections {
+                        target: backend
+                        function onThumbnailReady(index, revision, url) {
+                            if (index === cell.modelData && revision === backend.fileRevision)
+                                image.thumbnail = url
+                        }
+                    }
                     x: pane.grid ? (cell.width - width) / 2 : 16
                     y: pane.grid ? 10 : 7
                     width: pane.grid ? 64 : 30; height: width
                     fillMode: Image.PreserveAspectFit
-                    source: cell.file.typeLabel ? officialAssets + Theme.fileIcon(cell.file) : ""
+                    source: thumbnail || (cell.file.typeLabel ? officialAssets + Theme.fileIcon(cell.file) : "")
+                    autoTransform: true
+                    asynchronous: !!thumbnail
+                    cache: !thumbnail
+                    onStatusChanged: if (status === Image.Error && thumbnail) thumbnail = ""
                     sourceSize: Qt.size(width * 2, height * 2)
                 }
                 RowLayout {
@@ -463,7 +516,7 @@ Item {
                 }
                 OText {
                     width: Math.min(420, view.width - 24); wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter
-                    text: pane.offline || (backend.loading ? "正在读取手机文件…" : pane.searching && query.text ? "无搜索结果" : backend.fileHint === "共 0 项" ? "暂无文件" : backend.fileHint)
+                    text: pane.offline || (backend.searchWord ? backend.fileHint : backend.loading ? "正在读取手机文件…" : pane.searching && query.text ? "无搜索结果" : backend.fileHint === "共 0 项" ? "暂无文件" : backend.fileHint)
                     color: Theme.muted
                 }
                 OButton {
@@ -476,7 +529,8 @@ Item {
         RowLayout {
             Layout.fillWidth: true; Layout.leftMargin: 18; Layout.rightMargin: 14; Layout.bottomMargin: 8
             OText {
-                Layout.fillWidth: true; text: pane.offline ? "" : pane.searching && query.text ? "找到 " + pane.results.length + " 项" : backend.fileHint
+                Layout.fillWidth: true; text: pane.offline ? "" : backend.fileBusy ? "正在等待手机完成操作…" :
+                    pane.searching && query.text && !backend.searchWord ? "本页匹配 " + pane.results.length + " 项，按回车搜索手机" : backend.fileHint
                 color: Theme.muted; font.pixelSize: 12
             }
             OButton { text: "上一页"; quiet: true; visible: backend.pageNumber > 1; enabled: !backend.loading; onClicked: backend.nextPage(-1) }
@@ -485,35 +539,42 @@ Item {
             Tool { artwork: Theme.icon("panel-path-folder"); hint: "打开接收目录"; onClicked: backend.openDownloads() }
         }
     }
-    readonly property string editReason: !entry || entry.is_dir ? "请选择单个文件" : offline
+    readonly property string editReason: !entry || entry.is_dir ? "请选择单个文件"
+        : !backend.canOpenFile(entry.name || "") ? "请下载后在接收目录查看此类型的文件" : offline
     readonly property string downloadReason: selected.some(i => pane.directory[i]?.bucket) ? "请进入相册选择要下载的文件" : offline
     OMenu {
         id: blankMenu
         entries: [
             {key:"refresh", label:"刷新"}, {key:"all", label:"全选", reason: pane.results.length ? "" : "暂无可选文件"},
-            {key:"import", label:"导入电脑文件"}, {key:"folder", label:"导入电脑文件夹"},
-            {key:"paste", label:"粘贴", reason:"请将电脑文件拖入文件管理页面发送"},
-            {key:"new", label:"新建文件夹", reason:"Linux 版暂不支持在手机上新建文件夹"}
+            {key:"import", label:"导入电脑文件", reason:pane.trash ? "请先退出最近删除" : ""},
+            {key:"folder", label:"导入电脑文件夹", reason:pane.trash ? "请先退出最近删除" : ""},
+            {key:"paste", label:"粘贴", reason:pane.folderReason || (backend.clipboardLabel ? "" : "请先复制或剪切手机文件")},
+            {key:"new", label:"新建文件夹", reason:pane.folderReason}
         ]
         onPicked: key => {
             if (key === "refresh") backend.refreshFiles()
             if (key === "all") pane.selected = pane.results.slice()
-            if (key === "import") upload.open()
-            if (key === "folder") folderUpload.open()
+            if (key === "import" || key === "folder") pane.chooseUpload(key === "folder")
+            if (key === "new" || key === "paste") pane.operate(key)
         }
     }
     OMenu {
         id: contextMenu
         objectName: "fileContextMenu"
-        entries: [
-            {key:"open", label:"打开", reason: !pane.entry ? "请选择单个项目" : ""},
+        entries: pane.trash ? [
+            {key:"restore", label:"恢复", reason:pane.selectionReason},
+            {key:"purge", label:"彻底删除", danger:true, reason:pane.selectionReason},
+            {key:"details", label:"详细信息", reason: !pane.entry ? "请选择单个项目" : ""}
+        ] : [
+            {key:"open", label:pane.entry?.is_dir ? "打开" : "预览或下载", reason: !pane.entry ? "请选择单个项目" : ""},
             {key:"download", label:"保存至电脑", reason:pane.downloadReason},
-            {key:"duplicate", label:"复制", reason:"Linux 版暂不支持直接复制手机文件，请使用“保存至电脑”"},
+            {key:"duplicate", label:"复制", reason:pane.selectionReason},
+            {key:"cut", label:"剪切", reason:pane.selectionReason},
             {key:"edit", label:"编辑并回写", reason:pane.editReason},
             {key:"copy", label:"打开下载副本", reason:pane.editReason},
-            {key:"rename", label:"重命名", reason:"Linux 版暂不支持重命名手机文件"},
-            {key:"move", label:"移动", reason:"Linux 版暂不支持移动手机文件"},
-            {key:"delete", label:"删除", reason:"Linux 版暂不支持删除手机文件"},
+            {key:"rename", label:"重命名", reason:pane.selectionReason || (!pane.entry ? "请选择单个项目" : "")},
+            {key:"move", label:"移动到…", reason:pane.selectionReason},
+            {key:"delete", label:"删除", danger:true, reason:pane.selectionReason},
             {key:"details", label:"详细信息", reason: !pane.entry ? "请选择单个项目" : ""}
         ]
         onPicked: key => {
@@ -522,6 +583,7 @@ Item {
             if (key === "edit") backend.editFile(pane.selected[0])
             if (key === "copy") backend.openCopy(pane.selected[0])
             if (key === "details") details.open()
+            if (["duplicate","cut","move","rename","delete","restore","purge"].includes(key)) pane.operate(key)
         }
     }
     OPanel {
@@ -533,26 +595,25 @@ Item {
             text: pane.entry ? [pane.entry.name, pane.entry.typeLabel, pane.entry.sizeLabel, pane.entry.modified, pane.entry.path].join("\n") : ""
         }
     }
-    OPanel {
-        id: transfers
-        width: 480; height: 380
-        title: "传输记录"
-        ColumnLayout {
-            anchors.fill: parent; anchors.margins: 18
-            OText { text: "本次运行中已提交的传输请求"; color: Theme.muted; font.pixelSize: 13 }
-            ListView {
-                Layout.fillWidth: true; Layout.fillHeight: true
-                clip: true; model: backend.transfers
-                delegate: OText {
-                    required property var modelData
-                    width: ListView.view.width; height: 36
-                    text: modelData.time + "     " + modelData.action + "     " + modelData.name
-                }
-                OText { anchors.centerIn: parent; text: "暂无传输记录"; visible: parent.count === 0; color: Theme.muted }
-            }
-            OButton { text: "打开接收目录"; onClicked: backend.openDownloads() }
+    TransferPanel { id: transfers }
+    readonly property string importPath: !backend.fileCategory && !pane.searching ? backend.remotePath : ""
+    function chooseUpload(folder) {
+        if (backend.beginUpload(importPath)) {
+            if (folder) folderUpload.open()
+            else upload.open()
         }
     }
-    FileDialog { id: upload; title: "导入电脑文件"; fileMode: FileDialog.OpenFiles; onAccepted: backend.upload(selectedFiles) }
-    FolderDialog { id: folderUpload; title: "导入电脑文件夹"; onAccepted: backend.upload([selectedFolder]) }
+    FileDialog {
+        id: upload
+        title: "导入电脑文件"
+        fileMode: FileDialog.OpenFiles
+        onAccepted: backend.finishUpload(selectedFiles)
+        onRejected: backend.finishUpload([])
+    }
+    FolderDialog {
+        id: folderUpload
+        title: "导入电脑文件夹"
+        onAccepted: backend.finishUpload([selectedFolder])
+        onRejected: backend.finishUpload([])
+    }
 }

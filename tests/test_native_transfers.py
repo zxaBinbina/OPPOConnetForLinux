@@ -1,0 +1,306 @@
+import json
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import sys
+import tempfile
+import socket
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtCore import QCoreApplication, QUrl
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from native_backend import NativePaths, PHONE_ROOT
+from native_controller import NativeController
+from transfer_queue import TransferQueue
+from phone_thumbnails import safe_image
+from quick_client import enqueue_selections, send_files
+
+
+class QueueTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QCoreApplication.instance() or QCoreApplication([])
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="qt-jobs-")))
+        self.paths = NativePaths(*(root / k for k in ("config", "run", "dl", "bin", "log")))
+        self.paths.prepare()
+        self.paths.downloads.mkdir()
+        self.state = self.paths.runtime / "oplus-connectd-state.json"
+        self.state.write_text('{"device_id":"AA","connected":true}')
+        with patch("native_controller.detect_interfaces", return_value=[]):
+            self.c = NativeController(self.paths, attach=True)
+        self.addCleanup(self.c.shutdown)
+        self.c.timer.stop()
+        self.c._active_device = "aa"
+        self.c._ready_peers = {"aa"}
+        self.c._tracked = True
+        self.c.data.update(connected=True, fileReady=True, files=[
+            dict(name=n, path=PHONE_ROOT + "/" + n, is_dir=False) for n in ("报告.txt", "sample.png")])
+        self.command = self.enterContext(patch.object(self.c, "command", return_value=True))
+        self.queue = self.c.transfer_queue
+
+    def status(self, job, state, size=0, **more):
+        ident = job["id"]
+        message = {"id": ident, "device": "AA", "state": state, "bytes": size, "total": 30, **more}
+        (self.paths.runtime / f"transfer-{ident}.json").write_text(json.dumps(message))
+        self.queue.tick()
+
+    def test_sequential_progress_cancel_retry_and_late_ack(self):
+        self.c.downloadFiles([0, 1])
+        self.assertEqual(self.command.call_count, 1)
+        second, first = self.queue.jobs
+        self.assertEqual((first["state"], second["state"]), ("waiting", "queued"))
+        self.status(first, "running", 15)
+        self.assertEqual(self.c.transfers[1]["progress"], .5)
+        self.status(first, "done", 30, device="BB")
+        self.assertEqual(first["state"], "running")
+        self.queue.act(first["id"], "cancel")
+        self.command.assert_called_with("cancel_transfer " + first["id"])
+        self.status(first, "cancelled")
+        self.assertEqual(second["state"], "waiting")
+        self.status(first, "done", 30)
+        self.assertEqual(first["state"], "cancelled")
+        self.status(second, "failed")
+        self.queue.act(first["id"], "retry")
+        self.assertNotEqual(first["id"], self.queue.jobs[0]["id"])
+        self.queue.act("", "clear")
+        self.assertEqual(len(self.c.transfers), 1)
+
+    def test_private_restart_without_replay_or_cross_device_retry(self):
+        self.c.downloadFiles([0, 1])
+        self.assertEqual(self.queue.path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(PHONE_ROOT, repr(self.c.transfers))
+        self.command.reset_mock()
+        reloaded = TransferQueue(self.c)
+        self.assertEqual({r["state"] for r in reloaded.jobs}, {"interrupted"})
+        reloaded.tick()
+        self.c._active_device = "bb"
+        with self.assertRaises(ValueError):
+            reloaded.act(reloaded.jobs[0]["id"], "retry")
+        self.command.assert_not_called()
+
+    def test_upload_waits_for_confirm_and_does_not_clear_running(self):
+        src = self.paths.config / "test.txt"
+        src.write_text("abc")
+        self.c.uploadTo([QUrl.fromLocalFile(str(src))], PHONE_ROOT + "/Documents")
+        cmd = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+        self.assertEqual((cmd["device"], cmd["target"]), ("aa", PHONE_ROOT + "/Documents"))
+        job, = self.queue.jobs
+        self.status(job, "confirming", 30)
+        self.queue.act("", "clear")
+        self.assertEqual(self.c.activeTransfers, 1)
+        self.status(job, "done", 30)
+        self.assertEqual(self.c.activeTransfers, 0)
+        self.assertEqual(self.c.transfers[0]["state"], "done")
+
+    def test_folder_request_keeps_folder_flag_on_retry_and_can_reveal_empty_copy(self):
+        self.c.data["files"] = [dict(name="假期", path=PHONE_ROOT + "/假期", is_dir=True)]
+        self.c.download(0)
+        self.assertTrue(json.loads(self.command.call_args.args[0].split(" ", 1)[1])["folder"])
+        self.status(self.queue.jobs[0], "failed")
+        self.c.transferAction(self.queue.jobs[0]["id"], "retry")
+        self.assertTrue(json.loads(self.command.call_args.args[0].split(" ", 1)[1])["folder"])
+        path = self.paths.downloads / "假期 (1)"
+        path.mkdir()
+        self.status(self.queue.jobs[0], "done", saved=path.name, total=0)
+        self.assertIsNone(self.queue.lookup(PHONE_ROOT + "/假期"))
+        self.assertEqual(self.queue.local_file(self.queue.jobs[0], allow_folder=True), path)
+
+    def test_phone_rejection_and_no_space_leave_retryable_records(self):
+        for status, hint in (("rejected", "手机已拒绝"), ("no_space", "手机空间不足"), ("timeout", "确认超时")):
+            self.c.download(0)
+            self.status(self.queue.jobs[0], status)
+            self.assertEqual(self.c.transfers[0]["status"], hint)
+            self.assertTrue(self.c.transfers[0]["retry"])
+        self.assertEqual(self.c.activeTransfers, 0)
+
+    def test_edit_duplicate_name_uses_committed_copy_and_writeback_target(self):
+        original = self.paths.downloads / "报告.txt"
+        original.write_text("old")
+        self.c.editFile(0)
+        self.assertFalse(self.c.watchedEditCount)
+        new_copy = self.paths.downloads / "报告 (1).txt"
+        new_copy.write_text("new")
+        with patch("native_controller.QDesktopServices.openUrl", return_value=True):
+            self.status(self.queue.jobs[0], "done", 3, saved=new_copy.name)
+        self.assertIn(str(new_copy), self.c.watched_edits)
+        new_copy.write_text("saved from editor")
+        self.c.check_edit_watches()
+        cmd = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+        self.assertEqual(cmd["target"], PHONE_ROOT + "/报告.txt")
+        self.assertEqual(cmd["op"], "put_edit")
+        self.assertEqual(original.read_text(), "old")
+
+    def test_multiple_saves_coalesce_while_waiting_and_prevent_delete_after_stop(self):
+        path = self.paths.downloads / "报告.txt"
+        remote = PHONE_ROOT + "/报告.txt"
+        path.write_text("original")
+        self.assertTrue(self.c.watch_local_edit(path, remote))
+        for value in ("a", "ab", "abc", "abcd"):
+            path.write_text(value)
+            self.c.check_edit_watches()
+        self.assertEqual([j["state"] for j in self.queue.jobs], ["queued", "waiting"])
+        self.assertEqual(self.command.call_count, 1)
+        self.c.watched_edits.clear()
+        self.assertEqual(self.queue.pending_writes("aa"), {remote})
+        self.assertFalse(self.queue.pending_writes("bb"))
+        self.assertFalse(self.c.fileAction("delete", [0], "", self.c.fileRevision))
+        self.status(self.queue.jobs[-1], "done")
+        self.assertEqual(self.command.call_count, 2)
+        self.status(self.queue.jobs[0], "done")
+        self.assertFalse(self.queue.pending_writes("aa"))
+
+    def test_empty_edit_must_persist_before_writeback(self):
+        path = self.paths.downloads / "保存.txt"
+        path.write_text("example")
+        self.assertTrue(self.c.watch_local_edit(path, PHONE_ROOT + "/保存.txt"))
+        path.write_bytes(b"")
+        with patch("native_controller.time.monotonic", return_value=100):
+            self.c.check_edit_watches()
+            self.c.check_edit_watches()
+            self.command.assert_not_called()
+        with patch("native_controller.time.monotonic", return_value=102):
+            self.c.check_edit_watches()
+            self.c.check_edit_watches()
+        self.assertEqual(self.command.call_count, 1)
+        self.assertEqual(self.queue.jobs[0]["action"], "回写")
+
+    def test_text_preview_and_bad_receipt(self):
+        emitted = []
+        self.c.previewReady.connect(lambda *args: emitted.append(args))
+        self.c.openEntry(0)
+        (self.paths.downloads / "报告.txt").write_text("<u>你好</u>")
+        self.status(self.queue.jobs[0], "done", 12, saved="报告.txt")
+        self.assertEqual(emitted[0][0], "text")
+        self.assertEqual(emitted[0][-1], "<u>你好</u>")
+        self.c.openEntry(0)
+        self.status(self.queue.jobs[0], "done", 17, saved="../outside.txt")
+        self.assertEqual(len(emitted), 1)
+
+    def test_per_phone_order_and_late_events_do_not_move_work(self):
+        self.c.data["multiDevice"] = True
+        self.state.write_text('{"connected":true,"device_id":"AA","file_ready":true}')
+        self.c.downloadFiles([0, 1])
+        second, first = self.queue.jobs
+        self.state.write_text('{"connected":true,"device_id":"BB","file_ready":true}')
+        self.c._active_device = "bb"
+        self.c._ready_peers.add("bb")
+        self.c.downloadFiles([1])
+        other = self.queue.jobs[0]
+        self.assertEqual((first["state"], second["state"], other["state"]), ("waiting", "queued", "waiting"))
+        self.status(other, "done", 1)
+        self.assertEqual(other["state"], "waiting")
+        self.status(first, "done", 30)
+        self.assertEqual(second["state"], "waiting")
+        commands = [json.loads(c.args[0].split(" ", 1)[1]) for c in self.command.call_args_list]
+        self.assertEqual([c["device"] for c in commands], ["aa", "bb", "aa"])
+        self.queue.act(second["id"], "cancel")
+        self.command.assert_called_with("peer aa cancel_transfer " + second["id"])
+        self.queue.interrupt("aa")
+        self.status(second, "done", 30)
+        self.assertEqual(second["state"], "interrupted")
+        self.assertEqual(other["state"], "waiting")
+
+    def test_upload_picker_preserves_directory_and_expires_across_reselection(self):
+        path = self.paths.config / "电脑文档.txt"
+        path.write_text("local")
+        url = QUrl.fromLocalFile(str(path))
+        self.c.data["multiDevice"] = True
+        state = dict(connected=True, device_id="AA", file_ready=True, multi_device=True, selection=1)
+        self.state.write_text(json.dumps(state))
+        self.c._selection = 1
+        self.assertTrue(self.c.beginUpload(PHONE_ROOT + "/Pictures"))
+        self.c._active_device = "bb"
+        self.c.finishUpload([url])
+        self.assertFalse(self.queue.jobs)
+        self.c._active_device = "aa"
+        self.assertTrue(self.c.beginUpload(PHONE_ROOT + "/Pictures"))
+        self.state.write_text(json.dumps(dict(state, selection=3)))
+        self.c.finishUpload([url])
+        self.assertFalse(self.queue.jobs)
+        self.c._selection = 3
+        self.assertTrue(self.c.beginUpload(PHONE_ROOT + "/Pictures"))
+        self.c.data["remotePath"] = PHONE_ROOT + "/Documents"
+        self.c.finishUpload([url])
+        self.assertEqual(self.queue.jobs[0]["target"], PHONE_ROOT + "/Pictures")
+        self.c.finishUpload([url])
+        self.assertEqual(len(self.queue.jobs), 1)
+
+    def test_do_not_open_launchers_or_write_back_links(self):
+        path = self.paths.downloads / "untrusted.desktop"
+        path.write_text("not an editor document")
+        self.c.data["files"] = [dict(name=path.name, path=PHONE_ROOT + "/" + path.name, is_dir=False)]
+        self.c.editFile(0)
+        self.assertFalse(self.queue.jobs)
+        local = self.paths.downloads / "edit.txt"
+        local.write_text("initial")
+        self.assertTrue(self.c.watch_local_edit(local, PHONE_ROOT + "/edit.txt"))
+        local.unlink()
+        local.symlink_to(path)
+        self.c.check_edit_watches()
+        self.assertFalse(self.c.watched_edits)
+        self.c.upload([QUrl.fromLocalFile(str(local))])
+        self.assertFalse(self.queue.jobs)
+
+    def test_locate_uses_saved_name_and_never_executes_download(self):
+        self.c.download(0)
+        saved = self.paths.downloads / "报告 (1).txt"
+        saved.write_text("example")
+        job = self.queue.jobs[0]
+        self.status(job, "done", 7, saved=saved.name)
+        with patch("native_controller.QProcess.startDetached", return_value=(True, 101)) as launch:
+            self.c.transferAction(job["id"], "locate")
+            launch.assert_called_once_with("dolphin", ["--select", str(saved)])
+            saved.unlink()
+            self.c.transferAction(job["id"], "locate")
+            self.assertEqual(launch.call_count, 1)
+
+    def test_dolphin_uses_ui_socket_and_a_stale_selection_is_not_forwarded(self):
+        source = self.paths.config / "来自 Dolphin.txt"
+        source.write_text("test")
+        state = dict(connected=True, multi_device=True, file_ready=True, device_id="AA", transfer_api=1)
+        with self.enterContext(socket.socket(socket.AF_UNIX)) as sock, ThreadPoolExecutor(1) as worker:
+            sock.settimeout(3)
+            sock.bind(str(self.paths.runtime / "ui.sock"))
+            sock.listen()
+            with patch.object(NativePaths, "connection_state", return_value=state):
+                submitted = worker.submit(send_files, self.paths, [str(source)])
+                client, _ = sock.accept()
+                with client, client.makefile("rb") as stream:
+                    request = json.loads(stream.readline())
+                    self.assertEqual(request, {"action":"send", "device":"AA", "files":[str(source)]})
+                    enqueue_selections(self.c, request)
+                    client.sendall(b'{"ok":true}\n')
+                submitted.result(timeout=3)
+        self.assertEqual(self.queue.jobs[0]["device"], "aa")
+        self.state.write_text('{"connected":true,"device_id":"BB"}')
+        self.c._active_device = "bb"
+        with self.assertRaisesRegex(ValueError, "设备已切换"):
+            enqueue_selections(self.c, request)
+        self.assertEqual(len(self.queue.jobs), 1)
+
+    def test_thumbnail_bounds_revision_and_active_peer(self):
+        from PySide6.QtGui import QImage
+        path = self.paths.config / "sample.png"
+        self.assertTrue(QImage(2, 2, QImage.Format_ARGB32).save(str(path)))
+        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+        for malicious in ("file:///etc/passwd", "https://example.org/", "A" * 800000, "PHN2Zy8+", {}):
+            self.assertFalse(safe_image(malicious))
+        self.assertTrue(safe_image(encoded).startswith("data:image/png;base64,"))
+        received = []
+        self.c.thumbnailReady.connect(lambda *args: received.append(args))
+        self.c.thumbnails.enabled = True
+        self.assertFalse(self.c.fileThumbnail(1, self.c.fileRevision))
+        command = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+        self.assertEqual(command["path"], PHONE_ROOT + "/sample.png")
+        session = command["session"]
+        message = dict(api="linux.thumbnail", image=encoded, deviceId="BB")
+        self.c.thumbnails.handle(session, message)
+        self.assertFalse(received)
+        self.c.data["fileRevision"] += 1
+        self.c.thumbnails.handle(session, dict(message, deviceId="AA"))
+        self.assertFalse(received)
+        self.assertFalse(self.c.thumbnails.pending)

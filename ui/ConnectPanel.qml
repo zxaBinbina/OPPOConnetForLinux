@@ -6,9 +6,11 @@ OPanel {
     id: panel
     objectName: "connectPanel"
     property bool usb: false
+    property int initialCount: 0
     width: 648
     height: 442
     onAboutToShow: {
+        initialCount = backend.onlineCount
         usb = false
         guide.paused = false
         guide.playing = true
@@ -24,7 +26,8 @@ OPanel {
                 required property int index
                 required property string modelData
                 objectName: index ? "usbTab" : "qrTab"
-                reason: index && !backend.hasPaired ? "Linux 版的 USB 连接需要先完成扫码配对" : ""
+                reason: index && backend.running && !backend.multiDevice && !backend.hasPaired
+                    ? "请更新连接服务后使用 USB 首次配对" : ""
                 text: modelData
                 height: 30
                 implicitWidth: implicitContentWidth
@@ -73,7 +76,8 @@ OPanel {
             y: 34; spacing: 12
             OText {
                 width: parent.width; wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter
-                text: backend.running ? "正在生成二维码…" : backend.status; color: Theme.muted
+                text: !backend.running ? backend.status : backend.networkName === "未连接网络"
+                    ? "未连接局域网，可使用 USB 连接" : "正在生成二维码…"; color: Theme.muted
             }
             OButton { anchors.horizontalCenter: parent.horizontalCenter; text: "重试"; onClicked: backend.restart() }
         }
@@ -122,27 +126,41 @@ OPanel {
     Column {
         visible: panel.usb
         anchors.centerIn: parent
-        spacing: 20
+        spacing: 12
         Image {
-            width: 352; height: 140; anchors.horizontalCenter: parent.horizontalCenter
+            width: 352; height: backend.usbChoices.length ? 98 : 124; anchors.horizontalCenter: parent.horizontalCenter
             source: officialAssets + "cable_img.svg"
             fillMode: Image.PreserveAspectFit
         }
         Column {
             anchors.horizontalCenter: parent.horizontalCenter
             spacing: 8
-            OText { text: "1. 使用 USB 线将手机/平板连接至电脑。" }
-            OText { text: "2. 在手机/平板上确认连接。" }
+            OText { text: "1. 使用 USB 数据线连接设备，开启 USB 调试并授权这台电脑。" }
+            OText { text: "2. 点击“发起连接”，在手机或平板上确认。" }
             OText {
                 text: "* USB 仅支持连接 ColorOS 16 / OxygenOS 16 / realme UI 7.0 及以上版本的手机/平板"
                 color: Theme.muted; font.pixelSize: 11; topPadding: 8
             }
         }
+        OText {
+            visible: text.length > 0
+            text: backend.connectionHint
+            width: 540; horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap; color: Theme.blue; font.pixelSize: 13
+        }
+        ComboBox {
+            id: usbChoice
+            objectName: "usbChoice"
+            visible: count > 0
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: 252
+            model: backend.usbChoices
+        }
         OButton {
             objectName: "usbConnect"
             anchors.horizontalCenter: parent.horizontalCenter; text: "发起连接"; primary: true
-            reason: backend.running ? "" : "请先启动连接服务"
-            onClicked: backend.connectUsb()
+            reason: !backend.running ? "请先启动连接服务" : backend.connecting ? "正在连接设备" : ""
+            onClicked: usbChoice.count ? backend.chooseUsb(usbChoice.currentIndex) : backend.connectUsb()
         }
     }
 }

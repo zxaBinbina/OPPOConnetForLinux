@@ -88,6 +88,7 @@ ApplicationWindow {
         showInfo("支持的设备", "在手机或平板的设置中搜索“与电脑互联”或“跨屏互联”。可用功能取决于设备型号、系统版本和权限。")
     }
     function zoom() { maximized ? showNormal() : showMaximized() }
+    FilePreview { id: filePreview }
     TrayWindow {
         id: tray
         onOpenMain: route => {
@@ -122,6 +123,7 @@ ApplicationWindow {
     }
     SearchPanel {
         id: searchPanel
+        onSubmitted: term => backend.searchPhone(term)
         onPreview: term => {
             if (!term.trim()) {
                 if (window.page === "search") window.section = fileLoader.searchReturn
@@ -213,7 +215,13 @@ ApplicationWindow {
             onSync: sync.open()
             onHelp: window.help()
             onSupport: window.support()
-            onDisconnectDevice: disconnectPanel.open()
+            onDeviceAction: (index, action, name) => {
+                if (backend.prepareDeviceAction(index, action)) {
+                    disconnectPanel.forget = action === "forget"
+                    disconnectPanel.name = name
+                    disconnectPanel.open()
+                }
+            }
         }
         Loader {
             id: fileLoader
@@ -273,10 +281,10 @@ ApplicationWindow {
         }
         DropArea {
             anchors.fill: parent
-            enabled: backend.fileReady && ["files", "search", "devices"].includes(window.page)
+            enabled: backend.fileReady && (window.page === "devices" || (window.page === "files" && backend.fileCategory !== 1001))
             onDropped: drop => {
                 if (drop.hasUrls) {
-                    backend.upload(drop.urls)
+                    backend.uploadTo(drop.urls, window.page === "files" ? fileLoader.item.importPath : "")
                     drop.acceptProposedAction()
                 }
             }
@@ -419,10 +427,13 @@ ApplicationWindow {
     Confirm {
         id: disconnectPanel
         objectName: "disconnectPanel"
-        title: "要断开连接吗？"
-        message: backend.expandActive ? "断开后将同时结束屏幕协同，今天内将不会自动连接" : "断开后，今天内将不会自动连接"
-        confirm: "断开连接"
-        onAccepted: backend.disconnect()
+        property bool forget: false
+        property string name: ""
+        title: forget ? "要删除设备吗？" : "要断开连接吗？"
+        message: forget ? "删除“" + name + "”在本机的配对记录。再次连接时需重新配对。"
+            : "断开“" + name + "”后，该设备今天不会再自动连接，传输和投屏也会停止。"
+        confirm: forget ? "删除设备" : "断开连接"
+        onAccepted: backend.confirmDeviceAction()
     }
     OPanel {
         id: information
@@ -447,11 +458,20 @@ ApplicationWindow {
     Timer { id: toastTimer; interval: 3600; onTriggered: window.toastMessage = "" }
     Connections {
         target: backend
+        function onPreviewReady(kind, name, url, text) { filePreview.display(kind, name, url, text) }
         function onToast(message) { window.toastMessage = message; toastTimer.restart() }
         function onNavigate(value) { window.section = value }
+        function onDeviceSwitched() {
+            filePreview.close()
+            searchPanel.close()
+            sync.close()
+            if (["files", "search", "mirror", "extend", "clipboard", "notifications"].includes(window.page))
+                window.section = "devices"
+        }
         function onConnectionChanged() {
-            if (backend.connected) connectPanel.close()
-            else if (window.wasConnected) {
+            if (backend.connected && (!window.wasConnected || backend.onlineCount > connectPanel.initialCount))
+                connectPanel.close()
+            if (!backend.connected && window.wasConnected) {
                 searchPanel.close()
                 sync.close()
                 disconnectPanel.close()

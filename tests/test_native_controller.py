@@ -83,6 +83,67 @@ class StartupReconnectTests(unittest.TestCase):
         path.write_text('{"devices":null}')
         self.assertFalse(self.controller._device_list(False, "")["hasPaired"])
 
+    def test_dual_phones_switch_and_confirm_by_identity_after_reordering(self):
+        c = self.controller
+        c.attach = True
+        a, b, d = "0A1122334455", "0B1122334455", "0C1122334455"
+        (self.paths.config / "paired_devices.json").write_text(json.dumps({"devices": {
+            key: {"device_name": label} for key, label in [(a, "平板"), (b, "手机"), (d, "旧手机")]}}))
+        self.enterContext(patch.object(NativePaths, "backend_available", return_value=True))
+        self.enterContext(patch.object(c, "refreshRemoteStatus"))
+        self.enterContext(patch.object(c, "_sync_account_state"))
+        def publish(first, second):
+            peers = [dict(device_id=i, file_ready=True, transfer_api=1) for i in (first, second)]
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(
+                dict(**peers[0], connected=True, multi_device=True, devices=peers)))
+            c.poll()
+
+        def expect(line):
+            with self.listener.accept()[0] as connection:
+                self.assertEqual(connection.recv(1024).decode().strip(), line)
+
+        publish(a, b)
+        self.assertEqual(c.onlineCount, 2)
+        self.assertEqual(c.devices[0], {"name": "平板", "connected": True})
+        self.assertTrue(c.peer_file_ready(b.casefold()))
+        self.assertTrue(c.prepareDeviceAction(1, "disconnect"))
+        c.connectDevice(1)
+        expect(f"peer {a.lower()} select {b}")
+        c.workspace.buffer = ("copy", [], a.lower())
+        publish(b, a)
+        self.assertIsNone(c.workspace.buffer)
+        self.assertEqual(c.deviceName, "手机")
+        c.confirmDeviceAction()
+        expect(f"peer {b} disconnect")
+        c.confirmDeviceAction()
+        self.assertFalse(c.prepareDeviceAction(1, "forget"))
+        self.assertTrue(c.prepareDeviceAction(2, "forget"))
+        c.confirmDeviceAction()
+        expect(f"forget {d}")
+        c.data["expandActive"] = True
+        c.connectDevice(1)
+        with self.assertRaises(TimeoutError):
+            self.listener.accept()
+
+    def test_first_time_usb_and_explicit_device_selection(self):
+        c = self.controller
+        c.data.update(multiDevice=True, hasPaired=False)
+        c.connectUsb()
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"connect usb\n")
+        path = self.paths.runtime / "oplus-connectd-connection.json"
+        path.write_text(json.dumps(dict(seq="1", status="usb_choose", usb=[
+            dict(serial="1234567890", model="Phone"), dict(serial="abcdefghij", model="Pad")])))
+        c._connection_result(True)
+        self.assertEqual(c.usbChoices, ["Phone · 7890", "Pad · ghij"])
+        c.chooseUsb(1)
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"connect usb abcdefghij\n")
+        path.write_text(json.dumps(dict(seq="2", status="usb_authorize")))
+        c._connection_result(True)
+        self.assertFalse(c.usbChoices)
+        self.assertIn("USB 调试", c.connectionHint)
+
     def test_device_change_and_disconnect_invalidate_files_and_edit_watches(self):
         controller = self.controller
         controller.attach = True

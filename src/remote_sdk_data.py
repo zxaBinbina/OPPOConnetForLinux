@@ -1,31 +1,20 @@
 """Small DataTrans status exchange used by the phone's desktop session."""
 import json
 import platform
-import subprocess
 from uuid import uuid4
 
 from remote_cloud import compact_json
+from remote_desktop_services import lock_result
 from remote_sdk_files import MAX_FILE_SIZE
 
 
-def _screen_locked():
-    try:
-        output = subprocess.run(
-            ["busctl", "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver",
-             "org.freedesktop.ScreenSaver", "GetActive"],
-            check=True, capture_output=True, timeout=.3,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return {b"b true": True, b"b false": False}.get(output)
-
-
-def desktop_status_reply(data, *, screen_locked=_screen_locked, allow_files=False, set_sound_mute=None):
+def desktop_status_reply(data, *, screen_locked=None, allow_files=False, set_sound_mute=None,
+                         request_prompt=None):
     if len(data) > 8192:
         return None
     try:
         request = json.loads(data)
-    except (UnicodeError, ValueError):
+    except (UnicodeError, ValueError, RecursionError):
         return None
     if not isinstance(request, dict):
         return None
@@ -59,13 +48,15 @@ def desktop_status_reply(data, *, screen_locked=_screen_locked, allow_files=Fals
     elif kind == "privacyMode":
         event, result_type = "3002", kind
         body = {"isOpen": "0"}
-    elif kind == "queryLockStatus":
+    elif kind in ("queryLockStatus", "quickLogin") and screen_locked is not None:
         locked = screen_locked()
-        if locked is None:
-            return None
-        event, result_type = "report", "queryLockStatusResult"
-        body = {"requestId": str(uuid4()), "result": "success", "code": 0, "msg": "",
-                "isLocked": locked, "isNoPasswordKnown": False, "errorCode": 0, "errorReason": ""}
+        request_id = request.get("messageId")
+        if not isinstance(request_id, str) or not 0 < len(request_id) <= 256:
+            request_id = str(uuid4())
+        if kind == "quickLogin" and locked is True and request_prompt:
+            request_prompt()
+        event, result_type = "report", kind + "Result"
+        body = lock_result(kind.lower(), request_id, locked)
     else:
         return None
     return compact_json({"dateTransEvent": event, "dateTransType": result_type, **response_fields,

@@ -76,3 +76,15 @@ pub fn epi_uuid() -> String {
     let value = device_id().repeat(3);
     format!("{}-{}-{}-{}-{}", &value[..8], &value[8..12], &value[12..16], &value[16..20], &value[20..32])
 }
+
+/// Publish a complete snapshot in one rename, including the first write.
+pub fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+    let tmp = path.with_extension(format!("{}.tmp", rand::random::<u64>()));
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = out.write_all(text.as_bytes()).and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+    result
+}

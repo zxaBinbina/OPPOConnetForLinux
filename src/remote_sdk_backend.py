@@ -1,6 +1,7 @@
 """Socket and session ownership for the Linux SDK receiver."""
 import errno
 import ipaddress
+import json
 import socket
 import time
 from collections import Counter
@@ -11,6 +12,8 @@ from remote_sdk_data import desktop_status_reply
 from remote_sdk_direct import SdkDirectPeers
 from remote_sdk_endpoints import parse_sdk_endpoints
 from remote_sdk_files import RemoteFileReceiver
+from remote_library import RemoteLibrary
+from remote_sender import RemoteSender
 from remote_sdk_protocol import ClientBootstrap, FORWARD_SERVER_HINT, PEER_CONNECT_REQUEST
 from remote_sdk_relay import SdkRelayPeer, relay_request
 from remote_sdk_routes import ForwardServerHint, IPv4Route, PeerConnectOffer
@@ -28,10 +31,18 @@ class SdkReceiverBackend:
         self.endpoints = ()
         self.events = Counter()
         self.file_receiver_factory = None
+        self.share_directory = ""
+        self.share_identity = None
+        self.owner = ""
+        self.library = None
+        self.file_only = False
+        self.services_factory = self.services = None
+        self.sender = RemoteSender(self.can_transfer, clock=clock)
         self.sound_sender_factory = None
         self.sound_sender = None
         if downloads is not None:
-            self.file_receiver_factory = lambda: RemoteFileReceiver(downloads, allowed=lambda: self.active)
+            self.file_receiver_factory = lambda: RemoteFileReceiver(
+                downloads, allowed=self.can_transfer, sender=self.sender, resume_owner=self.owner)
         if sound_capture_factory is not None:
             def new_sound_sender():
                 self.sound_sender = RemoteSoundSender(allowed=lambda: self.active, capture=sound_capture_factory())
@@ -46,10 +57,95 @@ class SdkReceiverBackend:
 
     @property
     def active(self):
+        if self.file_only:
+            return self.files_bound()
+        return self.desktop_active
+
+    @property
+    def desktop_active(self):
         return bool((self.direct and self.direct.active) or any(relay.active for relay in self.relays.values()))
 
+    def _hosts(self):
+        if self.direct is not None:
+            for peer in self.direct.peers.values():
+                if peer.desktop is not None and not peer.desktop.closed:
+                    yield peer.desktop
+        for relay in self.relays.values():
+            if not relay.closed:
+                for channel in relay.channels.values():
+                    if not channel.desktop.closed:
+                        yield channel.desktop
+
+    def _business(self, kind):
+        return next((host for host in self._hosts() if host.binding and not host.binding.revoked
+                     and host.binding.owner == self.owner
+                     and host.binding.session_type == kind and host.binding.connection == host.connection), None)
+
+    def _desktop_updates(self):
+        if not self.services_factory or not self.request_pending or self.file_only:
+            return
+        host = self._business(0)
+        if not host or not host.active:
+            if self.services:
+                self.services.close()
+                self.services = None
+            return
+        if not self.services:
+            self.services = self.services_factory()
+        host.desktop_services = self.services
+        self.services.set_control(host.controlling and host.screen_switch_deadline is None)
+        self.services.tick()
+        data = self._business(4)
+        if data and len(data.pending) < data.max_pending - 2:
+            report = self.services.changed_report()
+            if report:
+                data.send_data(report)
+
+    def files_bound(self):
+        return bool(self.request_pending and self._business(4) and self._business(7))
+
+    def can_transfer(self):
+        return self.files_bound() and (self.library is not None if self.file_only else self.desktop_active)
+
+    def browse(self, action, body):
+        if not self.library or not self.can_transfer():
+            return "403", []
+        return self.library.request(action, body)
+
+    def offer_files(self, paths):
+        if not self.can_transfer():
+            raise ValueError("请等待手机建立文件连接")
+        self.sender.events.append(self.sender.offer(paths))
+
+    def _drain_data(self):
+        if self.sender.events and self.can_transfer():
+            host = self._business(4)
+            if len(host.pending) < host.max_pending - 2:
+                host.send_data(self.sender.events.popleft())
+
     def _data_reply(self, data):
-        return desktop_status_reply(data, allow_files=self.file_receiver_factory is not None and self.active,
+        if len(data) <= 65536 and self.can_transfer():
+            try:
+                event = json.loads(data)
+            except (UnicodeError, ValueError, RecursionError):
+                return None
+            if isinstance(event, dict) and event.get("dateTransType") == "fileNeg":
+                body = event.get("dateTransMsgBody")
+                if not isinstance(body, dict):
+                    return None
+                if event.get("dateTransEvent") == "2002":
+                    self.sender.decision(body)
+                    return None
+                if event.get("dateTransEvent") == "5001" and self.library:
+                    try:
+                        return self.sender.offer(body.get("download_file_paths"), library=self.library)
+                    except (OSError, ValueError):
+                        self.events["file_request_denied"] += 1
+                        return None
+        services = self.services if self.desktop_active and not self.file_only else None
+        return desktop_status_reply(data, allow_files=self.can_transfer(),
+                                    screen_locked=services.status if services else None,
+                                    request_prompt=services.request_prompt if services else None,
                                     set_sound_mute=self._set_sound_mute)
 
     def _set_sound_mute(self, mute):
@@ -106,11 +202,20 @@ class SdkReceiverBackend:
             raise
 
     def start(self, registration, command, event):
-        if not self.ready or event not in (1, 5):
+        if not self.ready or event not in (1, 2, 5):
             raise ProtocolGap("desktop SDK session unavailable")
         owner = str(command["body"]["currentDevice"]["deviceId"])
-        types = (0, 4) if event == 5 else (0,)
-        if event == 5 and self.file_receiver_factory is not None:
+        self.owner = owner
+        if self.share_directory and event in (2, 5):
+            try:
+                self.library = RemoteLibrary(self.share_directory, identity=self.share_identity)
+            except (ValueError, OSError):
+                self.events["shared_directory_unavailable"] += 1
+        self.file_only = event == 2
+        if self.file_only and (not self.library or self.file_receiver_factory is None):
+            raise ProtocolGap("file sharing is disabled")
+        types = (4,) if self.file_only else (0, 4) if event == 5 else (0,)
+        if event in (2, 5) and self.file_receiver_factory is not None:
             types += (7,)
         if event == 5 and self.sound_sender_factory is not None:
             types += (13,)
@@ -226,6 +331,10 @@ class SdkReceiverBackend:
             self.control.tick(now)
         self.direct.tick(now)
         self._pump_relays()
+        self._desktop_updates()
+        if self.sender.busy and not self.can_transfer():
+            self.sender.close()
+        self._drain_data()
         if self.sound_sender is not None:
             if self.sound_sender.running != sound_running:
                 self.events["sound_started" if self.sound_sender.running else "sound_stopped"] += 1
@@ -238,6 +347,15 @@ class SdkReceiverBackend:
 
     def stop(self):
         self.request_pending = False
+        if self.services:
+            self.services.close()
+            self.services = None
+        self.owner = ""
+        self.file_only = False
+        self.sender.close()
+        if self.library:
+            self.library.close()
+            self.library = None
         try:
             if self.control is not None:
                 self.control.client.stop_businesses()

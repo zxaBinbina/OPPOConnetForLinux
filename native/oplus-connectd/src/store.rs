@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PairedDevice {
     pub device_id: String,
     pub device_name: String,
@@ -24,6 +24,9 @@ fn is_lan_ip(ip: &str) -> bool {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PairedDeviceStore {
     pub devices: HashMap<String, PairedDevice>,
+    // A negotiated secret becomes a pairing only after the phone completes OAF.
+    #[serde(skip)]
+    pending: HashMap<String, (std::time::Instant, PairedDevice)>,
 }
 
 impl PairedDeviceStore {
@@ -45,12 +48,51 @@ impl PairedDeviceStore {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, json)?;
+        crate::paths::write_private(&path, &json)?;
         Ok(())
     }
 
-    pub fn upsert(&mut self, mut dev: PairedDevice) -> Result<()> {
+    pub fn stage(&mut self, dev: PairedDevice) {
+        self.pending
+            .retain(|_, (expires, _)| *expires > std::time::Instant::now());
+        self.pending.insert(
+            dev.device_id.clone(),
+            (
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+                dev,
+            ),
+        );
+    }
+
+    pub fn confirm(&mut self, id: &str) -> Result<()> {
+        if let Some((expires, dev)) = self.pending.remove(id) {
+            if expires > std::time::Instant::now() {
+                return self.upsert(dev);
+            }
+        }
+        anyhow::ensure!(self.devices.contains_key(id), "unknown pairing");
+        Ok(())
+    }
+
+    pub fn forget(&mut self, id: &str) -> Result<()> {
+        self.pending.remove(id);
+        if let Some(device) = self.devices.remove(id) {
+            if let Err(error) = self.save() {
+                self.devices.insert(id.to_string(), device);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn upsert(&mut self, mut dev: PairedDevice) -> Result<()> {
         if let Some(existing) = self.devices.get(&dev.device_id) {
+            if dev.device_name.is_empty() {
+                dev.device_name = existing.device_name.clone();
+            }
+            if dev.model_id.is_empty() {
+                dev.model_id = existing.model_id.clone();
+            }
             if dev.account_digest.is_empty() {
                 dev.account_digest = existing.account_digest.clone();
             }
@@ -61,11 +103,24 @@ impl PairedDeviceStore {
         if is_lan_ip(&dev.last_ip) {
             dev.last_lan_ip = dev.last_ip.clone();
         }
-        self.devices.insert(dev.device_id.clone(), dev);
-        self.save()
+        let id = dev.device_id.clone();
+        let old = self.devices.insert(id.clone(), dev);
+        if let Err(error) = self.save() {
+            self.devices.remove(&id);
+            if let Some(old) = old {
+                self.devices.insert(id, old);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
-    pub fn update_lan_hint(&mut self, device_id: &str, ip: &str, account_digest: &str) -> Result<()> {
+    pub fn update_lan_hint(
+        &mut self,
+        device_id: &str,
+        ip: &str,
+        account_digest: &str,
+    ) -> Result<()> {
         let upper = device_id.to_uppercase();
         if let Some(dev) = self.devices.get_mut(&upper) {
             let mut changed = false;
@@ -90,8 +145,11 @@ impl PairedDeviceStore {
 
     pub fn find_ksc_by_device_id(&self, device_id_hex: &str) -> Option<Vec<u8>> {
         let upper = device_id_hex.to_uppercase();
-        self.devices
+        self.pending
             .get(&upper)
+            .filter(|(expires, _)| *expires > std::time::Instant::now())
+            .map(|(_, dev)| dev)
+            .or_else(|| self.devices.get(&upper))
             .or_else(|| self.devices.get(device_id_hex))
             .and_then(|d| hex::decode(&d.ksc_hex).ok())
     }

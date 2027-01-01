@@ -7,18 +7,26 @@ from collections import Counter
 import argparse
 import json
 import queue
+import secrets
 import sys
 import threading
 import time
 
+# Use the project dependencies even on systems that already provide only a
+# subset of them (e.g. cryptography but no websockets.sync or Pillow).
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "work/remote-python"))
+
 from native_backend import NativePaths, detect_interfaces
 from oppo_account import AccountSessionStore
 from remote_capture import NativeDesktopCapture
-from remote_cloud import CloudConfig, RemoteCloudClient, compact_json, decode_forward, private_json
+from remote_cloud import CloudConfig, RemoteCloudClient, compact_json, decode_forward, private_json, response_message
 from remote_control import RemoteSettingsStore
+from remote_clipboard import LinuxClipboard
+from remote_desktop_services import DesktopServices, lock_action
 from remote_protocol import ProtocolError
 from remote_sdk_backend import SdkReceiverBackend
 from remote_sdk_sound import MonitorAudio
+from remote_library import BROWSE_COMMANDS, BrowseQueue
 from remote_session import ReceiverSession, START_COMMANDS, STOP_COMMANDS
 from websockets.sync.client import connect
 
@@ -40,12 +48,27 @@ class Worker:
         self.stage = "idle"
         self.last_failure = ""
         self.cloud_events = Counter()
+        self.session = ""
+        self.last_transfer = {}
+        self.last_progress = 0.0
+        self.browsing = BrowseQueue()
+
+    def enqueue_browse(self, message_id, action, body):
+        return self.browsing.submit(self.session, self.sdk.library, message_id, action, body)
+
+    def browse_replies(self):
+        library = self.sdk.library if self.receiver.active and self.sdk.can_transfer() else None
+        for message_id, code, result in self.browsing.ready(self.session, library):
+            yield response_message(message_id, self.receiver.remote_id, code=code,
+                                   message="success" if code == "200" else "File request unavailable", body=result)
 
     def publish(self, status, message="", *, busy=False):
         state = {"event": "state", "status": status, "message": message,
                  "busy": busy, "ready": (status not in ("disabled", "error", "login_required")
                                           and self.receiver.ready and self.receiver.enabled),
                  "active": self.sdk.active, "peer_name": self.receiver.peer_name,
+                 "files_ready": self.sdk.active and self.sdk.can_transfer(), "file_only": self.sdk.file_only,
+                 "session": self.session if self.sdk.active else "", "transfer": self.sdk.sender.status(),
                  "device_code": self.registration.get("device_code", ""),
                  "history": self.receiver.history(),
                  "connection_stage": self.stage, "last_connection_failure": self.last_failure,
@@ -56,11 +79,13 @@ class Worker:
     def stdin_reader(self):
         for line in sys.stdin:
             try:
-                if len(line) > 4096:
+                if len(line) > 65536:
                     continue
                 request = json.loads(line)
                 if request.get("action") in ("reload", "shutdown", "disconnect", "clear_history"):
                     self.actions.put(request["action"], timeout=1)
+                elif request.get("action") in ("send_files", "cancel_send"):
+                    self.actions.put(request, timeout=1)
             except (ValueError, AttributeError, queue.Full):
                 continue
         try:
@@ -73,6 +98,18 @@ class Worker:
             action = self.actions.get_nowait()
         except queue.Empty:
             return ""
+        if isinstance(action, dict):
+            if not self.sdk.active or not self.session or self.session != action.get("session"):
+                print(compact_json({"event": "message", "message": "远控会话已更换，请重新选择文件"}), flush=True)
+                return ""
+            if action.get("action") == "cancel_send":
+                self.sdk.sender.cancel()
+            else:
+                try:
+                    self.sdk.offer_files(action.get("files"))
+                except (ValueError, OSError):
+                    print(compact_json({"event": "message", "message": "无法发送，请检查文件、大小和连接状态"}), flush=True)
+            return "file"
         if action == "shutdown":
             self.shutdown = True
         if action in ("shutdown", "reload", "disconnect"):
@@ -89,6 +126,11 @@ class Worker:
 
     def prepare(self):
         settings = self.settings_store.load()
+        self.sdk.share_directory = settings["share_directory"]
+        self.sdk.share_identity = settings["share_identity"]
+        self.sdk.services_factory = lambda: DesktopServices(
+            clipboard=LinuxClipboard(self.paths.runtime) if settings["clipboard"] else None,
+            unlock_prompt=settings["unlock_prompt"], lock_after_end=settings["lock_after_end"])
         self.receiver.enabled = settings["enabled"]
         if not self.receiver.enabled:
             return None
@@ -165,7 +207,16 @@ class Worker:
                     action = "ended"
                 if not self.sdk.ready and not self.sdk.active:
                     return
-                if action or was_active != self.sdk.active or events_before != self.sdk.events.total():
+                if was_active != self.sdk.active:
+                    self.session = secrets.token_hex(16) if self.sdk.active else ""
+                for reply in self.browse_replies():
+                    encrypted, _ = client.crypto.envelope(reply, key=key, include_realkey=True)
+                    connection.send(compact_json(encrypted))
+                transfer = self.sdk.sender.status()
+                progress = transfer != self.last_transfer and time.monotonic() - self.last_progress >= .25
+                if action or progress or was_active != self.sdk.active or events_before != self.sdk.events.total():
+                    self.last_progress = time.monotonic()
+                    self.last_transfer = transfer
                     self.publish("active" if self.sdk.active else "connecting" if self.sdk.request_pending else "ready")
                 was_active = self.sdk.active
                 now = time.monotonic()
@@ -189,14 +240,17 @@ class Worker:
                     kind, message_id, command = decode_forward(raw, key)
                     if kind not in ("FORWARD_DATA", "NOTIFY_DATA"):
                         continue
-                    if str(command.get("command")) in START_COMMANDS and (
-                            kind != "FORWARD_DATA"):
+                    if (kind != "FORWARD_DATA" and (lock_action(command)
+                            or str(command.get("command")) in START_COMMANDS
+                            or str(command.get("command")) in BROWSE_COMMANDS)):
                         continue
                     if str(command.get("command")) in START_COMMANDS:
                         self.cloud_events["desktop_command"] += 1
                     elif str(command.get("command")) in STOP_COMMANDS:
                         self.cloud_events["desktop_stop_command"] += 1
-                    reply = self.receiver.command(command, message_id)
+                    reply = self.receiver.command(command, message_id, enqueue_browse=self.enqueue_browse)
+                    if reply is None:
+                        continue
                     if str(command.get("command")) in START_COMMANDS:
                         self.cloud_events["desktop_reply_" + reply["clientCode"]] += 1
                     encrypted, _ = client.crypto.envelope(reply, key=key, include_realkey=True)
@@ -234,6 +288,8 @@ class Worker:
                     attempt += 1
                 finally:
                     self.connection = None
+                    self.session = ""
+                    list(self.browsing.ready("", None))
                     try:
                         self.receiver.stop(record=self.sdk.active)
                     finally:
@@ -249,6 +305,7 @@ class Worker:
                         break
                     time.sleep(.1)
         finally:
+            self.browsing.close()
             try:
                 self.receiver.stop(record=self.sdk.active)
             finally:

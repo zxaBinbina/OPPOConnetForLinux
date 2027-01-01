@@ -1,7 +1,9 @@
 """Drive the actual desktop QML offscreen, using temporary settings and synthetic devices."""
 from pathlib import Path
+import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,12 +18,13 @@ class NativeUiTests(unittest.TestCase):
         # Other controller tests create a QCoreApplication. Qt requires a fresh
         # process for QApplication and the software scene graph.
         result = subprocess.run([sys.executable, __file__, "--qt"], cwd=ROOT,
-                                capture_output=True, text=True, timeout=45)
+                                capture_output=True, text=True, timeout=75)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__" and "--qt" in sys.argv:
-    os.environ.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software", QT_SCALE_FACTOR="1")
+    os.environ.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software", QT_SCALE_FACTOR="1",
+                      PULSE_SERVER="unix:/dev/null", PIPEWIRE_REMOTE="oppo-invalid-test-remote")
     sys.path.insert(0, str(ROOT / "src"))
     from PySide6.QtCore import QRect, Qt, QUrl
     from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
@@ -85,6 +88,14 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             QTest.mouseClick(self.win, button, modifiers, self.center(name))
             QTest.qWait(wait)
 
+        def screenshot(self, name):
+            folder = os.environ.get("OPPO_TEST_SCREENSHOTS")
+            if folder:
+                QTest.qWait(160)
+                path = Path(folder) / (name + ".png")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self.assertTrue(self.win.grabWindow().save(str(path)))
+
         def escape(self):
             QTest.keyClick(self.win, Qt.Key_Escape)
             QTest.qWait(60)
@@ -105,7 +116,7 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("nav-assistant")
             self.assertEqual(self.win.property("section"), "devices")
             self.click("welcomeManual", wait=200)
-            self.assertFalse(self.item("usbTab").isEnabled())
+            self.assertTrue(self.item("usbTab").isEnabled())
             self.escape()
             # Compile WebEngine components without opening a network session.
             for source in ("AccountLoginPane.qml", "NotesPane.qml"):
@@ -145,6 +156,52 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("card-sync", wait=200)
             self.click("sync-notifications")
             self.assertEqual(self.win.property("section"), "notifications")
+
+        def test_remote_privacy_settings_off_and_inactive_during_session(self):
+            self.win.resize(880, 620)
+            self.click("settings", wait=200)
+            self.click("settings-remote")
+            self.screenshot("settings")
+            self.assertFalse(self.item("remoteClipboardSwitch").property("checked"))
+            self.assertFalse(self.item("remoteUnlockPromptSwitch").property("checked"))
+            with patch.object(self.ctrl._remote_bridge, "configure") as configure:
+                self.click("remoteClipboardSwitch")
+                configure.assert_called_once_with(clipboard=True)
+                self.click("remoteUnlockPromptSwitch")
+                configure.assert_called_with(unlock_prompt=True)
+            self.ctrl.update(self.ctrl.remoteChanged, remoteActive=True)
+            QTest.qWait(30)
+            for name in ("remoteClipboardSwitch", "remoteUnlockPromptSwitch", "chooseRemoteShare"):
+                self.assertFalse(self.item(name).isEnabled())
+
+        def test_remote_file_session_progress_cancel_and_reconnect(self):
+            self.win.resize(880, 620)
+            self.ctrl.update(self.ctrl.connectionChanged, computerName="测试电脑")
+            self.click("nav-remote", wait=200)
+            bridge = self.ctrl._remote_bridge
+            bridge.state.update(status="active", ready=True, active=True, peer_name="模拟手机",
+                                session="one", files_ready=True, file_only=True, message="", device_code="",
+                                transfer={"state": "sending", "busy": True, "size": 4096, "bytes": 1024})
+            self.ctrl._sync_remote_state()
+            QTest.qWait(100)
+            self.assertEqual(self.item("remoteSend").property("text"), "取消发送")
+            self.assertIn("发送中", self.ctrl.remoteTransfer)
+            self.screenshot("remote-files")
+            local = self.paths.runtime / "模拟文件.txt"
+            local.write_text("test")
+            url = QUrl.fromLocalFile(str(local))
+            with patch.object(bridge, "send", return_value=True) as send:
+                self.click("remoteSend")
+                send.assert_called_once_with("cancel_send", session="one")
+                bridge.state["transfer"] = {}
+                self.ctrl._sync_remote_state()
+                self.ctrl.prepareRemoteSend()
+                bridge.state["session"] = "two"
+                self.ctrl.sendRemoteFiles([url])
+                self.assertEqual(send.call_count, 1)
+                self.ctrl.prepareRemoteSend()
+                self.ctrl.sendRemoteFiles([url])
+                send.assert_called_with("send_files", files=[str(local)], session="two")
 
         def test_device_shortcuts_navigation_and_disconnect(self):
             self.win.resize(880, 620)
@@ -203,13 +260,121 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertTrue(main.isVisible())
             self.assertEqual(main.property("section"), "files")
 
+        def test_add_second_phone_select_and_remove(self):
+            self.win.resize(880, 620)
+            self.ctrl._targets = ["AA", "BB"]
+            self.ctrl._active_device = "aa"
+            self.ctrl.update(self.ctrl.connectionChanged, connected=True, multiDevice=True, onlineCount=2,
+                             running=True, hasPaired=True, transport="usb", deviceName="测试手机",
+                             devices=[{"name": "测试手机", "connected": True}, {"name": "平板", "connected": True}])
+            QTest.qWait(300)
+            self.screenshot("devices")
+            self.click("useDevice-1")
+            self.command.assert_called_once_with("select BB")
+            self.click("addDevice", wait=200)
+            self.ctrl.update(self.ctrl.connectionChanged, usbChoices=["平板 · 0123"])
+            self.ctrl._usb_serials = ["mock0123"]
+            self.click("usbTab")
+            self.screenshot("usb")
+            self.click("usbConnect")
+            self.command.assert_called_with("connect usb mock0123")
+            self.escape()
+            self.click("disconnect-1", wait=200)
+            self.click("confirmAction")
+            self.command.assert_called_with("peer BB disconnect")
+            self.ctrl.update(self.ctrl.connectionChanged, onlineCount=1, devices=[
+                {"name": "测试手机", "connected": True}, {"name": "平板", "connected": False}])
+            QTest.qWait(180)
+            self.click("moreDevice-1")
+            self.click("menu-delete", wait=170)
+            self.click("confirmAction")
+            self.command.assert_called_with("forget BB")
+
+        def test_file_dialog_preview_and_task_controls(self):
+            from PySide6.QtGui import QImage
+            self.device()
+            self.ctrl._active_device = "aa"
+            (self.paths.runtime / "oplus-connectd-state.json").write_text('{"connected":true,"device_id":"AA"}')
+            self.click("card-files")
+            self.click("category-0")
+            self.ctrl.update(self.ctrl.filesChanged, files=[dict(name="草稿.txt", is_dir=False, typeLabel="txt",
+                path="/storage/emulated/0/草稿.txt", sizeLabel="23 B", bucket="", modified="")])
+            QTest.qWait(120)
+            with patch.object(self.ctrl, "write_file_request", return_value=True) as write:
+                self.click("entry-0", button=Qt.RightButton)
+                self.click("menu-delete", wait=165)
+                self.escape()
+                write.assert_not_called()
+                self.click("clearSelection")
+                self.click("newFolder", wait=170)
+                self.item("operationInput").setProperty("text", "测试目录")
+                self.click("applyFileAction")
+                self.assertEqual(write.call_args.args[0]["body"]["targetFileInfo"], {"displayName": "测试目录"})
+                self.ctrl.workspace.reset()
+                self.ctrl.update(self.ctrl.filesChanged, loading=False)
+            self.ctrl.previewReady.emit("text", "草稿.txt", "", "<b>示例</b>")
+            QTest.qWait(170)
+            self.assertEqual(self.item("previewText").property("text"), "<b>示例</b>")
+            self.escape()
+            image = QImage(40, 20, QImage.Format_ARGB32)
+            image.fill(Qt.red)
+            path = self.paths.runtime / "photo.png"
+            self.assertTrue(image.save(str(path)))
+            self.ctrl.previewReady.emit("image", path.name, QUrl.fromLocalFile(str(path)).toString(), "")
+            QTest.qWait(260)
+            self.assertEqual(self.item("previewImage").property("source").toLocalFile(), str(path))
+            self.assertGreater(self.item("previewImage").property("paintedWidth"), 0)
+            self.click("rotatePreview")
+            pic, box = self.item("previewImage"), self.item("previewViewport")
+            self.assertEqual(pic.rotation(), 90)
+            self.assertAlmostEqual(pic.width(), box.height())
+            self.item("zoomPreview").setProperty("value", 2)
+            self.assertAlmostEqual(pic.height(), box.width() * 2)
+            self.escape()
+            self.ctrl.thumbnails.enabled = True
+            self.ctrl.update(self.ctrl.filesChanged, files=[dict(name="photo.png", is_dir=False, typeLabel="PNG",
+                path="/storage/emulated/0/DCIM/photo.png", sizeLabel="88 B", bucket="", modified="")])
+            QTest.qWait(140)
+            [session] = self.ctrl.thumbnails.pending
+            self.ctrl.thumbnails.handle(session, dict(deviceId="AA", api="linux.thumbnail",
+                                                      image=base64.b64encode(path.read_bytes()).decode()))
+            QTest.qWait(150)
+            self.assertEqual(self.item("file-icon-0").property("source").scheme(), "data")
+            self.assertGreater(self.item("file-icon-0").property("paintedWidth"), 0)
+            self.ctrl._tracked = True
+            self.ctrl._ready_peers.add("aa")
+            self.ctrl.transfer_queue.add("导入", [path])
+            QTest.qWait(80)
+            self.click("showTransfers", wait=180)
+            self.screenshot("transfers")
+            self.click("transferButton-0")
+            self.assertTrue(self.command.call_args.args[0].startswith("cancel_transfer "))
+            self.escape()
+
+        @unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg to generate silent local media")
+        def test_local_media_preview(self):
+            for kind, filename, stream in [("video", "sample.mp4", "color=c=navy:s=160x120:r=10"),
+                                            ("audio", "silent.wav", "anullsrc=cl=mono:r=16000")]:
+                path = self.paths.runtime / filename
+                subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", stream, "-t", "2", str(path)],
+                               check=True, timeout=8)
+                self.ctrl.previewReady.emit(kind, path.name, QUrl.fromLocalFile(str(path)).toString(), "")
+                QTest.qWait(400)
+                self.assertGreater(self.item("mediaPreview").property("duration"), 1000)
+                self.assertEqual(self.item("mediaPreview").property("hasVideo"), kind == "video")
+                self.click("mediaMute")
+                self.assertEqual(self.item("mediaMute").property("text"), "取消静音")
+                self.escape()
+                QTest.qWait(200)
+
         def test_file_categories_selection_menus_and_search(self):
+            self.win.resize(880, 620)
             self.device()
             self.click("card-files")
             self.assertEqual(self.ctrl.fileCategory, 2048)
             self.click("category-0")
             self.assertEqual(self.ctrl.fileCategory, 0)
-            self.assertFalse(self.item("category-1001").isEnabled())
+            self.assertTrue(self.item("category-1001").isEnabled())
             paths = ["/Documents", "/a b.txt", "/c.pdf"]
             self.ctrl.update(self.ctrl.filesChanged, files=[
                 dict(name=Path(p).name, path=p, is_dir=i == 0, typeLabel=Path(p).suffix[1:] or "文件夹",
@@ -217,12 +382,13 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             QTest.qWait(80)
             self.click("entry-1")
             self.click("entry-2", Qt.ControlModifier)
+            self.screenshot("files")
             self.click("download")
             self.command.assert_called_once_with(file_command("get", paths[1:]))
             self.click("clearSelection")
             self.click("switchView")
             self.click("entry-2", button=Qt.RightButton)
-            self.assertFalse(self.item("menu-delete").isEnabled())
+            self.assertTrue(self.item("menu-delete").isEnabled())
             self.click("menu-download")
             self.command.assert_called_with(file_command("get", paths[2:]))
             self.click("openSearch")
@@ -254,7 +420,7 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("crumb-1")
             self.assertEqual(self.ctrl.remotePath, "/storage/emulated/0/DCIM")
             self.click("category--2")
-            self.assertFalse(self.item("category-2050").isEnabled())
+            self.assertTrue(self.item("category-2050").isEnabled())
 
     unittest.main(argv=[sys.argv[0], "DesktopScenarios"], verbosity=2)
 elif __name__ == "__main__":

@@ -22,41 +22,58 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::{info, warn};
 
 use crate::oshare::OShareInitInfo;
+use crate::transfers::{Book, CountedWriter, Ticket};
+
+#[path = "folder_stream.rs"]
+mod folder_stream;
 
 const IO_BUF_SIZE: usize = 256 * 1024;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 
 #[derive(Debug)]
-struct OShareCertVerifier;
+struct OShareCertVerifier(CertificateDer<'static>);
 
 impl ServerCertVerifier for OShareCertVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        // ColorOS issues a direct local leaf without a public DNS name.
+        // The authenticated OAF channel supplies a separate CA for this phone.
+        use rustls::{CertificateError, Error::InvalidCertificate};
+        use x509_parser::prelude::*;
+        let invalid = |_| InvalidCertificate(CertificateError::BadEncoding);
+        let (_, ca) = X509Certificate::from_der(self.0.as_ref()).map_err(invalid)?;
+        let (rest, leaf) = X509Certificate::from_der(end_entity.as_ref()).map_err(invalid)?;
+        let time = ASN1Time::from_timestamp(now.as_secs() as i64)
+            .map_err(|_| InvalidCertificate(CertificateError::BadEncoding))?;
+        if !rest.is_empty() || leaf.issuer() != ca.subject() {
+            return Err(InvalidCertificate(CertificateError::UnknownIssuer));
+        }
+        if !leaf.validity().is_valid_at(time) || !ca.validity().is_valid_at(time) {
+            return Err(InvalidCertificate(CertificateError::Expired));
+        }
+        leaf.verify_signature(Some(ca.public_key()))
+            .map_err(|_| InvalidCertificate(CertificateError::BadSignature))?;
         Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        &self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms)
     }
 
     fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        &self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -66,10 +83,7 @@ impl ServerCertVerifier for OShareCertVerifier {
     }
 }
 
-/// Build a `rustls::ClientConfig` configured for OShare mTLS (`client.pem` + `client.key`).
-/// ColorOS 17's local OShare CA cert lacks X.509 v3 `BasicConstraints: CA:TRUE` / SAN extensions,
-/// so we use a custom verifier while still presenting our mTLS client cert/key, matching macOS
-/// `OshareLib`'s `CertificateVerification.none` over the UKEY2/KSC-authenticated LAN link.
+/// Build a per-peer TLS configuration using the CA and client identity received over OAF.
 pub fn build_mtls_config(info_obj: &OShareInitInfo) -> Result<Arc<ClientConfig>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -81,9 +95,11 @@ pub fn build_mtls_config(info_obj: &OShareInitInfo) -> Result<Arc<ClientConfig>>
     let client_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)?
         .ok_or_else(|| anyhow!("No private key found in clientPriKey PEM"))?;
 
+    let ca = rustls_pemfile::certs(&mut BufReader::new(info_obj.ca_cert.as_bytes()))
+        .next().transpose()?.ok_or_else(|| anyhow!("Missing OShare CA certificate"))?;
     let config = ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(OShareCertVerifier))
+        .with_custom_certificate_verifier(Arc::new(OShareCertVerifier(ca)))
         .with_client_auth_cert(client_certs, client_key)?;
 
     Ok(Arc::new(config))
@@ -119,11 +135,14 @@ pub struct UploadFileItem {
     pub target_path: Option<String>,
     pub op_file_path: Option<String>,
     pub upt_stamp: Option<u64>,
+    stamp: folder_stream::Stamp,
+    folder: Option<Arc<folder_stream::Folder>>,
 }
 
 /// Outbound PC -> Phone file task (single or batch) stored by `OShareUploadServer`.
 #[derive(Debug, Clone)]
 pub struct UploadTask {
+    pub ticket: Option<Ticket>,
     pub task_id: String,
     pub sender_name: String,
     pub files: Vec<UploadFileItem>,
@@ -155,7 +174,14 @@ impl UploadTask {
                 .clone()
                 .unwrap_or_else(|| format!("{dest_dir}/{}", first.file_name))
         } else {
-            dest_dir.to_string()
+            let mut common = first.target_path.as_deref().and_then(|v| std::path::Path::new(v).parent());
+            for entry in &self.files {
+                while let (Some(parent), Some(path)) = (common, &entry.target_path) {
+                    if std::path::Path::new(path).starts_with(parent) { break; }
+                    common = parent.parent();
+                }
+            }
+            common.and_then(|dir| dir.to_str()).unwrap_or(dest_dir).to_owned()
         };
         let file_entries: Vec<serde_json::Value> = self
             .files
@@ -173,7 +199,7 @@ impl UploadTask {
                     "filePath": f.local_path.to_string_lossy(),
                     "targetPath": target,
                     "createTime": now_ms,
-                    "isFolder": false
+                    "isFolder": f.folder.is_some()
                 });
                 if let Some(ref op_path) = f.op_file_path {
                     entry["opFilePath"] = serde_json::json!(op_path);
@@ -201,37 +227,63 @@ impl UploadTask {
 }
 
 /// Handle to our local PC -> Phone OShare mTLS WebSocket + HTTPS server.
-#[derive(Clone)]
 pub struct OShareUploadServer {
+    listener: JoinHandle<()>,
+    cancel_tx: mpsc::UnboundedSender<String>,
     pub port: u16,
+    folder_stream: bool,
     tasks: Arc<Mutex<HashMap<String, UploadTask>>>,
     pending_ws_tx: mpsc::UnboundedSender<UploadTask>,
 }
 
+impl Drop for OShareUploadServer {
+    fn drop(&mut self) {
+        // Dropping the listener's JoinSet also closes every outstanding HTTP
+        // and WebSocket connection when this peer's OAF session ends.
+        self.listener.abort();
+    }
+}
+
 impl OShareUploadServer {
-    pub async fn start(info_obj: &OShareInitInfo) -> Result<Self> {
+    pub async fn cancel(&self, task_id: &str) {
+        if self.tasks.lock().await.remove(task_id).is_some() {
+            let _ = self.cancel_tx.send(task_id.to_owned());
+        }
+    }
+
+    pub async fn start(info_obj: &OShareInitInfo, peer_ip: std::net::IpAddr) -> Result<Self> {
         let server_cfg = build_mtls_server_config(info_obj)?;
         let acceptor = TlsAcceptor::from(server_cfg);
-        let listener = TcpListener::bind(("0.0.0.0", 0)).await?;
+        let bind = if peer_ip.is_loopback() { "127.0.0.1" } else { "0.0.0.0" };
+        let listener = TcpListener::bind((bind, 0)).await?;
         let port = listener.local_addr()?.port();
         let tasks: Arc<Mutex<HashMap<String, UploadTask>>> = Arc::new(Mutex::new(HashMap::new()));
         let (pending_ws_tx, pending_ws_rx) = mpsc::unbounded_channel::<UploadTask>();
         let shared_pending = Arc::new(Mutex::new(pending_ws_rx));
 
-        info!("OShare Upload mTLS server listening on 0.0.0.0:{port}");
+        info!("OShare Upload TLS server listening on {bind}:{port}");
 
         let tasks_bg = tasks.clone();
-        tokio::spawn(async move {
+        let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+        let cancel_rx = Arc::new(Mutex::new(cancel_rx));
+        let listener = tokio::spawn(async move {
+            let mut children = tokio::task::JoinSet::new();
             loop {
-                match listener.accept().await {
+                let accepted = tokio::select! {
+                    _ = children.join_next(), if !children.is_empty() => continue,
+                    accepted = listener.accept() => accepted,
+                };
+                match accepted {
                     Ok((tcp, peer)) => {
+                        if peer.ip() != peer_ip || children.len() >= 32 { continue; }
                         let _ = tcp.set_nodelay(true);
                         let acc = acceptor.clone();
                         let tasks_c = tasks_bg.clone();
                         let pending_c = shared_pending.clone();
-                        tokio::spawn(async move {
+                        let cancels = cancel_rx.clone();
+                        children.spawn(async move {
                             if let Err(e) =
-                                handle_upload_server_conn(acc, tcp, peer, tasks_c, pending_c).await
+                                handle_upload_server_conn(acc, tcp, peer, tasks_c, pending_c, cancels).await
                             {
                                 warn!("OShare Upload server conn from {peer} ended: {e}");
                             }
@@ -247,66 +299,27 @@ impl OShareUploadServer {
 
         Ok(Self {
             port,
+            folder_stream: info_obj.file_mgr_version >= 2000,
             tasks,
+            listener,
+            cancel_tx,
             pending_ws_tx,
         })
     }
 
-    pub async fn queue_files(&self, local_paths: Vec<PathBuf>, sender_name: &str) -> Result<UploadTask> {
-        if local_paths.is_empty() {
-            bail!("No files provided");
-        }
-        // Expand directories recursively into regular files (Linux right-click/folder send).
-        let mut expanded: Vec<PathBuf> = Vec::new();
-        for p in &local_paths {
-            let meta = fs::metadata(p)?;
-            if meta.is_file() {
-                expanded.push(p.clone());
-            } else if meta.is_dir() {
-                collect_dir_files(p, &mut expanded);
-            } else {
-                bail!("Not a regular file: {:?}", p);
-            }
-        }
-        if expanded.is_empty() {
-            bail!("No regular files found in {:?}", local_paths);
-        }
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(1);
-        let mut files = Vec::with_capacity(expanded.len());
-        for (idx, local_path) in expanded.into_iter().enumerate() {
-            let meta = fs::metadata(&local_path)?;
-            if !meta.is_file() {
-                continue;
-            }
-            let file_name = local_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| anyhow!("Invalid filename"))?
-                .to_string();
-            files.push(UploadFileItem {
-                file_id: format!("{}", now_ns.wrapping_add(idx as u64 + 1)),
-                mime_type: guess_mime(&file_name).to_string(),
-                file_name,
-                local_path,
-                size: meta.len(),
-                target_path: None,
-                op_file_path: None,
-                upt_stamp: None,
-            });
-        }
-        let task = UploadTask {
-            task_id: format!("{}", now_ns),
-            sender_name: sender_name.to_string(),
-            files,
-        };
+    pub async fn queue_files(&self, local_paths: Vec<PathBuf>, sender_name: &str,
+        target: &str, ticket: Option<Ticket>) -> Result<UploadTask> {
+        let name = sender_name.to_owned();
+        let target = target.to_owned();
+        let folders = self.folder_stream;
+        let task = tokio::task::spawn_blocking(move ||
+            prepare_upload(local_paths, name, &target, ticket, folders)).await??;
+        if let Some(t) = &task.ticket { t.check()?; t.set_total(task.total_size()); }
         self.tasks
             .lock()
             .await
             .insert(task.task_id.clone(), task.clone());
-        let _ = self.pending_ws_tx.send(task.clone());
+        self.pending_ws_tx.send(task.clone()).map_err(|_| anyhow!("upload session closed"))?;
         Ok(task)
     }
 
@@ -316,8 +329,9 @@ impl OShareUploadServer {
         local_path: PathBuf,
         remote_path: String,
         sender_name: &str,
+        ticket: Option<Ticket>,
     ) -> Result<UploadTask> {
-        let meta = fs::metadata(&local_path)?;
+        let meta = fs::symlink_metadata(&local_path)?;
         if !meta.is_file() {
             bail!("Not a regular file: {:?}", local_path);
         }
@@ -340,8 +354,10 @@ impl OShareUploadServer {
             .or_else(|| local_path.file_name().and_then(|n| n.to_str()))
             .ok_or_else(|| anyhow!("Invalid filename"))?
             .to_string();
+        if let Some(t) = &ticket { t.set_total(meta.len()); }
         let task = UploadTask {
-            task_id: format!("{}", now_ns),
+            task_id: ticket.as_ref().map(|t| t.id().to_owned()).unwrap_or_else(|| now_ns.to_string()),
+            ticket,
             sender_name: sender_name.to_string(),
             files: vec![UploadFileItem {
                 file_id: format!("{}", now_ns.wrapping_add(1)),
@@ -352,13 +368,14 @@ impl OShareUploadServer {
                 target_path: Some(remote_path.clone()),
                 op_file_path: Some(remote_path),
                 upt_stamp: Some(upt_stamp),
+                stamp: (&meta).into(), folder: None,
             }],
         };
         self.tasks
             .lock()
             .await
             .insert(task.task_id.clone(), task.clone());
-        let _ = self.pending_ws_tx.send(task.clone());
+        self.pending_ws_tx.send(task.clone()).map_err(|_| anyhow!("upload session closed"))?;
         Ok(task)
     }
 }
@@ -369,8 +386,9 @@ async fn handle_upload_server_conn(
     peer: std::net::SocketAddr,
     tasks: Arc<Mutex<HashMap<String, UploadTask>>>,
     pending_rx: Arc<Mutex<mpsc::UnboundedReceiver<UploadTask>>>,
+    cancel_rx: Arc<Mutex<mpsc::UnboundedReceiver<String>>>,
 ) -> Result<()> {
-    let mut tls = acceptor.accept(tcp).await?;
+    let mut tls = tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(tcp)).await??;
 
     // Read HTTP/1.1 request headers
     let mut hdr_buf = Vec::with_capacity(4096);
@@ -429,11 +447,24 @@ async fn handle_upload_server_conn(
         ws.send(Message::Text(ver_msg.to_string())).await?;
 
         let mut negotiated = false;
+        let mut announced = std::collections::HashSet::new();
         let mut rx_guard = pending_rx.lock().await;
+        let mut cancels = cancel_rx.lock().await;
 
         loop {
             tokio::select! {
+                Some(id) = cancels.recv(), if negotiated => {
+                    if announced.remove(&id) && ws.send(Message::Text(cancel_message(&id))).await.is_err() {
+                        break;
+                    }
+                }
                 Some(task) = rx_guard.recv(), if negotiated => {
+                    if task.ticket.as_ref().is_some_and(Ticket::stopped) {
+                        tasks.lock().await.remove(&task.task_id);
+                        continue;
+                    }
+                    if !tasks.lock().await.contains_key(&task.task_id) { continue; }
+                    announced.insert(task.task_id.clone());
                     let msg = format!(
                         r#"action:1:sendRequest?{{"taskId":"{}","isMessageSend":"true","messageId":"msg_{}"}}"#,
                         task.task_id, task.task_id
@@ -451,46 +482,29 @@ async fn handle_upload_server_conn(
                     };
                     match msg_res {
                         Ok(Message::Text(text)) => {
-                            info!("  -> Upload WS RX ({}B): {}", text.len(), text.chars().take(400).collect::<String>());
+                            info!("Upload WS message received ({}B)", text.len());
                             if let Some((kind, seq, cmd, json_str)) = parse_ws_command(&text) {
                                 if kind == "ack" && cmd == "versionNegotiation" {
                                     negotiated = true;
-                                    // Flush any already-queued tasks immediately
-                                    while let Ok(task) = rx_guard.try_recv() {
-                                        let msg = format!(
-                                            r#"action:1:sendRequest?{{"taskId":"{}","isMessageSend":"true","messageId":"msg_{}"}}"#,
-                                            task.task_id, task.task_id
-                                        );
-                                        info!("  <- Upload WS TX sendRequest (bigmessage): {}", task.summary_name());
-                                        let _ = ws.send(Message::Text(msg)).await;
-                                    }
-                                } else if kind == "action" && cmd == "status" {
+                                } else if kind == "action" && matches!(cmd, "status" | "cancel") {
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
-                                        let tid = v.get("taskId").and_then(|t| t.as_str()).unwrap_or("");
-                                        let st = v.get("type").and_then(|t| t.as_i64()).unwrap_or(-1);
-                                        let ack = format!(r#"ack:{seq}:status?{{"taskId":"{tid}"}}"#);
+                                        let tid = task_identifier(&v);
+                                        if !valid_query_id(&tid) {continue;}
+                                        let ack = format!(r#"ack:{seq}:{cmd}?{{"taskId":"{tid}"}}"#);
                                         let _ = ws.send(Message::Text(ack)).await;
-                                        if st == 1 || st == 101 {
-                                            let saved_path = v
-                                                .get("filePath")
-                                                .and_then(|p| p.as_str())
-                                                .unwrap_or("");
-                                            let status_record = serde_json::json!({
-                                                "task_id": tid,
-                                                "status_type": st,
-                                                "file_path": saved_path,
-                                                "updated_at": std::time::SystemTime::now()
-                                                    .duration_since(std::time::UNIX_EPOCH)
-                                                    .map(|d| d.as_secs())
-                                                    .unwrap_or(0),
-                                            });
-                                            let _ = std::fs::write(
-                                                crate::paths::runtime_file("oplus-connectd-upload-status.json"),
-                                                status_record.to_string(),
-                                            );
+                                        if !announced.contains(&tid) {continue;}
+                                        // STATUS_FILE_SUCCESS (101) is an intermediate
+                                        // receipt. Only STATUS_SUCCESS (1) ends the task.
+                                        let Some(phase) = terminal_status(cmd, &v) else {continue;};
+                                        announced.remove(&tid);
+                                        let Some(task) = tasks.lock().await.remove(&tid) else { continue; };
+                                        if let Some(t) = task.ticket {
+                                            if t.stopped() { continue; }
+                                            t.finish(phase, None);
                                         }
-                                        if st == 1 {
+                                        if phase == "done" {
                                             info!("  *** PHONE CONFIRMED FILE RECEIVED! *** taskId={tid}");
+                                            #[cfg(not(test))]
                                             let _ = std::process::Command::new("notify-send")
                                                 .args(["-a", "OPPO 互联", "文件已同步到手机", "手机端已完成接收。"])
                                                 .spawn();
@@ -512,6 +526,12 @@ async fn handle_upload_server_conn(
                 }
             }
         }
+        let mut tasks = tasks.lock().await;
+        for id in announced {
+            if let Some(ticket) = tasks.remove(&id).and_then(|task| task.ticket) {
+                ticket.finish("interrupted", None);
+            }
+        }
         return Ok(());
     }
 
@@ -524,7 +544,9 @@ async fn handle_upload_server_conn(
     });
 
     if path.starts_with("/bigmessage") {
-        if let Some(task) = tasks.lock().await.get(&task_id).cloned() {
+        let task = tasks.lock().await.get(&task_id).cloned();
+        if let Some(task) = task {
+            if let Some(t) = &task.ticket { t.check()?; }
             let body = task.manifest_json();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -537,12 +559,31 @@ async fn handle_upload_server_conn(
         }
     } else if path.starts_with("/download") {
         let file_id = parse_query_param(query, "fileId").unwrap_or_default();
-        if let Some(task) = tasks.lock().await.get(&task_id).cloned() {
+        let task = tasks.lock().await.get(&task_id).cloned();
+        if let Some(task) = task {
+            if let Some(t) = &task.ticket { t.check()?; }
             let item = task
                 .files
                 .iter()
                 .find(|f| f.file_id == file_id)
-                .unwrap_or(&task.files[0]);
+                .ok_or_else(|| anyhow!("unknown upload file"))?;
+            let progress = |sent: u64, total: u64| -> std::io::Result<()> {
+                if let Some(t) = &task.ticket {
+                    let n = if total == 0 { 0 } else { ((sent as u128 * item.size as u128) / total as u128) as u64 };
+                    t.update(&file_id, n, sent == total)?;
+                }
+                Ok(())
+            };
+            if let Some(folder) = &item.folder {
+                let result = folder.send(&mut tls, task.ticket.as_ref(), &item.file_id).await;
+                if result.is_err() {
+                    if let Some(t) = &task.ticket { t.finish("failed", None); }
+                }
+                return result;
+            }
+            let source = item.stamp.open(&item.local_path).inspect_err(|_| {
+                if let Some(t) = &task.ticket { t.finish("failed", None); }
+            })?;
             let start = Instant::now();
             // If phone explicitly asks for `nd_zip: false`, stream raw file; otherwise wrap in store ZIP
             let use_zip = !matches!(req_nd_zip.as_deref(), Some("false") | Some("0"));
@@ -556,17 +597,19 @@ async fn handle_upload_server_conn(
                     item.size
                 );
                 tls.write_all(hdr.as_bytes()).await?;
-                let mut f = tokio::fs::File::open(&item.local_path).await?;
+                let mut f = tokio::fs::File::from_std(source);
                 let mut buf = vec![0u8; IO_BUF_SIZE];
                 let mut sent: u64 = 0;
-                loop {
-                    let n = f.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
+                while sent < item.size {
+                    if let Some(t) = &task.ticket { t.check()?; }
+                    let n = (item.size - sent).min(IO_BUF_SIZE as u64) as usize;
+                    f.read_exact(&mut buf[..n]).await?;
                     tls.write_all(&buf[..n]).await?;
                     sent += n as u64;
+                    progress(sent, item.size)?;
                 }
+                anyhow::ensure!(item.stamp == folder_stream::Stamp::from(&f.metadata().await?), "source changed while sending");
+                progress(sent, item.size)?;
                 tls.flush().await?;
                 let secs = start.elapsed().as_secs_f64().max(0.001);
                 info!(
@@ -578,20 +621,29 @@ async fn handle_upload_server_conn(
                 return Ok(());
             } else {
                 // Build a temporary method=store ZIP so Content-Length is exact
-                let zip_tmp = std::env::temp_dir().join(format!("oshare_tx_{}_{}.zip", task.task_id, item.file_id));
-                let local_p = item.local_path.clone();
+                let zip_tmp = crate::paths::runtime_file(&format!("upload-{:016x}.zip", rand::random::<u64>()));
+                let stamp = item.stamp;
                 let fname = item.file_name.clone();
                 let zip_p_c = zip_tmp.clone();
-                tokio::task::spawn_blocking(move || -> Result<()> {
-                    let zf = File::create(&zip_p_c)?;
+                let ticket = task.ticket.clone();
+                let _guard = tokio::task::spawn_blocking(move || -> Result<RemoveFile> {
+                    let zf = File::create_new(&zip_p_c)?;
+                    let guard = RemoveFile(zip_p_c);
                     let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(IO_BUF_SIZE, zf));
                     let opts = zip::write::SimpleFileOptions::default()
                         .compression_method(zip::CompressionMethod::Stored);
                     zw.start_file(fname, opts)?;
-                    let mut src = BufReader::with_capacity(IO_BUF_SIZE, File::open(&local_p)?);
-                    std::io::copy(&mut src, &mut zw)?;
-                    zw.finish()?;
-                    Ok(())
+                    let mut src = BufReader::with_capacity(IO_BUF_SIZE, source);
+                    let mut buf = vec![0; IO_BUF_SIZE];
+                    loop {
+                        if let Some(t) = &ticket { t.check()?; }
+                        let n = src.read(&mut buf)?;
+                        if n == 0 { break; }
+                        zw.write_all(&buf[..n])?;
+                    }
+                    anyhow::ensure!(stamp == folder_stream::Stamp::from(&src.get_ref().metadata()?), "source changed while zipping");
+                    zw.finish()?.flush()?;
+                    Ok(guard)
                 })
                 .await??;
 
@@ -610,9 +662,9 @@ async fn handle_upload_server_conn(
                     }
                     tls.write_all(&buf[..n]).await?;
                     sent += n as u64;
+                    progress(sent, zip_len)?;
                 }
                 tls.flush().await?;
-                let _ = fs::remove_file(&zip_tmp);
                 let secs = start.elapsed().as_secs_f64().max(0.001);
                 info!(
                     "  *** UPLOAD STREAMED ZIP! *** {:?} ({sent}B in {:.2}s, {:.1} MB/s)",
@@ -631,27 +683,81 @@ async fn handle_upload_server_conn(
     Ok(())
 }
 
-fn collect_dir_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_dir() {
-            // avoid following symlinked directories into loops
-            if fs::symlink_metadata(&path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-                continue;
+struct RemoveFile(PathBuf);
+impl Drop for RemoveFile {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
+
+fn prepare_upload(roots: Vec<PathBuf>, sender_name: String, target: &str,
+                  ticket: Option<Ticket>, folder_stream: bool) -> Result<UploadTask> {
+    let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64;
+    let mut files = Vec::new();
+    let destination = if target.is_empty() { "/storage/emulated/0/Download/OPPO Connect" } else { target };
+    for root in roots {
+        let base = root.parent().ok_or_else(|| anyhow!("cannot send a filesystem root"))?;
+        if let Some(t) = &ticket { t.check()?; }
+        let meta = fs::symlink_metadata(&root)?;
+        let stamp = folder_stream::Stamp::from(&meta);
+        let entries = if meta.is_dir() {
+            // Both wire formats use the same bounded, no-follow walk. Older
+            // phones need a flat list of files with relative target paths.
+            let folder = folder_stream::Folder::collect(&root, ticket.as_ref())?;
+            if folder_stream {
+                vec![(root.clone(), stamp, Some(Arc::new(folder)))]
+            } else {
+                let mut flat = folder.files;
+                flat.sort_by(|a, b| a.0.cmp(&b.0));
+                flat.into_iter().map(|(path, stamp)| (path, stamp, None)).collect()
             }
-            collect_dir_files(&path, out);
-        } else if ft.is_file() {
-            out.push(path);
-        } else if ft.is_symlink() {
-            if fs::metadata(&path).map(|m| m.is_file()).unwrap_or(false) {
-                out.push(path);
-            }
+        } else if meta.is_file() {
+            vec![(root.clone(), stamp, None)]
+        } else {
+            bail!("not a regular file or directory");
+        };
+        for (path, stamp, folder) in entries {
+            if let Some(t) = &ticket { t.check()?; }
+            let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("invalid UTF-8 filename"))?;
+            let relative = path.strip_prefix(base)?.to_str().ok_or_else(|| anyhow!("invalid upload path"))?;
+            let destination_path = format!("{}/{}", destination.trim_end_matches('/'), relative);
+            files.push(UploadFileItem {
+                file_id: now_ns.wrapping_add(files.len() as u64 + 1).to_string(),
+                file_name: name.to_string(), mime_type: guess_mime(name).to_string(), local_path: path,
+                size: folder.as_ref().map_or(stamp.size, |f| f.size), stamp, folder,
+                target_path: Some(destination_path), op_file_path: None, upt_stamp: None,
+            });
         }
     }
+    if files.is_empty() { bail!("no regular files in upload"); }
+    Ok(UploadTask {
+        task_id: ticket.as_ref().map(|t| t.id().to_owned()).unwrap_or_else(|| now_ns.to_string()),
+        ticket, sender_name, files,
+    })
+}
+
+pub fn cancel_message(id: &str) -> String {
+    format!(r#"action:0:status?{{"taskId":"{id}","type":3,"reason":"user interrupt"}}"#)
+}
+
+fn terminal_status(command: &str, body: &serde_json::Value) -> Option<&'static str> {
+    if command == "cancel" { return Some("cancelled"); }
+    let code = body.get("type").and_then(|v| v.as_i64().or_else(||v.as_str()?.parse().ok()))?;
+    match code {
+        1 => Some("done"),
+        2 => Some("failed"),
+        3 | 100 => Some(match body["reason"].as_str() {
+            Some("user refuse") => "rejected",
+            Some("no enough space") => "no_space",
+            Some("timeout") => "timeout",
+            _ => "cancelled",
+        }),
+        4 => Some("timeout"),
+        _ => None,
+    }
+}
+
+fn task_identifier(v: &serde_json::Value) -> String {
+    v.get("taskId").and_then(|t| t.as_str().map(str::to_owned)
+        .or_else(|| t.as_u64().map(|n| n.to_string()))).unwrap_or_default()
 }
 
 fn parse_query_param(query: &str, key: &str) -> Option<String> {
@@ -687,22 +793,50 @@ pub fn spawn_ws_client(
     ws_port: u16,
     init_info: OShareInitInfo,
     initial_commands: Vec<String>,
+    book: Book,
+    usb: Option<Arc<crate::usb::Link>>,
 ) -> mpsc::UnboundedSender<String> {
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<String>();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
-        if let Err(e) = run_ws_client(&ws_ip, ws_port, &init_info, cmd_rx, initial_commands).await {
+        let mut queued = initial_commands;
+        let result = async {
+            let (ip, port, mut endpoint) = (ws_ip.clone(), ws_port, init_info);
+            let (ip, port) = if let Some(link) = usb.as_ref().filter(|link| link.loopback()) {
+                let local = link.forward(port).await?;
+                endpoint.ip = "127.0.0.1".into();
+                if endpoint.port != 0 { endpoint.port = link.forward(endpoint.port).await?; }
+                (endpoint.ip.clone(),local)
+            } else { (ip,port) };
+            run_ws_client(&ip, port, &endpoint, &mut cmd_rx, &mut queued, book.clone()).await
+        }.await;
+        // Mapping, TLS and HTTP upgrade can fail before the WS loop runs.
+        // Fail just this channel's pending downloads, never unrelated uploads.
+        cmd_rx.close();
+        while let Ok(frame) = cmd_rx.try_recv() {queued.push(frame);}
+        for frame in queued { interrupt_download(&book, &frame); }
+        if let Err(e) = result {
             warn!("OShare WS client ({ws_ip}:{ws_port}) ended with error: {e}");
         }
     });
     cmd_tx
 }
 
+fn interrupt_download(book: &Book, frame: &str) {
+    let Some(("action", _, "downloadRequest", body)) = parse_ws_command(frame) else {return;};
+    if let Ok(value) = serde_json::from_str(body) {
+        if let Some(ticket) = book.find(&task_identifier(&value)) {
+            ticket.finish("interrupted", None);
+        }
+    }
+}
+
 async fn run_ws_client(
     ws_ip: &str,
     ws_port: u16,
     init_info: &OShareInitInfo,
-    mut ext_rx: mpsc::UnboundedReceiver<String>,
-    initial_commands: Vec<String>,
+    ext_rx: &mut mpsc::UnboundedReceiver<String>,
+    queued_after_neg: &mut Vec<String>,
+    book: Book,
 ) -> Result<()> {
     let tls_cfg = build_mtls_config(init_info)?;
     let connector = TlsConnector::from(tls_cfg.clone());
@@ -749,14 +883,20 @@ async fn run_ws_client(
     );
 
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<String>();
-    let active_tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let mut queued_after_neg = initial_commands;
+    let mut downloads = tokio::task::JoinSet::new();
+    let mut active = HashMap::<String,tokio::task::AbortHandle>::new();
+    let mut requested = std::collections::HashSet::new();
+    let negotiation_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut negotiated = false;
 
     loop {
         tokio::select! {
-            Some(ext_msg) = ext_rx.recv() => {
+            _ = tokio::time::sleep_until(negotiation_deadline), if !negotiated => break,
+            Some(result) = downloads.join_next(), if !downloads.is_empty() => {
+                if let Ok(id) = result { active.remove(&id); }
+            }
+            msg = ext_rx.recv() => {
+                let Some(ext_msg) = msg else { break; };
                 if negotiated {
                     let _ = ws_tx.send(ext_msg);
                 } else {
@@ -764,7 +904,12 @@ async fn run_ws_client(
                 }
             }
             Some(outbound) = ws_rx.recv() => {
-                info!("  <- OShare WS TX: {outbound}");
+                if let Some(("action", _, "downloadRequest", body)) = parse_ws_command(&outbound) {
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else { continue; };
+                    let id = task_identifier(&value);
+                    if book.find(&id).is_some_and(|t| t.stopped()) { continue; }
+                    requested.insert(id);
+                }
                 if let Err(e) = ws_stream.send(Message::Text(outbound)).await {
                     warn!("  OShare WS send error: {e}");
                     break;
@@ -777,11 +922,6 @@ async fn run_ws_client(
                 };
                 match msg_res {
                     Ok(Message::Text(text)) => {
-                        info!(
-                            "  -> OShare WS RX text ({}B): {}",
-                            text.len(),
-                            text.chars().take(600).collect::<String>()
-                        );
                         if let Some((kind, seq, cmd, json_str)) = parse_ws_command(&text) {
                             info!("  OShare WS parsed: kind={kind} seq={seq} cmd={cmd}");
                             match (kind, cmd) {
@@ -795,93 +935,41 @@ async fn run_ws_client(
                                         let _ = ws_tx.send(pending);
                                     }
                                 }
-                                ("ack", "downloadRequest") => {
-                                    // Phone responded to our `get <phone_path>` with `taskId` & `file` list!
-                                    let seq_owned = seq.to_string();
-                                    let json_owned = json_str.to_string();
-                                    let tls_clone = tls_cfg.clone();
-                                    let dl_ip = if init_info.ip.is_empty() {
-                                        ws_ip.to_string()
-                                    } else {
-                                        init_info.ip.clone()
-                                    };
-                                    let mut ports = vec![ws_port];
-                                    if init_info.port > 0 && init_info.port != ws_port {
-                                        ports.push(init_info.port);
+                                ("ack", "downloadRequest") | ("action", "sendRequest") if negotiated => {
+                                    let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else {continue;};
+                                    let id = task_identifier(&value);
+                                    if !valid_query_id(&id) || active.contains_key(&id) || active.len() >= 16 {
+                                        continue;
                                     }
-                                    let tx_clone = ws_tx.clone();
-                                    tokio::spawn(async move {
-                                        handle_send_request_task(
-                                            seq_owned,
-                                            json_owned,
-                                            tls_clone,
-                                            dl_ip,
-                                            ports,
-                                            tx_clone,
-                                            false,
-                                        )
-                                        .await;
+                                    if kind == "ack" && !requested.remove(&id) { continue; }
+                                    let (seq, body) = (seq.to_owned(), json_str.to_owned());
+                                    let mut ports = vec![ws_port];
+                                    if init_info.port > 0 && init_info.port != ws_port { ports.push(init_info.port); }
+                                    let dl_ip = ws_ip.to_string();
+                                    let tls = tls_cfg.clone();
+                                    let tx = ws_tx.clone();
+                                    let jobs = book.clone();
+                                    let send_accept = kind == "action";
+                                    let task = id.clone();
+                                    let handle = downloads.spawn(async move {
+                                        handle_send_request_task(jobs, seq, body, tls, dl_ip, ports, tx, send_accept).await;
+                                        task
                                     });
+                                    active.insert(id, handle);
                                 }
                                 ("action", "cancel") | ("action", "status") => {
-                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
-                                        let is_cancel = cmd == "cancel"
-                                            || matches!(v.get("type").and_then(|t| t.as_i64()), Some(2) | Some(3) | Some(100) | Some(101));
-                                        if is_cancel {
-                                            if let Some(tid) = v.get("taskId").and_then(|t| {
-                                                t.as_str().map(str::to_string).or_else(|| t.as_i64().map(|n| n.to_string()))
-                                            }) {
-                                                if let Some(handle) = active_tasks.lock().await.remove(&tid) {
-                                                    info!("  OShare WS: aborting cancelled task {tid}");
-                                                    handle.abort();
-                                                }
-                                                let ack = format!(r#"ack:{seq}:{cmd}?{{"taskId":"{tid}"}}"#);
-                                                let _ = ws_tx.send(ack);
-                                            }
+                                    let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {continue;};
+                                    let tid = task_identifier(&v);
+                                    if !valid_query_id(&tid) {continue;}
+                                    let ack = format!(r#"ack:{seq}:{cmd}?{{"taskId":"{tid}"}}"#);
+                                    let _ = ws_tx.send(ack);
+                                    // The phone cannot acknowledge a local download as complete.
+                                    // Only publication of every requested entry may do that.
+                                    if let Some(phase) = terminal_status(cmd,&v).filter(|p| *p != "done") {
+                                        if requested.remove(&tid) || active.contains_key(&tid) {
+                                            if let Some(t) = book.find(&tid) { t.finish(phase, None); }
+                                            if let Some(handle) = active.remove(&tid) { handle.abort(); }
                                         }
-                                    }
-                                }
-                                ("action", "sendRequest") => {
-                                    let seq_owned = seq.to_string();
-                                    let json_owned = json_str.to_string();
-                                    let tid_for_map = serde_json::from_str::<serde_json::Value>(json_str)
-                                        .ok()
-                                        .and_then(|v| {
-                                            v.get("taskId").and_then(|t| {
-                                                t.as_str().map(str::to_string).or_else(|| t.as_i64().map(|n| n.to_string()))
-                                            })
-                                        })
-                                        .unwrap_or_default();
-                                    let tls_clone = tls_cfg.clone();
-                                    let dl_ip = if init_info.ip.is_empty() {
-                                        ws_ip.to_string()
-                                    } else {
-                                        init_info.ip.clone()
-                                    };
-                                    let mut ports = vec![ws_port];
-                                    if init_info.port > 0 && init_info.port != ws_port {
-                                        ports.push(init_info.port);
-                                    }
-                                    let tx_clone = ws_tx.clone();
-                                    let tasks_clone = active_tasks.clone();
-                                    let tid_cleanup = tid_for_map.clone();
-                                    let handle = tokio::spawn(async move {
-                                        handle_send_request_task(
-                                            seq_owned,
-                                            json_owned,
-                                            tls_clone,
-                                            dl_ip,
-                                            ports,
-                                            tx_clone,
-                                            true,
-                                        )
-                                        .await;
-                                        if !tid_cleanup.is_empty() {
-                                            tasks_clone.lock().await.remove(&tid_cleanup);
-                                        }
-                                    });
-                                    if !tid_for_map.is_empty() {
-                                        active_tasks.lock().await.insert(tid_for_map, handle);
                                     }
                                 }
                                 _ => {}
@@ -911,10 +999,46 @@ async fn run_ws_client(
             }
         }
     }
+    // Dropping the JoinSet cancels HTTP bodies before this peer's route is reused.
+    for id in requested.iter().chain(active.keys()) {
+        if let Some(ticket) = book.find(id) { ticket.finish("interrupted", None); }
+    }
+    drop(downloads);
+    while let Ok(frame) = ws_rx.try_recv() {interrupt_download(&book,&frame);}
     Ok(())
 }
 
+fn valid_query_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+}
+
 async fn handle_send_request_task(
+    book: Book,
+    seq: String,
+    json_str: String,
+    tls_cfg: Arc<ClientConfig>,
+    dl_ip: String,
+    ports_to_try: Vec<u16>,
+    ws_tx: mpsc::UnboundedSender<String>,
+    send_accept_ack: bool,
+) {
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(&json_str) else { return; };
+    let id = task_identifier(&data);
+    let ticket = book.find(&id);
+    if ticket.as_ref().is_some_and(Ticket::stopped) { return; }
+    let download = receive_files(ticket.clone(), seq, json_str, tls_cfg, dl_ip, ports_to_try, ws_tx, send_accept_ack);
+    if let Some(t) = ticket {
+        tokio::select! {
+            _ = t.terminated() => (),
+            _ = download => t.finish("failed", None), // no-op after a successful commit
+        }
+    } else {
+        download.await;
+    }
+}
+
+async fn receive_files(
+    ticket: Option<Ticket>,
     seq: String,
     json_str: String,
     tls_cfg: Arc<ClientConfig>,
@@ -942,18 +1066,13 @@ async fn handle_send_request_task(
         .and_then(|v| v.as_str().map(|s| s == "true").or_else(|| v.as_bool()))
         .unwrap_or(false);
     if is_big {
-        if let Some(msg_id) = val.get("messageId").and_then(|v| v.as_str()) {
+        if let Some(msg_id) = val.get("messageId").and_then(|v| v.as_str()).filter(|s| valid_query_id(s)) {
             let big_path = format!("/bigmessage?taskId={task_id}&messageId={msg_id}");
             for &port in &ports_to_try {
                 info!("  OShare fetching bigmessage: https://{dl_ip}:{port}{big_path}");
                 match https_get_bytes(tls_cfg.clone(), &dl_ip, port, &big_path).await {
                     Ok(bytes) => {
-                        let big_text = String::from_utf8_lossy(&bytes);
-                        info!(
-                            "  -> OShare bigmessage ({}B): {}",
-                            bytes.len(),
-                            big_text.chars().take(600).collect::<String>()
-                        );
+                        info!("OShare manifest received ({}B)", bytes.len());
                         if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                             val = parsed;
                         }
@@ -976,17 +1095,23 @@ async fn handle_send_request_task(
         .cloned();
 
     let Some(files) = files_opt else {
-        warn!("  OShare sendRequest had no file array: {val}");
+        warn!("  OShare sendRequest had no file array");
         return;
     };
 
+    if files.is_empty() || files.len() > 10000 { return; }
     if send_accept_ack && !task_id.is_empty() {
         let ack = format!(r#"ack:{seq}:sendRequest?{{"taskId":"{task_id}","type":1}}"#);
         let _ = ws_tx.send(ack);
     }
 
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS));
-    let mut handles = Vec::with_capacity(files.len());
+    let expected_count = files.len();
+    if let Some(t) = &ticket {
+        t.set_total(files.iter().map(|f| f.get("size").or_else(|| f.get("fileSize"))
+            .and_then(|v| v.as_u64()).unwrap_or(0)).fold(0u64, u64::saturating_add));
+    }
+    let mut handles = tokio::task::JoinSet::new();
 
     for f in files {
         let file_id = f
@@ -1008,12 +1133,14 @@ async fn handle_send_request_task(
             .and_then(|n| n.to_str())
             .unwrap_or("oshare_file.bin")
             .to_string();
+        let advertised = f.get("size").or_else(|| f.get("fileSize"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
         let is_folder = f
-            .get("isFolder")
+            .get("isFolder").or_else(|| f.get("isfolder"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        if task_id.is_empty() || file_id.is_empty() {
+        if !valid_query_id(&task_id) || !valid_query_id(&file_id) {
             warn!("  OShare WS file entry missing taskId/fileId: {f}");
             continue;
         }
@@ -1024,13 +1151,14 @@ async fn handle_send_request_task(
         let ports_c = ports_to_try.clone();
         let task_c = task_id.clone();
 
-        handles.push(tokio::spawn(async move {
+        let progress = ticket.clone().map(|t| (t, file_id.clone()));
+        handles.spawn(async move {
             let _permit = sem_c.acquire().await.ok()?;
             let path = format!("/download?taskId={task_c}&fileId={file_id}");
             for &port in &ports_c {
                 let start = Instant::now();
                 info!("  OShare HTTPS GET https://{ip_c}:{port}{path} -> {safe_name:?} (nd_zip={is_folder})");
-                match https_download_file(tls_c.clone(), &ip_c, port, &path, &safe_name, is_folder).await {
+                match https_download_file(tls_c.clone(), &ip_c, port, &path, &safe_name, is_folder, advertised, progress.clone()).await {
                     Ok((dest, bytes)) => {
                         let secs = start.elapsed().as_secs_f64().max(0.001);
                         let mb_s = (bytes as f64 / (1024.0 * 1024.0)) / secs;
@@ -1038,7 +1166,7 @@ async fn handle_send_request_task(
                             "  *** OSHARE DOWNLOADED! *** {safe_name:?} ({bytes}B in {:.2}s, {:.1} MB/s) -> {:?}",
                             secs, mb_s, dest
                         );
-                        return Some((safe_name, bytes));
+                        return Some((dest.file_name()?.to_string_lossy().into_owned(), bytes));
                     }
                     Err(e) => {
                         warn!("  OShare HTTPS download failed on :{port} for {safe_name:?}: {e}");
@@ -1047,17 +1175,20 @@ async fn handle_send_request_task(
             }
             warn!("  Failed to download {safe_name:?} on all ports");
             None
-        }));
+        });
     }
 
     let mut ok_files: Vec<(String, u64)> = Vec::new();
-    for h in handles {
-        if let Ok(Some(res)) = h.await {
+    while let Some(h) = handles.join_next().await {
+        if let Ok(Some(res)) = h {
             ok_files.push(res);
         }
     }
 
-    if !task_id.is_empty() && !ok_files.is_empty() {
+    if !task_id.is_empty() && expected_count > 0 && ok_files.len() == expected_count {
+        if let Some(t) = &ticket {
+            t.finish("done", (expected_count == 1).then(|| ok_files[0].0.clone()));
+        }
         let finish = format!(r#"action:0:status?{{"taskId":"{task_id}","type":1}}"#);
         let _ = ws_tx.send(finish);
         if ok_files.len() == 1 {
@@ -1075,16 +1206,40 @@ fn parse_ws_command(text: &str) -> Option<(&str, &str, &str, &str)> {
     let mut parts = header.splitn(3, ':');
     let kind = parts.next()?;
     let seq = parts.next()?;
+    if !valid_query_id(seq) { return None; }
     let cmd = parts.next()?;
     Some((kind, seq, cmd, json_str))
 }
 
 /// Fetch small control payloads (e.g. `/bigmessage`) from the phone's mTLS HTTPS server.
+struct LimitedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for LimitedBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > self.limit - self.bytes.len() {
+            return Err(std::io::Error::other("OShare response exceeds limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
 pub async fn https_get_bytes(
+    tls_cfg: Arc<ClientConfig>, ip: &str, port: u16, path: &str,
+) -> Result<Vec<u8>> {
+    https_get_limited(tls_cfg, ip, port, path, 8 * 1024 * 1024).await
+}
+
+pub async fn https_get_limited(
     tls_cfg: Arc<ClientConfig>,
     ip: &str,
     port: u16,
     path: &str,
+    limit: usize,
 ) -> Result<Vec<u8>> {
     let connector = TlsConnector::from(tls_cfg);
     let tcp = TcpStream::connect((ip, port)).await?;
@@ -1120,20 +1275,21 @@ pub async fn https_get_bytes(
 
     let headers_str = String::from_utf8_lossy(&header_buf[..header_end]).into_owned();
     let status_line = headers_str.lines().next().unwrap_or("");
-    if !status_line.contains("200") {
+    if status_line.split_whitespace().nth(1) != Some("200") {
         bail!("HTTP GET {path} failed: {status_line:?}");
     }
     let is_chunked = is_chunked_encoding(&headers_str);
     let content_length = parse_content_length(&headers_str);
 
     let initial_body = &header_buf[header_end + 4..];
-    let mut out = Vec::new();
+    if content_length.is_some_and(|n| n > limit as u64) { bail!("OShare response too large"); }
+    let mut out = LimitedBuffer {bytes: Vec::new(), limit};
     if is_chunked {
         stream_chunked_to_writer(&mut tls, initial_body, &mut out).await?;
     } else {
         stream_fixed_to_writer(&mut tls, initial_body, content_length, &mut out).await?;
     }
-    Ok(out)
+    Ok(out.bytes)
 }
 
 /// High-throughput streaming mTLS HTTPS downloader into `~/Downloads/O+Connect/`.
@@ -1148,6 +1304,8 @@ pub async fn https_download_file(
     path: &str,
     file_name: &str,
     need_zip: bool,
+    expected_size: Option<u64>,
+    ticker: Option<(Ticket, String)>,
 ) -> Result<(PathBuf, u64)> {
     let connector = TlsConnector::from(tls_cfg);
     let tcp = TcpStream::connect((ip, port)).await?;
@@ -1185,7 +1343,7 @@ pub async fn https_download_file(
 
     let headers_str = String::from_utf8_lossy(&header_buf[..header_end]).into_owned();
     let status_line = headers_str.lines().next().unwrap_or("");
-    if !status_line.contains("200") {
+    if status_line.split_whitespace().nth(1) != Some("200") {
         bail!("HTTP download failed: {status_line:?}");
     }
     let is_chunked = is_chunked_encoding(&headers_str);
@@ -1197,20 +1355,25 @@ pub async fn https_download_file(
 
     let dl_dir = download_dir();
     fs::create_dir_all(&dl_dir)?;
-    let tmp_path = dl_dir.join(format!(".{file_name}.oshare.part"));
-    // Guard removes `.oshare.part` automatically on error, early EOF, or task abort (cancel).
-    struct TempFileGuard(Option<PathBuf>);
-    impl Drop for TempFileGuard {
-        fn drop(&mut self) {
-            if let Some(p) = self.0.take() {
-                let _ = fs::remove_file(p);
-            }
+    let stage = DownloadStage::new(&dl_dir)?;
+    let tmp_path = stage.0.join("payload");
+    if headers_str.lines().any(|line| line.split_once(':').is_some_and(|(key, value)|
+            key.trim().eq_ignore_ascii_case("Oshare-Transfer-Type") && value.trim().eq_ignore_ascii_case("folder-stream"))) {
+        let mut writer = folder_stream::Decoder::new(tmp_path, ticker.clone())?;
+        let initial = &header_buf[header_end + 4..];
+        if is_chunked {
+            stream_chunked_to_writer(&mut tls, initial, &mut writer).await?;
+        } else {
+            stream_fixed_to_writer(&mut tls, initial, content_length, &mut writer).await?;
         }
+        let size = writer.finish()?;
+        return stage.publish(&dl_dir, file_name, false, true, size, ticker.as_ref().map(|(t,_)|t));
     }
-    let mut tmp_guard = TempFileGuard(Some(tmp_path.clone()));
-
-    let file = File::create(&tmp_path)?;
-    let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, file);
+    let file = File::create_new(&tmp_path)?;
+    let mut writer = CountedWriter {
+        writer: BufWriter::with_capacity(IO_BUF_SIZE, file),
+        ticker: ticker.clone(), bytes: 0,
+    };
 
     let initial_body = &header_buf[header_end + 4..];
     let total_bytes = if is_chunked {
@@ -1232,49 +1395,113 @@ pub async fn https_download_file(
         && match resp_nd_zip.as_deref() {
             Some("false") | Some("0") => false,
             Some("true") | Some("1") => true,
-            _ => need_zip || !file_name.to_ascii_lowercase().ends_with(".zip"),
+            _ => need_zip,
         };
 
-    if should_unzip {
-        if let Ok(zf) = File::open(&tmp_path) {
-            if let Ok(mut archive) = zip::ZipArchive::new(zf) {
-                let mut extracted_bytes: u64 = 0;
-                let mut last_path = dl_dir.join(file_name);
-                for i in 0..archive.len() {
-                    if let Ok(mut entry) = archive.by_index(i) {
-                        let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                            continue;
-                        };
-                        let out_path = dl_dir.join(rel_path);
-                        if entry.is_dir() {
-                            let _ = fs::create_dir_all(&out_path);
-                        } else {
-                            if let Some(parent) = out_path.parent() {
-                                let _ = fs::create_dir_all(parent);
-                            }
-                            if let Ok(out_file) = File::create(&out_path) {
-                                let mut out_w = BufWriter::with_capacity(IO_BUF_SIZE, out_file);
-                                if let Ok(n) = std::io::copy(&mut entry, &mut out_w) {
-                                    let _ = out_w.flush();
-                                    extracted_bytes += n;
-                                    last_path = out_path;
-                                }
-                            }
-                        }
-                    }
-                }
-                if extracted_bytes > 0 {
-                    drop(tmp_guard);
-                    return Ok((last_path, extracted_bytes));
-                }
-            }
-        }
+    anyhow::ensure!(!need_zip || should_unzip, "missing folder stream or folder archive");
+    let name = file_name.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let expected = if need_zip { None } else { expected_size };
+        stage.publish_checked(&dl_dir, &name, should_unzip, need_zip, total_bytes, expected, ticker.as_ref().map(|(t, _)| t))
+    }).await?
+}
+
+pub(crate) struct DownloadStage(PathBuf);
+impl Drop for DownloadStage {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+impl DownloadStage {
+    pub(crate) fn create_payload(&self) -> Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        Ok(fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
+            .open(self.0.join("payload"))?)
     }
 
-    let dest_path = dl_dir.join(file_name);
-    fs::rename(&tmp_path, &dest_path)?;
-    tmp_guard.0 = None;
-    Ok((dest_path, total_bytes))
+    pub(crate) fn publish_file(&self, dir: &std::path::Path, name: &str, size: u64) -> Result<()> {
+        self.publish(dir, name, false, false, size, None)?;
+        Ok(())
+    }
+
+    pub(crate) fn new(parent: &std::path::Path) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = parent.join(format!(".oshare-{:016x}.part", rand::random::<u64>()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn publish(&self, dir: &std::path::Path, name: &str, zipped: bool, folder: bool,
+               total: u64, ticket: Option<&Ticket>) -> Result<(PathBuf, u64)> {
+        self.publish_checked(dir,name,zipped,folder,total,None,ticket)
+    }
+
+    fn publish_checked(&self, dir:&std::path::Path,name:&str,zipped:bool,folder:bool,total:u64,
+                       expected:Option<u64>,ticket:Option<&Ticket>) -> Result<(PathBuf,u64)> {
+        use std::path::{Path, Component};
+        let check = || -> Result<()> { if let Some(t) = ticket { t.check()?; } Ok(()) };
+        check()?;
+        anyhow::ensure!(!name.contains(['/', '\0', '\r', '\n']) && !matches!(name, "." | ".." | ""), "invalid name");
+        let mut source = self.0.join("payload");
+        let mut size = total;
+        if zipped {
+            let mut archive = zip::ZipArchive::new(File::open(&source)?)?;
+            let entries = self.0.join("entries");
+            fs::create_dir(&entries)?;
+            size = 0;
+            let mut regular = Vec::new();
+            let mut buf = vec![0u8; IO_BUF_SIZE];
+            anyhow::ensure!(archive.len() <= 100_000, "too many archive entries");
+            for i in 0..archive.len() {
+                check()?;
+                let mut entry = archive.by_index(i)?;
+                let rel = entry.enclosed_name().ok_or_else(|| anyhow!("invalid archive path"))?;
+                anyhow::ensure!(rel.components().all(|p| matches!(p, Component::Normal(_))) && !entry.is_symlink(), "invalid archive entry");
+                let target = entries.join(rel);
+                if entry.is_dir() { fs::create_dir_all(&target)?; continue; }
+                fs::create_dir_all(target.parent().unwrap())?;
+                let mut file = File::create_new(&target)?;
+                loop {
+                    check()?;
+                    let n = entry.read(&mut buf)?;
+                    if n == 0 { break; }
+                    size = size.checked_add(n as u64).ok_or_else(||anyhow!("invalid archive size"))?;
+                    anyhow::ensure!(expected.is_none_or(|s|size<=s), "archive larger than manifest");
+                    file.write_all(&buf[..n])?;
+                }
+                regular.push(target);
+            }
+            source = if folder {
+                let top = entries.join(name);
+                if top.is_dir() && fs::read_dir(&entries)?.count() == 1 { top } else { entries }
+            } else {
+                anyhow::ensure!(regular.len() == 1, "expected one file in archive");
+                regular.pop().unwrap()
+            };
+        }
+        check()?;
+        anyhow::ensure!(expected.is_none_or(|s|s==size), "download size differs from manifest");
+        let stem = if folder { name } else { Path::new(name).file_stem().and_then(|p| p.to_str()).unwrap_or(name) };
+        let suffix = &name[stem.len()..];
+        for i in 0..10000 {
+            let dest = dir.join(if i == 0 { name.to_owned() } else { format!("{stem} ({i}){suffix}") });
+            match rename_noreplace(&source, &dest) {
+                Ok(()) => return Ok((dest, size)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("too many duplicate files")
+    }
+}
+
+fn rename_noreplace(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::ffi::CString;
+    let from = CString::new(source.as_os_str().as_bytes())?;
+    let to = CString::new(target.as_os_str().as_bytes())?;
+    // Both paths live until the syscall returns. Never replace a concurrent download.
+    let ret = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    if ret == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 async fn stream_fixed_to_writer<R, W>(
@@ -1337,6 +1564,7 @@ where
             if let Some(pos) = pending.windows(2).position(|w| w == b"\r\n") {
                 break pos;
             }
+            if pending.len() > 8192 { bail!("Chunk header too long"); }
             let n = reader.read(&mut net_buf).await?;
             if n == 0 {
                 bail!("Transfer cancelled/truncated before chunked EOF ({total}B received)");
@@ -1381,14 +1609,11 @@ where
         // 3. Consume trailing `\r\n` after chunk payload
         while pending.len() < 2 {
             let n = reader.read(&mut net_buf).await?;
-            if n == 0 {
-                return Ok(total);
-            }
+            if n == 0 { bail!("Transfer truncated before chunk delimiter"); }
             pending.extend_from_slice(&net_buf[..n]);
         }
-        if pending.starts_with(b"\r\n") {
-            pending.drain(..2);
-        }
+        if !pending.starts_with(b"\r\n") { bail!("Invalid chunk delimiter"); }
+        pending.drain(..2);
     }
     Ok(total)
 }
@@ -1418,13 +1643,14 @@ fn download_dir() -> PathBuf {
 }
 
 fn notify_file_received(file_name: &str, bytes: u64) {
+    if cfg!(test) { return; }
     let mb = bytes as f64 / (1024.0 * 1024.0);
     let size_str = if mb >= 1.0 {
         format!("{mb:.2} MB")
     } else {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     };
-    let body = format!("已保存 {file_name}（{size_str}）到 ~/Downloads/O+Connect/");
+    let body = format!("已保存 {file_name}（{size_str}）到 {}", download_dir().display());
     let _ = std::process::Command::new("notify-send")
         .args(["-a", "OPPO 互联", "已接收手机文件", &body])
         .spawn();
@@ -1435,8 +1661,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn protocol_status_distinguishes_file_and_task_results() {
+        for (code,reason,expected) in [(1,"",Some("done")),(2,"",Some("failed")),
+            (3,"user refuse",Some("rejected")),(3,"user interrupt",Some("cancelled")),
+            (3,"no enough space",Some("no_space")),(3,"timeout",Some("timeout")),
+            (4,"",Some("timeout")),(100,"",Some("cancelled")),(101,"",None)] {
+            let body=serde_json::json!({"type":code,"reason":reason});
+            assert_eq!(terminal_status("status",&body),expected);
+        }
+    }
+
+    #[test]
     fn test_edit_upload_manifest_includes_op_file_path_and_target_path() {
         let task = UploadTask {
+            ticket: None,
             task_id: "12345".to_string(),
             sender_name: "LinuxPC".to_string(),
             files: vec![UploadFileItem {
@@ -1448,6 +1686,7 @@ mod tests {
                 target_path: Some("/storage/emulated/0/Documents/笔记.txt".to_string()),
                 op_file_path: Some("/storage/emulated/0/Documents/笔记.txt".to_string()),
                 upt_stamp: Some(1797695800000),
+                stamp: Default::default(), folder: None,
             }],
         };
         let manifest: serde_json::Value = serde_json::from_str(&task.manifest_json()).unwrap();
@@ -1488,4 +1727,204 @@ mod tests {
         let err = stream_chunked_to_writer(&mut cursor, &[], &mut out).await;
         assert!(err.is_err());
     }
+
+    #[test]
+    fn upload_preserves_relative_directories_and_excludes_symlinks() -> Result<()> {
+        let stage = DownloadStage::new(&std::env::temp_dir())?;
+        let root = stage.0.join("相册");
+        for child in ["1", "2"] {
+            fs::create_dir_all(root.join(child))?;
+            fs::write(root.join(child).join("测试.txt"), child)?;
+        }
+        fs::write(stage.0.join("elsewhere"), "not selected")?;
+        std::os::unix::fs::symlink(stage.0.join("elsewhere"), root.join("link"))?;
+        let upload = prepare_upload(vec![root], "Linux".into(), "/storage/emulated/0/DCIM", None, false)?;
+        let manifest: serde_json::Value = serde_json::from_str(&upload.manifest_json())?;
+        assert_eq!(manifest["fileCount"], 2);
+        assert_eq!(manifest["file"][0]["targetPath"], "/storage/emulated/0/DCIM/相册/1/测试.txt");
+        assert_eq!(manifest["file"][1]["targetPath"], "/storage/emulated/0/DCIM/相册/2/测试.txt");
+        Ok(())
+    }
+
+    #[test]
+    fn staged_download_never_replaces_another_copy_and_discards_incomplete_entries() -> Result<()> {
+        let dir = DownloadStage::new(&std::env::temp_dir())?;
+        fs::write(dir.0.join("笔记.txt"), "v1")?;
+        {
+            let stage = DownloadStage::new(&dir.0)?;
+            fs::write(stage.0.join("payload"), "v2")?;
+            let (dest, bytes) = stage.publish(&dir.0, "笔记.txt", false, false, 2, None)?;
+            assert_eq!(dest, dir.0.join("笔记 (1).txt"));
+            assert_eq!(bytes, 2);
+            assert_eq!(fs::read_to_string(dest)?, "v2");
+            assert_eq!(fs::read_to_string(dir.0.join("笔记.txt"))?, "v1");
+        }
+        {
+            let stage = DownloadStage::new(&dir.0)?;
+            let mut zip = zip::ZipWriter::new(File::create_new(stage.0.join("payload"))?);
+            for name in ["相册/图片.txt", "../invalid"] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+                zip.write_all(b"incomplete")?;
+            }
+            zip.finish()?;
+            assert!(stage.publish(&dir.0, "相册", true, true, 0, None).is_err());
+        }
+        assert_eq!(fs::read_dir(&dir.0)?.count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_chunk_delimiter_is_rejected() {
+        let mut cursor = std::io::Cursor::new(b"4\r\ndata");
+        assert!(stream_chunked_to_writer(&mut cursor, &[], &mut Vec::new()).await.is_err());
+    }
+
+    pub(super) fn test_identity() -> Result<OShareInitInfo> {
+        let dir = DownloadStage::new(&std::env::temp_dir())?;
+        let openssl = |args: &[&str]| -> Result<()> {
+            let out = std::process::Command::new("openssl").current_dir(&dir.0).args(args).output()?;
+            anyhow::ensure!(out.status.success(), "cannot generate temporary loopback certificate");
+            Ok(())
+        };
+        openssl(&["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-subj", "/CN=MockPhone", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "1"])?;
+        openssl(&["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+            "-subj", "/CN=localhost", "-nodes", "-keyout", "local.key", "-out", "local.csr"])?;
+        openssl(&["x509", "-req", "-in", "local.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-CAcreateserial", "-out", "local.pem", "-days", "1"])?;
+        Ok(OShareInitInfo {
+            client_cert: fs::read_to_string(dir.0.join("local.pem"))?,
+            client_pri_key: fs::read_to_string(dir.0.join("local.key"))?,
+            ca_cert: fs::read_to_string(dir.0.join("ca.pem"))?,
+            ip: "127.0.0.1".into(), port: 0, default_path: String::new(),
+            file_mgr_version: 2000, app_name: "Mock".into(), app_version: "1".into(), permissions: 3
+        })
+    }
+
+    #[tokio::test]
+    async fn router_can_cancel_upload_before_enumeration_and_reuse_server() -> Result<()> {
+        let root = DownloadStage::new(&std::env::temp_dir())?;
+        let dir = root.0.join("资料");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("笔记.txt"), b"hello")?;
+        let mut router = crate::oshare::OShareRouter::default();
+        router.init_info = Some(test_identity()?);
+        let ip = "127.0.0.1".parse()?;
+        let mut request = crate::transfers::Request {
+            id: "1000000000000000001".into(), device: "mock".into(), op: "put".into(),
+            path: dir.to_str().unwrap().into(), target: String::new(), folder: false,
+        };
+        let first = Ticket::new(&request.id, "mock", root.0.join("first"));
+        assert!(router.start_transfer(&request, &first, "Linux", ip, "127.0.0.1").await?.is_none());
+        assert_eq!(router.preparing.len(), 1);
+        first.finish("cancelled", None);
+        let (_, result) = router.preparing.join_next().await.unwrap()?;
+        assert!(result.is_err());
+        assert!(router.upload_server.as_ref().unwrap().tasks.lock().await.is_empty());
+
+        request.id = "1000000000000000002".into();
+        let next = Ticket::new(&request.id, "mock", root.0.join("next"));
+        router.start_transfer(&request, &next, "Linux", ip, "127.0.0.1").await?;
+        let (ticket, result) = router.preparing.join_next().await.unwrap()?;
+        assert_eq!(ticket.id(), request.id);
+        let frame: serde_json::Value = serde_json::from_slice(&result?)?;
+        assert_eq!(frame["body"]["method"], "serverstart");
+        let server = router.upload_server.as_ref().unwrap();
+        assert_eq!(server.tasks.lock().await[&request.id].total_size(), 5);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn thumbnail_requires_correct_phone_ca_and_limited_body() -> Result<()> {
+        let info = test_identity()?;
+        let other = test_identity()?;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let accept = TlsAcceptor::from(build_mtls_server_config(&info)?);
+        let phone = tokio::spawn(async move {
+            assert!(accept.accept(listener.accept().await.unwrap().0).await.is_err());
+            for response in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n4\r\n1234\r\n0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            ] {
+                let mut stream = accept.accept(listener.accept().await.unwrap().0).await.unwrap();
+                let mut buf = vec![0; 1024];
+                let mut n = 0;
+                while !buf[..n].ends_with(b"\r\n\r\n") {
+                    let read = stream.read(&mut buf[n..]).await.unwrap();
+                    assert_ne!(read, 0);
+                    n += read;
+                }
+                assert!(buf[..n].starts_with(b"GET /thumbnail?id=thum&path=YQ== HTTP/1.1\r\nHost: localhost\r\n"));
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let path = "/thumbnail?id=thum&path=YQ==";
+        assert!(https_get_limited(build_mtls_config(&other)?, &info.ip, port, path, 8).await.is_err());
+        let tls = build_mtls_config(&info)?;
+        for _ in 0..2 {
+            assert!(https_get_limited(tls.clone(), &info.ip, port, path, 8).await.is_err());
+        }
+        assert_eq!(https_get_limited(tls, &info.ip, port, path, 8).await?, b"hello");
+        phone.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn real_oshare_tls_websocket_manifest_http_body_ack_and_cancel() -> Result<()> {
+        let dir = DownloadStage::new(&std::env::temp_dir())?;
+        let info = test_identity()?;
+        let server = OShareUploadServer::start(&info, "127.0.0.1".parse()?).await?;
+        let tls = build_mtls_config(&info)?;
+        let tcp = TcpStream::connect(("127.0.0.1", server.port)).await?;
+        let stream = TlsConnector::from(tls.clone()).connect("localhost".try_into()?, tcp).await?;
+        let (mut ws, _) = tokio_tungstenite::client_async("wss://localhost/websocket", stream).await?;
+        let msg = ws.next().await.unwrap()?.into_text()?;
+        assert!(msg.contains("versionNegotiation"));
+        ws.send(Message::Text(r#"ack:0:versionNegotiation?{"version":2,"protocolVersion":4}"#.into())).await?;
+        let path = dir.0.join("示例.txt");
+        let input = " 测试\n".repeat(45000);
+        fs::write(&path, input.as_bytes())?;
+        let t = Ticket::new("1234567890123456789", "TEST", dir.0.join("job.json"));
+        let task = server.queue_files(vec![path.clone()], "Linux", "", Some(t.clone())).await?;
+        let frame = ws.next().await.unwrap()?.into_text()?;
+        assert!(frame.contains(t.id()));
+        let manifest = https_get_bytes(tls.clone(), &info.ip, server.port,
+            &format!("/bigmessage?taskId={}", t.id())).await?;
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest)?;
+        assert_eq!(manifest["fileCount"], 1);
+        let data = https_get_bytes(tls, &info.ip, server.port,
+            &format!("/download?taskId={}&fileId={}", t.id(), task.files[0].file_id)).await?;
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data))?;
+        let mut actual = String::new();
+        zip.by_name("示例.txt")?.read_to_string(&mut actual)?;
+        assert_eq!(actual, input);
+        let read = || -> Result<serde_json::Value> {Ok(serde_json::from_slice(&fs::read(dir.0.join("job.json"))?)?)};
+        assert_eq!(read()?["state"], "confirming");
+        for id in ["unknown",t.id(),t.id()] {
+            let receipt = format!(r#"action:1:status?{{"taskId":"{id}","fileId":"{}","type":101}}"#,task.files[0].file_id);
+            ws.send(Message::Text(receipt)).await?;
+            assert!(ws.next().await.unwrap()?.into_text()?.starts_with("ack:1:status?"));
+            assert!(!t.stopped());
+            assert_eq!(read()?["state"], "confirming");
+        }
+        let ack = format!(r#"action:2:status?{{"taskId":"{}","type":1}}"#, t.id());
+        ws.send(Message::Text(ack)).await?;
+        assert!(ws.next().await.unwrap()?.into_text()?.starts_with("ack:2:status"));
+        tokio::time::timeout(std::time::Duration::from_secs(2), t.terminated()).await?;
+        assert_eq!(read()?["state"], "done");
+        let task = server.queue_files(vec![path], "Linux", "", None).await?;
+        assert!(ws.next().await.unwrap()?.into_text()?.contains(&task.task_id));
+        server.cancel(&task.task_id).await;
+        assert_eq!(ws.next().await.unwrap()?.into_text()?, cancel_message(&task.task_id));
+        let tls = build_mtls_config(&info)?;
+        assert!(https_get_bytes(tls, &info.ip, server.port,
+            &format!("/bigmessage?taskId={}", task.task_id)).await.is_err());
+        Ok(())
+    }
 }
+
+#[cfg(test)]
+#[path = "oshare_download_test.rs"]
+mod download_test;

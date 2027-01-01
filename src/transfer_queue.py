@@ -1,0 +1,246 @@
+"""Peer-bound desktop queue for native OShare transfers."""
+import json
+from pathlib import Path, PurePosixPath
+import secrets
+import tempfile
+import time
+
+from native_backend import validate_line
+from phone_files import storage_path
+
+STATES = {
+    "queued": "排队中", "waiting": "等待设备", "running": "正在传输", "confirming": "等待手机确认",
+    "cancelling": "正在取消", "cancelled": "已取消", "done": "已完成", "failed": "失败",
+    "rejected": "手机已拒绝", "no_space": "手机空间不足",
+    "interrupted": "已中断", "timeout": "确认超时", "submitted": "已提交，未确认",
+}
+ACTIONS = {"下载": "get", "导入": "put", "编辑": "get", "回写": "put_edit", "预览": "get"}
+ACTIVE = {"waiting", "running", "confirming", "cancelling"}
+RETRYABLE = {"cancelled", "failed", "timeout", "interrupted", "no_space", "rejected"}
+
+
+def make_id():
+    return str(10**18 + secrets.randbelow(8 * 10**18))
+
+
+class TransferQueue:
+    """One request per selected top-level item, with at most one in flight per peer.
+
+    Private paths are kept out of QML. On restart an unfinished job requires a
+    manual retry, so reconnecting never sends old documents in the background.
+    """
+    def __init__(self, owner):
+        self.ui = owner
+        self.path = owner.paths.config / "transfer-history.json"
+        self.jobs = []
+        self.activity = {}
+        self.failure_reported = False
+        try:
+            raw = json.loads(self.path.read_text())
+            for job in raw if isinstance(raw, list) else []:
+                if not self.valid_record(job):
+                    continue
+                if job["state"] in ACTIVE or job["state"] == "queued":
+                    job["state"] = "interrupted"
+                self.jobs.append(job)
+                if len(self.jobs) == 200:
+                    break
+        except (OSError, ValueError):
+            pass
+        self.publish(save=False)
+
+    @staticmethod
+    def valid_record(job):
+        return (isinstance(job, dict)
+                and all(isinstance(job.get(k), str) for k in (
+                    "id", "action", "state", "path", "target", "device", "time", "name", "label"))
+                and job["action"] in ACTIONS and job["state"] in STATES
+                and len(job["id"]) == 19 and job["id"].isascii() and job["id"].isdigit()
+                and all(type(job.get(k)) is int and 0 <= job[k] < 2**64 for k in ("total", "bytes"))
+                and Path(job["path"]).is_absolute() and not {"", ".", ".."}.intersection([job["name"]])
+                and Path(job["name"]).name == job["name"])
+
+    def publish(self, save=True):
+        # Keep active work even if a large multi-selection fills the history.
+        final = [job for job in self.jobs if job["state"] not in ACTIVE | {"queued"}]
+        if len(final) > 200:
+            discard = {job["id"] for job in final[200:]}
+            self.jobs = [j for j in self.jobs if j["id"] not in discard]
+        rows = []
+        for job in self.jobs:
+            state = job["state"]
+            total, size = job["total"], job["bytes"]
+            text = STATES[state]
+            if state in ("running", "confirming", "done") and (total or size):
+                text += "  " + self.ui.format_size(size)
+                if state == "running" and total:
+                    text += " / " + self.ui.format_size(total)
+            rows.append(dict(id=job["id"], action=job["action"], name=job["name"], time=job["time"],
+                             label=job["label"], state=state, status=text,
+                             progress=min(1., size / total) if total else -1.,
+                             cancel=state in {"queued", "running", "waiting", "confirming"},
+                             retry=state in RETRYABLE, saved=bool(job.get("saved"))))
+        self.ui.update(self.ui.transfersChanged, transfers=rows,
+                       activeTransfers=sum(j["state"] in ACTIVE | {"queued"} for j in self.jobs))
+        if not save:
+            return
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile("w", dir=self.path.parent, delete=False) as file:
+                tmp = Path(file.name)
+                json.dump(self.jobs, file, ensure_ascii=False)
+            tmp.replace(self.path)
+        except OSError:
+            if not self.failure_reported:
+                self.ui.toast.emit("无法保存传输记录，请检查配置目录")
+                self.failure_reported = True
+        finally:
+            if tmp:
+                tmp.unlink(missing_ok=True)
+
+    def add(self, action, paths, target="", *, device=None, folders=()):
+        if not paths:
+            return False
+        if action not in ACTIONS or len(paths) > 200:
+            raise ValueError("请分批选择文件，每次最多 200 项")
+        if target:
+            if ACTIONS[action] == "get":
+                raise ValueError("下载路径无效")
+            target = storage_path(target, root_allowed=action == "导入")
+        peer = self.ui.active_file_device().casefold()
+        if device and peer != device:
+            raise ValueError("设备已切换，请重新选择文件")
+        stamp = time.strftime("%m-%d %H:%M")
+        jobs = []
+        for name in paths:
+            name = validate_line(str(name))
+            if not Path(name).is_absolute() or not PurePosixPath(name).name or ".." in PurePosixPath(name).parts:
+                raise ValueError("传输路径无效")
+            if ACTIONS[action] != "get" and (Path(name).is_symlink() or not (
+                    Path(name).is_file() or action == "导入" and Path(name).is_dir())):
+                raise ValueError("本地文件已移动或不可用")
+            # A queued write reads this copy when it starts. Multiple saves
+            # before that point need only one more upload of its latest bytes.
+            if action == "回写" and any(
+                    j["action"] == action and j["state"] == "queued" and j["device"] == peer
+                    and j["path"] == name and j["target"] == target for j in self.jobs):
+                continue
+            jobs.append(dict(id=make_id(), action=action, name=PurePosixPath(name).name,
+                             device=peer, label=self.ui.deviceName, time=stamp, path=name,
+                             target=target, state="queued", folder=name in folders, bytes=0, total=0))
+        if jobs:
+            self.jobs[0:0] = reversed(jobs)
+            self.tick(force=True)
+        return True
+
+    def pending_writes(self, device):
+        return {j["target"] for j in self.jobs if j["device"] == device
+                and j["action"] == "回写" and j["state"] in ACTIVE | {"queued"}}
+
+    def tick(self, *, force=False):
+        now = time.monotonic()
+        dirty = force
+        busy = set()
+        for j in self.jobs:
+            if j["state"] not in ACTIVE:
+                continue
+            ident = j["id"]
+            filename = f"transfer-{ident}.json"
+            report = self.ui.paths.read_json(filename)
+            if (isinstance(report, dict) and report.get("id") == ident
+                    and str(report.get("device", "")).casefold() == j["device"]
+                    and isinstance(report.get("state"), str)
+                    and report["state"] in ACTIVE | RETRYABLE | {"done"}
+                    and all(type(report.get(k)) is int and 0 <= report[k] < 2**64 for k in ("bytes", "total"))):
+                if j["state"] != "cancelling" or report["state"] not in ACTIVE:
+                    for key in ("state", "bytes", "total"):
+                        if j[key] != report[key]:
+                            dirty = True
+                            self.activity[ident] = now
+                            j[key] = report[key]
+                if j["state"] not in ACTIVE:
+                    self.activity.pop(ident, None)
+                    (self.ui.paths.runtime / filename).unlink(missing_ok=True)
+                    saved = report.get("saved")
+                    if (j["state"] == "done" and isinstance(saved, str) and Path(saved).name == saved
+                            and saved not in ("", ".", "..") and "\0" not in saved):
+                        j["saved"] = saved
+                    self.ui.transfer_finished(j)
+                    continue
+            if now - self.activity.get(ident, now) > (8 if j["state"] == "cancelling" else 120):
+                self._cancel(j)
+                j["state"] = "timeout"
+                self.activity.pop(ident, None)
+                self.ui.transfer_finished(j)
+                dirty = True
+            else:
+                busy.add(j["device"])
+        for j in reversed(self.jobs):
+            if j["state"] != "queued" or j["device"] in busy:
+                continue
+            if not self.ui.peer_file_ready(j["device"]):
+                continue
+            req = dict(id=j["id"], device=j["device"], op=ACTIONS[j["action"]], path=j["path"], target=j["target"])
+            if j.get("folder") and j["action"] == "下载":
+                req["folder"] = True
+            if self.ui.command("transfer " + json.dumps(req, ensure_ascii=False, separators=(",", ":"))):
+                j["state"] = "waiting"
+                busy.add(j["device"])
+                self.activity[j["id"]] = now
+            else:
+                j["state"] = "failed"
+                self.ui.transfer_finished(j)
+            dirty = True
+        if dirty:
+            self.publish()
+
+    def _cancel(self, job):
+        prefix = f"peer {job['device']} " if self.ui.multiDevice else ""
+        return self.ui.command(prefix + "cancel_transfer " + job["id"])
+
+    def interrupt(self, peer=None):
+        changed = False
+        for j in self.jobs:
+            if j["state"] in ACTIVE | {"queued"} and (peer is None or j["device"] == peer):
+                j["state"] = "interrupted"
+                self.activity.pop(j["id"], None)
+                changed = True
+        if changed:
+            self.publish()
+
+    def local_file(self, job, *, allow_folder=False):
+        name = job.get("saved")
+        if not isinstance(name, str) or name in ("", ".", "..") or Path(name).name != name or "\0" in name:
+            return None
+        path = self.ui.paths.downloads / name
+        return path if not path.is_symlink() and (path.is_file() or allow_folder and path.is_dir()) else None
+
+    def lookup(self, remote_path):
+        for job in self.jobs:
+            if job["device"] == self.ui._active_device and job["path"] == remote_path and job["state"] == "done":
+                path = self.local_file(job)
+                if path:
+                    return path
+        return None
+
+    def act(self, ident, action):
+        if action == "clear":
+            self.jobs = [j for j in self.jobs if j["state"] in ACTIVE | {"queued"}]
+            self.publish()
+            return
+        j = next((job for job in self.jobs if job["id"] == ident), None)
+        if not j:
+            return
+        if action == "cancel":
+            if j["state"] == "queued":
+                j["state"] = "cancelled"
+                self.ui.transfer_finished(j)
+            elif j["state"] in ACTIVE and self._cancel(j):
+                j["state"] = "cancelling"
+                self.activity[ident] = time.monotonic()
+            self.publish()
+        if action == "retry" and j["state"] in RETRYABLE:
+            if j["device"] != self.ui._active_device or not self.ui.peer_file_ready(j["device"]):
+                raise ValueError("请先连接并选中原来的设备")
+            self.add(j["action"], [j["path"]], j["target"], device=j["device"],
+                     folders={j["path"]} if j.get("folder") else ())

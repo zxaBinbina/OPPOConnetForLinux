@@ -430,11 +430,11 @@ impl ConnectCoordinator {
     /// Returns `None` if already connected or another connect attempt for the same IP/PDID is in-flight.
     pub async fn try_acquire(
         self: &Arc<Self>,
-        is_connected: &AtomicBool,
+        is_connected: bool,
         ip: &str,
         device_id: &str,
     ) -> Option<ConnectLease> {
-        if is_connected.load(Ordering::SeqCst) {
+        if is_connected {
             return None;
         }
         let mut keys = Vec::new();
@@ -1314,21 +1314,21 @@ mod tests {
     #[tokio::test]
     async fn connect_coordinator_deduplicates_concurrent_dials() {
         let coord = ConnectCoordinator::new();
-        let connected = AtomicBool::new(false);
+        let mut connected = false;
 
-        let lease1 = coord.try_acquire(&connected, "192.168.1.102", "04810748FDFF").await;
+        let lease1 = coord.try_acquire(connected, "192.168.1.102", "04810748FDFF").await;
         assert!(lease1.is_some());
 
         // Second concurrent attempt to same IP or PDID must be deduplicated
-        assert!(coord.try_acquire(&connected, "192.168.1.102", "").await.is_none());
-        assert!(coord.try_acquire(&connected, "192.168.1.99", "04810748FDFF").await.is_none());
+        assert!(coord.try_acquire(connected, "192.168.1.102", "").await.is_none());
+        assert!(coord.try_acquire(connected, "192.168.1.99", "04810748FDFF").await.is_none());
 
         // Drop lease -> can acquire again
         drop(lease1);
-        assert!(coord.try_acquire(&connected, "192.168.1.102", "04810748FDFF").await.is_some());
+        assert!(coord.try_acquire(connected, "192.168.1.102", "04810748FDFF").await.is_some());
 
         // When already connected -> rejected
-        connected.store(true, Ordering::SeqCst);
-        assert!(coord.try_acquire(&connected, "192.168.1.102", "04810748FDFF").await.is_none());
+        connected = true;
+        assert!(coord.try_acquire(connected, "192.168.1.102", "04810748FDFF").await.is_none());
     }
 }

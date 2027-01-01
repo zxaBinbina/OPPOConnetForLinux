@@ -1,0 +1,170 @@
+import json
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtCore import QCoreApplication
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from native_backend import NativePaths, PHONE_ROOT, file_list_request
+from native_controller import NativeController
+from phone_files import file_operation_request, operation_succeeded, storage_path
+
+FILE = dict(name="报告.txt", path=PHONE_ROOT + "/报告.txt", is_dir=False, recycleId=27)
+DEVICE = "112233445566"
+
+
+class FileOperations(unittest.TestCase):
+    def test_windows_operation_fields(self):
+        target = PHONE_ROOT + "/Documents"
+        for op, code in [("rename", 1), ("new", 2), ("copy", 3), ("move", 4),
+                         ("delete", 5), ("purge", 5), ("restore", 6)]:
+            with self.subTest(op=op):
+                req = file_operation_request(DEVICE, op, [] if op == "new" else [FILE],
+                                             value=target if op in ("copy", "move") else "新名称")
+                self.assertEqual(req["api"], "file.operate")
+                self.assertEqual(req["body"]["deviceId"], DEVICE)
+                b = req["body"]
+                self.assertEqual(b["operateType"], code)
+                if op in ("copy", "move"):
+                    self.assertEqual((b["targetFileInfo"]["data"], b["conflictPolicy"]),
+                                     (target, 3 if op == "copy" else 1))
+                    self.assertEqual(b["sourceFileInfo"][0]["displayName"], FILE["name"])
+                if op in ("rename", "new"):
+                    self.assertEqual(b["targetFileInfo"], {"displayName": "新名称"})
+                if op in ("purge", "delete"):
+                    self.assertEqual(b["option"], 3 if op == "purge" else 2)
+                if op == "restore":
+                    self.assertEqual(b["sourceFileInfo"], [{"recycleId": 27}])
+        for category in (1001, 2050):
+            self.assertEqual(file_list_request(DEVICE, PHONE_ROOT, category=category)["body"]["categoryId"], category)
+
+    def test_no_ambiguous_or_invalid_targets(self):
+        for raw in ["", "/tmp", PHONE_ROOT, PHONE_ROOT + "/../x", PHONE_ROOT + "/Android/data/pkg",
+                    PHONE_ROOT + "/a\nb", "../test", None]:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                storage_path(raw)
+        for op, items, value in [
+            ("new", [], ".."), ("rename", [FILE], "a/b"), ("rename", [FILE, FILE], "x"),
+            ("rename", [FILE], "a\0b"), ("copy", [FILE], FILE["path"] + "/dir"),
+            ("move", [FILE], PHONE_ROOT), ("purge", [dict(FILE, recycleId="")], ""),
+            ("restore", [dict(FILE, recycleId=False)], ""), ("delete", [], ""),
+        ]:
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                file_operation_request(DEVICE, op, items, value=value)
+
+    def test_must_have_positive_operation_result(self):
+        operation_succeeded({"statusCode": 0, "result": {"code": 200}})
+        for res in [{}, {"result": {}}, {"statusCode": 403, "result": {"code": 200}},
+                    {"result": {"code": 501}}, {"result": {"code": 200, "data": {"failCount": 1}}}]:
+            with self.assertRaises(ValueError):
+                operation_succeeded(res)
+
+
+class WorkspaceLoopback(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QCoreApplication.instance() or QCoreApplication([])
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="qt-file-")))
+        paths = NativePaths(*(root / k for k in ("config", "run", "dl", "bin", "log")))
+        paths.prepare()
+        self.state = paths.runtime / "oplus-connectd-state.json"
+        self.state.write_text(json.dumps(dict(device_id=DEVICE, connected=True)))
+        with patch("native_controller.detect_interfaces", return_value=[]):
+            self.c = NativeController(paths, attach=True)
+        self.addCleanup(self.c.shutdown)
+        self.c.timer.stop()
+        self.c.data.update(connected=True, fileReady=True, files=[FILE])
+        self.c._active_device = DEVICE
+        self.c.initial_listing_requested = True
+        self.toasts = []
+        self.c.toast.connect(self.toasts.append)
+        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        listener.settimeout(1)
+        listener.bind(str(paths.runtime / "oshare"))
+        listener.listen()
+        self.c.oshare.connectToServer(str(paths.runtime / "oshare"))
+        self.assertTrue(self.c.oshare.waitForConnected(500))
+        self.peer = self.enterContext(listener.accept()[0])
+        self.peer.settimeout(1)
+        self.reader = self.enterContext(self.peer.makefile("rb"))
+
+    def read(self):
+        self.c.oshare.flush()
+        return json.loads(self.reader.readline())
+
+    def send(self, req, result, **extra):
+        wire = json.dumps(dict(sessionId=req["sessionId"], api=req["api"], result=result, **extra))
+        self.peer.sendall((wire + "\n").encode())
+        self.assertTrue(self.c.oshare.waitForReadyRead(500))
+
+    def test_mutation_is_bound_to_snapshot_device_and_session(self):
+        c = self.c
+        self.assertTrue(c.fileAction("rename", [0], "note.txt", 0))
+        command = self.read()
+        self.assertTrue(c.fileBusy)
+        self.assertFalse(c.fileAction("delete", [0], "", 0))
+        self.send(command, {"code": 200}, deviceId="other")
+        self.assertTrue(c.fileBusy)
+        self.send(command, {"code": 403})
+        self.assertFalse(c.fileBusy)
+        self.assertIn("403", self.toasts[-1])
+        self.assertEqual(c.files, [FILE])
+        c.update(c.filesChanged, files=[dict(FILE, name="replacement")])
+        self.assertFalse(c.fileAction("delete", [0], "", 0))
+        self.state.write_text('{"connected":true,"device_id":"other"}')
+        self.assertFalse(c.fileAction("delete", [0], "", c.fileRevision))
+
+    def test_clipboard_and_success_refresh(self):
+        c = self.c
+        self.assertTrue(c.fileAction("cut", [0], "", 0))
+        c.data.update(remotePath=PHONE_ROOT + "/Documents", files=[])
+        self.assertTrue(c.fileAction("paste", [], "", 0))
+        request = self.read()
+        self.assertEqual(request["body"]["operateType"], 4)
+        self.send(request, {"code": 200})
+        self.assertEqual(c.clipboardLabel, "")
+        self.assertEqual(self.read()["api"], "file.path.list")
+        self.assertEqual(self.read()["api"], "file.category.query")
+
+    def test_timeout_and_edited_file_protection(self):
+        c = self.c
+        c.pending_edits[FILE["path"]] = {}
+        self.assertFalse(c.fileAction("delete", [0], "", 0))
+        c.pending_edits.clear()
+        self.assertTrue(c.fileAction("delete", [0], "", 0))
+        pending = self.read()
+        c.workspace.check_timeout(time.monotonic() + 65)
+        self.assertFalse(c.fileBusy)
+        self.send(pending, {"code": 200})
+        self.assertNotIn("成功", self.toasts[-1])
+
+    def test_search_handles_stale_partial_and_out_of_order_answers(self):
+        c = self.c
+        c.searchPhone("first")
+        old, _ = self.read(), self.read()
+        c.searchPhone("照片")
+        doc, pics = self.read(), self.read()
+        self.assertEqual(doc["body"]["searchWord"], "照片")
+        self.send(old, {"file": [FILE]})
+        self.send(pics, {"gallery": [dict(FILE, path=PHONE_ROOT + "/照片.jpg")]})
+        self.assertTrue(c.loading)
+        self.send(doc, {"file": [dict(FILE, path=PHONE_ROOT + "/照片.jpg"), FILE]})
+        self.assertEqual(len(c.files), 2)
+        self.assertFalse(c.loading)
+        c.searchPhone("only")
+        doc, pics = self.read(), self.read()
+        self.send(doc, {"file": [FILE]})
+        c.workspace.check_timeout(time.monotonic() + 61)
+        self.assertIn("部分", c.fileHint)
+        self.send(pics, {"gallery": [FILE]})
+        self.assertEqual(len(c.files), 1)
+        c.endSearch()
+        self.assertEqual(c.files, [FILE])
+        self.assertEqual(self.read()["api"], "file.path.list")

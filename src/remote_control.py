@@ -11,7 +11,8 @@ import secrets
 import tempfile
 
 
-REMOTE_DEFAULTS = {"enabled": False, "allow_password": True, "lock_after_end": True, "password": ""}
+REMOTE_DEFAULTS = {"enabled": False, "allow_password": True, "lock_after_end": True, "password": "",
+                   "share_directory": "", "share_identity": "", "clipboard": False, "unlock_prompt": False}
 
 
 class RemoteSettingsStore:
@@ -32,6 +33,17 @@ class RemoteSettingsStore:
 
     def save(self, **changes) -> dict:
         data = self.load()
+        if "share_identity" in changes:
+            raise ValueError("共享文件夹标识由系统生成")
+        if "share_directory" in changes:
+            data["share_identity"] = ""
+        if changes.get("share_directory"):
+            from remote_library import RemoteLibrary
+            try:
+                with RemoteLibrary(changes["share_directory"]) as library:
+                    data["share_identity"] = library.identity
+            except OSError as error:
+                raise ValueError("共享目录不可用，请选择有读取权限的普通文件夹") from error
         for key, value in changes.items():
             if key not in REMOTE_DEFAULTS or not isinstance(value, type(REMOTE_DEFAULTS[key])):
                 raise ValueError("invalid remote setting")

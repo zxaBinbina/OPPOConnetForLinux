@@ -14,6 +14,7 @@ from PySide6.QtNetwork import QLocalSocket
 
 from native_backend import (
     NativePaths,
+    LanInterface,
     PROJECT_ROOT,
     PHONE_ROOT,
     FILE_CATEGORIES,
@@ -35,7 +36,9 @@ from notes_client import build_bridge_script
 from account_bridge import AccountBridge
 from remote_control import detect_remote_control_status, open_krdp_settings, set_krdp_running
 from remote_bridge import RemoteBridge
-
+from phone_files import FileWorkspace
+from phone_thumbnails import PhoneThumbnails
+from transfer_queue import TransferQueue
 
 
 def value_property(name, kind, signal):
@@ -44,9 +47,13 @@ def value_property(name, kind, signal):
 
 class NativeController(QObject):
     connectionChanged = Signal()
+    deviceSwitched = Signal()
     filesChanged = Signal()
+    fileActionsChanged = Signal()
     recentChanged = Signal()
     transfersChanged = Signal()
+    previewReady = Signal(str, str, str, str)
+    thumbnailReady = Signal(int, int, str)
     editsChanged = Signal()
     notificationsChanged = Signal()
     preferencesChanged = Signal()
@@ -63,6 +70,12 @@ class NativeController(QObject):
     accountLoginFinished = Signal()
 
     connected = value_property("connected", bool, connectionChanged)
+    multiDevice = value_property("multiDevice", bool, connectionChanged)
+    connectionHint = value_property("connectionHint", str, connectionChanged)
+    usbChoices = value_property("usbChoices", "QVariantList", connectionChanged)
+    connecting = value_property("connecting", bool, connectionChanged)
+    onlineCount = value_property("onlineCount", int, connectionChanged)
+    transport = value_property("transport", str, connectionChanged)
     hasPaired = value_property("hasPaired", bool, connectionChanged)
     running = value_property("running", bool, connectionChanged)
     fileReady = value_property("fileReady", bool, connectionChanged)
@@ -76,6 +89,7 @@ class NativeController(QObject):
     qrUrl = value_property("qrUrl", str, connectionChanged)
     status = value_property("status", str, connectionChanged)
     transfers = value_property("transfers", "QVariantList", transfersChanged)
+    activeTransfers = value_property("activeTransfers", int, transfersChanged)
     files = value_property("files", "QVariantList", filesChanged)
     recentFiles = value_property("recentFiles", "QVariantList", recentChanged)
     recentHint = value_property("recentHint", str, recentChanged)
@@ -87,6 +101,10 @@ class NativeController(QObject):
     pageNumber = value_property("pageNumber", int, filesChanged)
     hasNextPage = value_property("hasNextPage", bool, filesChanged)
     fileHint = value_property("fileHint", str, filesChanged)
+    fileRevision = value_property("fileRevision", int, filesChanged)
+    fileBusy = value_property("fileBusy", bool, fileActionsChanged)
+    clipboardLabel = value_property("clipboardLabel", str, fileActionsChanged)
+    searchWord = value_property("searchWord", str, fileActionsChanged)
     watchedEditCount = value_property("watchedEditCount", int, editsChanged)
     watchedEditLabel = value_property("watchedEditLabel", str, editsChanged)
     notifications = value_property("notifications", "QVariantList", notificationsChanged)
@@ -123,6 +141,13 @@ class NativeController(QObject):
     remotePassword = value_property("remotePassword", str, remoteChanged)
     remoteAllowPassword = value_property("remoteAllowPassword", bool, remoteChanged)
     remoteLockAfterEnd = value_property("remoteLockAfterEnd", bool, remoteChanged)
+    remoteShare = value_property("remoteShare", str, remoteChanged)
+    remoteClipboard = value_property("remoteClipboard", bool, remoteChanged)
+    remoteUnlockPrompt = value_property("remoteUnlockPrompt", bool, remoteChanged)
+    remoteFilesReady = value_property("remoteFilesReady", bool, remoteChanged)
+    remoteFileOnly = value_property("remoteFileOnly", bool, remoteChanged)
+    remoteSending = value_property("remoteSending", bool, remoteChanged)
+    remoteTransfer = value_property("remoteTransfer", str, remoteChanged)
     remotePeer = value_property("remotePeer", str, remoteChanged)
     remoteHistory = value_property("remoteHistory", "QVariantList", remoteChanged)
     logs = value_property("logs", str, logsChanged)
@@ -143,10 +168,12 @@ class NativeController(QObject):
         interface = self.interfaces[0] if self.interfaces else None
         account_session = self.account_store.load_session()
         account = self.account_store.public_state(account_session)
-        self.data = dict(devices=[], connected=False, hasPaired=False, running=False, fileReady=False, deviceName="手机",
+        self.data = dict(multiDevice=False, connecting=False, usbChoices=[], connectionHint="", onlineCount=0,
+                         transport="", devices=[], connected=False, hasPaired=False, running=False, fileReady=False, deviceName="手机",
                          peer="", computerName=socket.gethostname(), networkName=(interface.ssid or interface.name) if interface else "未连接网络",
                          qrUrl="", status="正在启动连接服务", files=[], recentFiles=[], recentHint="暂无文件",
-                         transfers=[], remotePath=PHONE_ROOT, loading=False,
+                         transfers=[], activeTransfers=0, remotePath=PHONE_ROOT, loading=False,
+                         fileRevision=0, fileBusy=False, clipboardLabel="", searchWord="",
                          fileCategory=0, fileSort=0, albumName="", pageNumber=1, hasNextPage=False, fileHint="连接手机后，查看和管理手机文件",
                          watchedEditCount=0, watchedEditLabel="",
                          accountLoggedIn=account["logged_in"], accountName=account["name"],
@@ -160,6 +187,7 @@ class NativeController(QObject):
                          notifications=[], clipboardOn=True, notificationsOn=True, hideDetails=False, autoConnect=True,
                          autoConnectHint="自动发现并连接同账号设备", logs="")
         self._remote_bridge = RemoteBridge(paths, attach=attach, parent=self)
+        self._remote_send_session = ""
         self._remote_bridge.changed.connect(self._sync_remote_state)
         self._remote_bridge.message.connect(self.toast.emit)
         self._sync_remote_state()
@@ -171,8 +199,18 @@ class NativeController(QObject):
         except (OSError, ValueError):
             pass
         self._targets = []
+        self._pending_device_action = None
+        self._connection_sequence = None
+        self._usb_serials = []
         self._album_key = ""
         self._active_device = ""
+        self._selection = None
+        self._upload_target = None
+        self.workspace = FileWorkspace(self)
+        self.thumbnails = PhoneThumbnails(self)
+        self._tracked = False
+        self._ready_peers = set()
+        self.transfer_queue = TransferQueue(self)
         self.data.update(self._device_list(False, ""))
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -205,6 +243,8 @@ class NativeController(QObject):
 
     def update(self, signal, **values):
         if any(self.data.get(key) != value for key, value in values.items()):
+            if "files" in values:
+                self.data["fileRevision"] += 1
             self.data.update(values)
             signal.emit()
 
@@ -219,8 +259,8 @@ class NativeController(QObject):
                 return
             self.poll()
             return
-        if not self.interfaces or not self.paths.binary.is_file():
-            self.update(self.connectionChanged, status="请检查局域网连接和原生后端构建")
+        if not self.paths.binary.is_file():
+            self.update(self.connectionChanged, status="请检查原生连接服务是否已构建")
             return
         if self.process.state() != QProcess.ProcessState.NotRunning:
             return
@@ -229,7 +269,7 @@ class NativeController(QObject):
         self.initial_listing_requested = False
         self.oshare.abort()
         self.requests.clear()
-        for name in ["state", "files", "capabilities", "notifs", "screen"]:
+        for name in ["state", "files", "capabilities", "notifs", "screen", "connection"]:
             (self.paths.runtime / f"oplus-connectd-{name}.json").unlink(missing_ok=True)
         if self.log_handle:
             self.log_handle.close()
@@ -242,7 +282,8 @@ class NativeController(QObject):
             environment.insert(key, value)
         environment.insert("NO_COLOR", "1")
         self.process.setProcessEnvironment(environment)
-        self.process.start(str(self.paths.binary), self.paths.arguments(self.interfaces[0], self.data["computerName"]))
+        interface = self.interfaces[0] if self.interfaces else LanInterface("lo", "127.0.0.1", 8)
+        self.process.start(str(self.paths.binary), self.paths.arguments(interface, self.data["computerName"]))
 
     @Slot()
     def restart(self):
@@ -257,6 +298,7 @@ class NativeController(QObject):
             QTimer.singleShot(2000, lambda: self.process.kill() if self.restart_pending else None)
 
     def finished(self, code, _status):
+        self.transfer_queue.interrupt()
         self._clear_files()
         self.update(self.connectionChanged, **self._device_list(False, ""), running=False,
                     connected=False, fileReady=False, qrUrl="", status=f"连接服务已停止（{code}）")
@@ -272,7 +314,7 @@ class NativeController(QObject):
         if useful.strip():
             self.data["logs"] = (self.data["logs"] + "\n" + useful)[-14000:]
 
-    def _device_list(self, connected, current_id):
+    def _device_list(self, connected, current_id, online=()):
         # Only display names and status belong in the QML model.
         try:
             store = json.loads((self.paths.config / "paired_devices.json").read_text())
@@ -287,13 +329,23 @@ class NativeController(QObject):
                 current_id = next(iter(paired))
             current_id = next((key for key in paired if key.casefold() == current_id.casefold()), current_id)
             paired.setdefault(current_id, "手机")
-        self._targets = sorted(paired, key=lambda key: key != current_id)
-        devices = [{"name": paired[key], "connected": connected and key == current_id} for key in self._targets]
+        ids = {key.casefold(): key for key in paired}
+        if connected:
+            for key in online:
+                if key not in ids:
+                    paired[key] = "手机"
+        self._targets = sorted(paired, key=lambda key: (key != current_id, key.casefold() not in online))
+        devices = [{"name": paired[key], "connected": connected and (key == current_id or key.casefold() in online)}
+                   for key in self._targets]
         return dict(devices=devices, hasPaired=bool(devices),
                     deviceName=devices[0]["name"] if devices else "手机")
 
     def _clear_files(self):
+        self._upload_target = None
         self.requests.clear()
+        self.thumbnails.clear()
+        self.workspace.reset()
+        self.data["fileRevision"] += 1
         self._recent_timeout.stop()
         self._recent_session = None
         self.update(self.recentChanged, recentFiles=[], recentHint="暂无文件")
@@ -313,21 +365,42 @@ class NativeController(QObject):
         capability = self.paths.read_json("oplus-connectd-capabilities.json", {}) if running else {}
         connected = bool(state.get("connected"))
         device_id = str(state.get("device_id") or "").casefold() if connected else ""
-        file_ready = connected and bool(capability.get("file_ready"))
-        if self.connected and (not connected or self._active_device != device_id
-                               or (self.fileReady and not file_ready)):
+        multi = state.get("multi_device") is True
+        if multi:
+            capability = state  # Same atomic snapshot as the active device.
+        online = {str(p["device_id"]).casefold(): p for p in (state.get("devices") or [])
+                  if connected and isinstance(p, dict) and p.get("device_id")}
+        file_ready = (connected and bool(capability.get("file_ready"))
+                      and str(capability.get("device_id") or device_id).casefold() == device_id)
+        self._tracked = file_ready and capability.get("transfer_api") == 1
+        self.thumbnails.enabled = file_ready and capability.get("thumbnail_api") == 1
+        self._ready_peers = {key for key, p in online.items() if p.get("file_ready") and p.get("transfer_api") == 1}
+        if self._tracked:
+            self._ready_peers.add(device_id)
+        selection = state.get("selection") if multi else None
+        switched = self.connected and (self._active_device != device_id or self._selection != selection)
+        if switched or self.connected and (not connected or self.fileReady and not file_ready):
             self._clear_files()
         self._active_device = device_id
+        self._selection = selection
         qr = ""
         qr_file = self.paths.runtime / "oplus-connectd-qr.svg"
         try:
-            if running:
+            if running and (self.interfaces or self.attach):
                 qr = QUrl.fromLocalFile(str(qr_file)).toString() + f"?v={qr_file.stat().st_mtime_ns}"
         except OSError:
             pass
         self.update(self.connectionChanged, running=running, connected=connected, fileReady=file_ready,
-                    **self._device_list(connected, device_id), peer=state.get("peer", ""), qrUrl=qr,
+                    **self._device_list(connected, device_id, online), peer=state.get("peer", ""), qrUrl=qr,
+                    multiDevice=multi, onlineCount=len(online) or int(connected), transport=state.get("transport", ""),
                     status="已连接" if connected else "等待手机连接" if running else "连接服务未运行")
+        if switched:
+            self.deviceSwitched.emit()
+        self.transfer_queue.tick()
+        self.thumbnails.tick()
+        for peer in {j["device"] for j in self.transfer_queue.jobs} - self._ready_peers:
+            self.transfer_queue.interrupt(peer)
+        self._connection_result(running)
         self.maybe_reconnect()
         if running and self.oshare.state() == QLocalSocket.LocalSocketState.UnconnectedState:
             socket_path = self.paths.runtime / "oplus-connectd-oshare.sock"
@@ -363,6 +436,7 @@ class NativeController(QObject):
             self.refreshRemoteStatus()
         notices = self.paths.read_json("oplus-connectd-notifs.json", []) if connected else []
         self.update(self.notificationsChanged, notifications=notices)
+        self.workspace.check_timeout(time.monotonic())
         if self.data["loading"] and time.monotonic() > self.request_deadline:
             self.requests.clear()
             self.update(self.filesChanged, loading=False, fileHint="读取超时，请确认手机已允许文件访问后重试")
@@ -392,22 +466,60 @@ class NativeController(QObject):
         if self.data["fileReady"] and not self.initial_listing_requested and self.oshare.state() == QLocalSocket.LocalSocketState.ConnectedState:
             self.initial_listing_requested = self.request_files(1)
 
+    def active_file_device(self):
+        state = self.paths.read_json("oplus-connectd-state.json", {})
+        device = str(state.get("device_id") or "")
+        if (not self.fileReady or not state.get("connected") or device.casefold() != self._active_device
+                or self.multiDevice and (not device or not state.get("file_ready")
+                                         or state.get("selection") != self._selection)):
+            raise ValueError("设备已切换，请重新选择文件")
+        return device
+
+    def _listing_device(self):
+        # Old single-device backends could omit the identity entirely.
+        return self.active_file_device() if self._active_device or self.multiDevice else ""
+
+    def write_file_request(self, request):
+        if self.oshare.state() != QLocalSocket.LocalSocketState.ConnectedState:
+            return False
+        data = (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        return len(data) <= 60 * 1024 and self.oshare.write(data) == len(data)
+
+    def extend_file_timeout(self, seconds):
+        self.request_deadline = time.monotonic() + seconds
+
+    @Slot(str, "QVariantList", str, int, result=bool)
+    def fileAction(self, action, indices, value, revision):
+        try:
+            self.workspace.perform(action, indices, value, revision, time.monotonic())
+            return True
+        except ValueError as error:
+            self.toast.emit(str(error))
+            return False
+
+    @Slot(str)
+    def searchPhone(self, term):
+        self.workspace.start_search(term)
+
+    @Slot()
+    def endSearch(self):
+        self.workspace.leave_search()
+
     def request_files(self, page=1):
         if not self.data["fileReady"]:
             self.toast.emit("请先连接手机并授予文件访问权限")
             return False
         if self.oshare.state() != QLocalSocket.LocalSocketState.ConnectedState:
             return False
-        state = self.paths.read_json("oplus-connectd-state.json", {})
         try:
-            request = file_list_request(state.get("device_id", ""), self.data["remotePath"], page,
+            request = file_list_request(self._listing_device(), self.data["remotePath"], page,
                                         category=self.fileCategory, bucket=self._album_key, sort_order=self.fileSort)
         except ValueError as error:
             self.toast.emit(str(error))
             return False
         self.requests.clear()
         self.requests[request["sessionId"]] = (self.data["remotePath"], page)
-        if self.oshare.write((json.dumps(request, ensure_ascii=False) + "\n").encode()) < 0:
+        if not self.write_file_request(request):
             self.requests.clear()
             self.update(self.filesChanged, loading=False, fileHint="无法读取手机文件，请刷新重试")
             return False
@@ -422,10 +534,13 @@ class NativeController(QObject):
         if not self.fileReady or self.oshare.state() != QLocalSocket.LocalSocketState.ConnectedState:
             self.update(self.recentChanged, recentHint="等待手机文件服务就绪")
             return
-        state = self.paths.read_json("oplus-connectd-state.json", {})
-        request = file_list_request(state.get("device_id", ""), PHONE_ROOT, page_size=3, category=2048, sort_order=9)
+        try:
+            request = file_list_request(self._listing_device(), PHONE_ROOT, page_size=3, category=2048, sort_order=9)
+        except ValueError:
+            self._recent_failed()
+            return
         self._recent_session = request["sessionId"]
-        if self.oshare.write((json.dumps(request) + "\n").encode()) < 0:
+        if not self.write_file_request(request):
             self._recent_failed()
             return
         self.update(self.recentChanged, recentHint="正在读取最近文件…")
@@ -447,8 +562,12 @@ class NativeController(QObject):
                 continue
             if not isinstance(message, dict):
                 continue
+            if message.get("deviceId") and self._active_device and str(message["deviceId"]).casefold() != self._active_device:
+                continue
             session = message.get("sessionId")
             if not isinstance(session, str):
+                continue
+            if self.thumbnails.handle(session, message) or self.workspace.handle(session, message):
                 continue
             if session == self._recent_session:
                 self._recent_timeout.stop()
@@ -468,13 +587,18 @@ class NativeController(QObject):
                 items = normalize_file_response(message, path)
                 if self.fileSort == 0:
                     items.sort(key=lambda item: (not item["is_dir"], item["name"].casefold()))
-                for item in items:
-                    item["sizeLabel"] = "" if item["is_dir"] else self.format_size(item["size"])
-                    item["typeLabel"] = "文件夹" if item["is_dir"] else (PurePosixPath(item["name"]).suffix[1:].upper() or "文件")
+                self.describe_files(items)
+                if not items and page > 1 and self.request_files(page - 1):
+                    continue
                 self.update(self.filesChanged, files=items, remotePath=path, pageNumber=page, hasNextPage=len(items) >= 200,
                             loading=False, fileHint=f"共 {len(items)} 项")
             except ValueError as error:
                 self.update(self.filesChanged, loading=False, fileHint=str(error))
+
+    def describe_files(self, items):
+        for item in items:
+            item["sizeLabel"] = "" if item["is_dir"] else self.format_size(item["size"])
+            item["typeLabel"] = "文件夹" if item["is_dir"] else (PurePosixPath(item["name"]).suffix[1:].upper() or "文件")
 
     @staticmethod
     def format_size(size):
@@ -490,9 +614,13 @@ class NativeController(QObject):
 
     @Slot()
     def refreshFiles(self):
-        self.request_files(1)
+        if self.searchWord:
+            self.searchPhone(self.searchWord)
+        else:
+            self.request_files(self.pageNumber)
 
     def _browse(self, category, *, path=PHONE_ROOT, album="", key=""):
+        self.workspace.leave_search(refresh=False)
         self._album_key = key
         self.requests.clear()
         self.update(self.filesChanged, fileCategory=category, albumName=album,
@@ -539,11 +667,19 @@ class NativeController(QObject):
             self._browse(1, album=item["name"], key=item["bucket"])
         elif item["is_dir"]:
             self.goPath(item["path"])
+        elif self._tracked and self.preview_kind(item["name"]):
+            self.previewFile(index)
         else:
             self.download(index)
 
     def command(self, text):
         try:
+            verb = text.partition(" ")[0]
+            if self.multiDevice and verb not in {"account", "senseless", "connect", "discovery", "peer",
+                                                 "transfer", "cancel_transfer", "forget"}:
+                if not self._active_device:
+                    raise ValueError("请先选择已连接的设备")
+                text = f"peer {self._active_device} {text}"
             send_control(self.paths, text)
             return True
         except (OSError, ValueError) as error:
@@ -554,18 +690,96 @@ class NativeController(QObject):
     def reconnect(self):
         self.command("connect")
 
+    def _connection_result(self, running):
+        event = self.paths.read_json("oplus-connectd-connection.json", {}) if running else {}
+        seq = event.get("seq") if isinstance(event, dict) else None
+        if seq == self._connection_sequence:
+            return
+        self._connection_sequence = seq
+        status = event.get("status") if seq else "idle"
+        messages = {
+            "connecting": "正在连接设备…", "usb_confirm": "请在手机上确认连接",
+            "usb_authorize": "请解锁手机并允许这台电脑进行 USB 调试，然后重试",
+            "adb_missing": "ADB 不可用，请安装 Android platform-tools 并检查权限",
+            "usb_missing": "未检测到已授权的 USB 设备，请检查数据线和 USB 调试",
+            "usb_choose": "请选择要连接的 USB 设备",
+            "usb_busy": "已有 USB 连接，请先断开再试",
+            "usb_mapping": "无法建立 USB 端口转发，请检查 ADB 连接或端口占用",
+            "usb_failed": "USB 连接失败，请检查手机互联服务和授权，已连接的设备请先断开",
+            "failed": "连接失败，请确认设备在线并已在手机上允许连接",
+            "no_target": "未找到设备地址，请连接同一网络或使用扫码、USB 连接",
+            "busy": "设备已连接或正在连接", "cancelled": "已取消本次连接", "timeout": "设备连接超时",
+            "forget_busy": "请先断开该设备再删除配对记录", "forgotten": "已删除本机配对记录",
+            "forget_failed": "删除配对记录失败，请重试",
+        }
+        hint = messages.get(status, "")
+        devices = [d for d in event.get("usb", []) if isinstance(d, dict) and d.get("serial")] if status == "usb_choose" else []
+        self._usb_serials = [str(d["serial"]) for d in devices]
+        choices = [f"{d.get('model') or 'Android'} · {serial[-4:]}" for d, serial in zip(devices, self._usb_serials)]
+        self.update(self.connectionChanged, connecting=status in ("connecting", "usb_confirm"),
+                    connectionHint=hint, usbChoices=choices)
+        if hint and not self.connecting:
+            self.toast.emit(hint)
+
     @Slot(int)
     def connectDevice(self, index):
-        if self.connected or not 0 <= index < len(self._targets):
+        if not 0 <= index < len(self._targets) or self.connected and not self.multiDevice:
             return
-        command = "connect" if len(self._targets) == 1 else "connect " + self._targets[index]
+        target = self._targets[index]
+        if self.connected and index < len(self.devices) and self.devices[index]["connected"]:
+            if index == 0:
+                return
+            if self.castActive or self.expandActive:
+                self.toast.emit("请先结束投屏或屏幕协同再切换设备")
+                return
+            self.command("select " + target)
+            return
+        command = "connect" if len(self._targets) == 1 and not self.multiDevice else "connect " + target
         if self.command(command):
             self.toast.emit("已发起连接，请在设备上确认")
 
     @Slot()
     def connectUsb(self):
-        if not self.connected and self.hasPaired and self.command("connect usb"):
-            self.toast.emit("已发起 USB 连接，请在手机上确认")
+        if self.connecting:
+            return
+        if self.command("connect usb"):
+            self.toast.emit("正在检测已授权的 USB 设备")
+
+    @Slot(int)
+    def chooseUsb(self, index):
+        if 0 <= index < len(self._usb_serials) and not self.connecting:
+            self.command("connect usb " + self._usb_serials[index])
+
+    @Slot(int, str, result=bool)
+    def prepareDeviceAction(self, index, action):
+        self._pending_device_action = None
+        if action not in ("disconnect", "forget") or not 0 <= index < len(self.devices):
+            return False
+        if self.devices[index]["connected"] != (action == "disconnect"):
+            return False
+        if not self.multiDevice and action == "disconnect" and index == 0:
+            self._pending_device_action = ("disconnect", self._active_device)
+        elif self.multiDevice and index < len(self._targets):
+            self._pending_device_action = (action, self._targets[index])
+        return self._pending_device_action is not None
+
+    @Slot()
+    def confirmDeviceAction(self):
+        pending, self._pending_device_action = self._pending_device_action, None
+        if not pending:
+            return
+        action, target = pending
+        if not self.multiDevice:
+            if action == "disconnect" and self._active_device == target:
+                self.disconnect()
+            return
+        if target not in self._targets:
+            return
+        index = self._targets.index(target)
+        if self.devices[index]["connected"] != (action == "disconnect"):
+            self.toast.emit("设备状态已变化，请重新选择")
+            return
+        self.command(f"peer {target} disconnect" if action == "disconnect" else "forget " + target)
 
     @Slot()
     def refreshDevices(self):
@@ -573,7 +787,7 @@ class NativeController(QObject):
             self.restart()
         else:
             self.poll()
-            if self.autoConnect and not self.connected and self.accountLoggedIn:
+            if self.autoConnect and (self.multiDevice or not self.connected) and self.accountLoggedIn:
                 self.command("senseless")
             self.toast.emit("已刷新设备列表")
 
@@ -582,9 +796,107 @@ class NativeController(QObject):
         self.command("disconnect")
 
     def _record_transfer(self, action, paths):
-        records = [{"name": PurePosixPath(path).name, "action": action, "time": time.strftime("%H:%M")}
+        records = [{"name": PurePosixPath(path).name, "action": action, "time": time.strftime("%H:%M"),
+                    "label": self.deviceName, "status": "已提交，未确认", "state": "submitted",
+                    "progress": -1, "cancel": False, "retry": False, "saved": False, "id": ""}
                    for path in paths]
         self.update(self.transfersChanged, transfers=(records + self.transfers)[:100])
+
+    def peer_file_ready(self, peer):
+        return peer in self._ready_peers
+
+    @Slot(str, str)
+    def transferAction(self, ident, action):
+        try:
+            if action == "locate":
+                job = next((j for j in self.transfer_queue.jobs if j["id"] == ident and j["state"] == "done"), {})
+                path = self.transfer_queue.local_file(job, allow_folder=True)
+                if not path:
+                    raise ValueError("找不到下载副本，文件可能已移动")
+                # Reveal the file without launching any program associated with it.
+                if not QProcess.startDetached("dolphin", ["--select", str(path)])[0]:
+                    self.openDownloads()
+                return
+            self.transfer_queue.act(ident, action)
+        except (OSError, ValueError) as error:
+            self.toast.emit(str(error))
+
+    @staticmethod
+    def preview_kind(name):
+        suffix = Path(name).suffix.lower()
+        if suffix in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".heic"):
+            return "image"
+        if suffix in (".mp4", ".mov", ".mkv", ".avi", ".webm", ".3gp", ".m4v"):
+            return "video"
+        if suffix in (".wav", ".aac", ".mp3", ".m4a", ".flac", ".ogg", ".opus"):
+            return "audio"
+        if suffix in (".txt", ".md", ".csv", ".log", ".json", ".xml"):
+            return "text"
+        return ""
+
+    @Slot(str, result=bool)
+    def canOpenFile(self, name):
+        return bool(self.preview_kind(name) or Path(name).suffix.lower() in (
+            ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".rtf"))
+
+    @Slot(int)
+    def previewFile(self, index):
+        if not self._tracked or not 0 <= index < len(self.files):
+            return
+        item = self.files[index]
+        if item["is_dir"] or not self.preview_kind(item["name"]):
+            self.toast.emit("此类型暂不支持内置预览，可保存到电脑后查看")
+            return
+        try:
+            self.transfer_queue.add("预览", [item["path"]])
+            self.toast.emit("正在下载预览副本，可在传输记录中查看进度")
+        except (OSError, ValueError) as error:
+            self.toast.emit(str(error))
+
+    @Slot(int, int, result=str)
+    def fileThumbnail(self, index, revision):
+        return self.thumbnails.get(index, revision)
+
+    def transfer_finished(self, job):
+        action, state = job["action"], job["state"]
+        if job["device"] != self._active_device:
+            return
+        if action == "编辑":
+            self.pending_edits.pop(job["path"], None)
+            self._refresh_edit_summary()
+        if state != "done":
+            if state != "cancelled":
+                self.toast.emit(f"{job['name']} 未确认完成，可在传输记录中重试")
+            return
+        if action in ("导入", "回写"):
+            self.toast.emit(f"手机已确认接收 {job['name']}")
+            if self.remotePath == job["target"] and not self.fileCategory and not self.searchWord:
+                self.refreshFiles()
+            return
+        path = self.transfer_queue.local_file(job)
+        if not path or action not in ("编辑", "预览"):
+            return
+        kind = self.preview_kind(path.name)
+        if path.suffix.casefold() != Path(job["path"]).suffix.casefold():
+            self.toast.emit("收到的文件类型发生变化，请前往接收目录确认")
+            return
+        try:
+            if action == "预览" and kind:
+                text = ""
+                if kind == "text":
+                    with path.open("rb") as f:
+                        raw = f.read(262145)
+                    text = raw[:262144].decode("utf-8-sig", "replace")
+                    if len(raw) > 262144:
+                        text += "\n…（仅预览前 256 KB）"
+                self.previewReady.emit(kind, path.name, QUrl.fromLocalFile(str(path)).toString(), text)
+            elif action == "编辑" and self.canOpenFile(path.name) and self.watch_local_edit(path, job["path"], job["name"]):
+                if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                    self.watched_edits.pop(str(path), None)
+                    self._refresh_edit_summary()
+                    self.toast.emit("无法打开编辑器，请检查默认应用")
+        except OSError as error:
+            self.toast.emit(str(error))
 
     @Slot(int)
     def download(self, index):
@@ -593,26 +905,55 @@ class NativeController(QObject):
     @Slot(int)
     def downloadRecent(self, index):
         if self.fileReady and 0 <= index < len(self.recentFiles):
-            self._download_paths([self.recentFiles[index]["path"]])
+            self._download_items([self.recentFiles[index]])
 
     @Slot("QVariantList")
     def downloadFiles(self, indices):
         if not self.fileReady:
             return
-        paths = [self.files[i]["path"] for i in indices if isinstance(i, int) and 0 <= i < len(self.files)
-                 and not self.files[i].get("bucket")]
-        self._download_paths(paths)
+        self._download_items([self.files[i] for i in indices if type(i) is int and 0 <= i < len(self.files)
+                              and not self.files[i].get("bucket")])
 
-    def _download_paths(self, paths):
+    def _download_items(self, items):
+        paths = [item["path"] for item in items]
         try:
+            if self._tracked:
+                folders = {item["path"] for item in items if item.get("is_dir")}
+                if self.transfer_queue.add("下载", paths, folders=folders):
+                    self.toast.emit("已加入下载队列")
+                return
             if paths and self.command(file_command("get", paths)):
                 self._record_transfer("下载", paths)
                 self.toast.emit("下载请求已提交，完成后可在接收目录打开")
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             self.toast.emit(str(error))
 
     @Slot("QVariantList")
     def upload(self, urls):
+        self.uploadTo(urls, "")
+
+    @Slot(str, result=bool)
+    def beginUpload(self, folder):
+        self._upload_target = None
+        try:
+            self._upload_target = self._listing_device().casefold(), self._selection, folder
+            return True
+        except ValueError as error:
+            self.toast.emit(str(error))
+            return False
+
+    @Slot("QVariantList")
+    def finishUpload(self, urls):
+        target, self._upload_target = self._upload_target, None
+        if not urls:
+            return
+        if not target or target[:2] != (self._active_device, self._selection):
+            self.toast.emit("设备已切换，请重新选择要发送的文件")
+            return
+        self.uploadTo(urls, target[2])
+
+    @Slot("QVariantList", str)
+    def uploadTo(self, urls, folder):
         if not self.fileReady:
             self.toast.emit("请先连接手机并授予文件访问权限")
             return
@@ -622,9 +963,15 @@ class NativeController(QObject):
                 parsed = QUrl(url) if not isinstance(url, QUrl) else url
                 if not parsed.isLocalFile() or not parsed.toLocalFile():
                     raise ValueError("请选择电脑上的本地文件")
-                filename = Path(parsed.toLocalFile()).resolve(strict=True)
+                filename = Path(parsed.toLocalFile())
+                if filename.is_symlink():
+                    raise ValueError("请选择实际文件或文件夹，不能直接发送符号链接")
+                filename = filename.resolve(strict=True)
                 filenames.append(str(filename))
-            if filenames and self.command(file_command("put", filenames)):
+            if self._tracked:
+                if self.transfer_queue.add("导入", filenames, folder):
+                    self.toast.emit("已加入发送队列")
+            elif filenames and self.command(file_command("put", filenames)):
                 self._record_transfer("导入", filenames)
                 self.toast.emit("发送请求已提交，请等待手机完成接收")
         except (OSError, ValueError) as error:
@@ -657,7 +1004,7 @@ class NativeController(QObject):
         self.update(self.editsChanged, watchedEditCount=count, watchedEditLabel=label)
 
     def watch_local_edit(self, local_path: Path, remote_path: str, name: str | None = None) -> bool:
-        if not local_path.is_file():
+        if local_path.is_symlink() or not local_path.is_file() or not self.canOpenFile(local_path.name):
             return False
         stat = local_path.stat()
         self.watched_edits[str(local_path)] = {
@@ -673,8 +1020,10 @@ class NativeController(QObject):
     def check_edit_watches(self):
         now = time.monotonic()
         for remote_path, pending in list(self.pending_edits.items()):
+            if pending.get("tracked"):
+                continue
             local_path = pending["local_path"]
-            if local_path.is_file():
+            if not local_path.is_symlink() and local_path.is_file():
                 try:
                     stat = local_path.stat()
                 except OSError:
@@ -694,16 +1043,29 @@ class NativeController(QObject):
             return
         for key, entry in list(self.watched_edits.items()):
             local_path = Path(key)
+            if local_path.is_symlink():
+                self.watched_edits.pop(key, None)
+                self._refresh_edit_summary()
+                self.toast.emit("编辑副本已变成符号链接，已停止回写")
+                continue
             if not local_path.is_file():
                 continue
             try:
                 stat = local_path.stat()
             except OSError:
                 continue
-            if stat.st_size == 0:
-                continue
             if stat.st_mtime_ns == entry["mtime_ns"] and stat.st_size == entry["size"]:
                 continue
+            if stat.st_size == 0:
+                # Editors may briefly truncate before writing a replacement.
+                # A stable empty document is itself a valid saved edit.
+                if entry.get("empty_mtime") != stat.st_mtime_ns:
+                    entry.update(empty_mtime=stat.st_mtime_ns, empty_since=now)
+                if now - entry["empty_since"] < 1.5:
+                    continue
+            else:
+                entry.pop("empty_mtime", None)
+                entry.pop("empty_since", None)
             try:
                 new_hash = self.file_digest(local_path)
             except OSError:
@@ -712,9 +1074,16 @@ class NativeController(QObject):
             entry["size"] = stat.st_size
             if new_hash == entry["sha256"]:
                 continue
-            entry["sha256"] = new_hash
-            if self.command(edit_upload_command(str(local_path), entry["remote_path"])):
-                self.toast.emit(f"检测到保存，已将修改回写到手机：{entry['name']}")
+            try:
+                if self._tracked:
+                    sent = self.transfer_queue.add("回写", [str(local_path)], entry["remote_path"])
+                else:
+                    sent = self.command(edit_upload_command(str(local_path), entry["remote_path"]))
+                if sent:
+                    entry["sha256"] = new_hash
+                    self.toast.emit(f"已提交回写：{entry['name']}")
+            except (OSError, ValueError) as error:
+                self.toast.emit(str(error))
 
     @Slot(int)
     def editFile(self, index):
@@ -726,8 +1095,26 @@ class NativeController(QObject):
             return
         remote_path = item["path"]
         name = PurePosixPath(remote_path).name or item["name"]
+        if not self.canOpenFile(name):
+            self.toast.emit("此类型不支持自动打开，请下载后在接收目录查看")
+            return
+        if self._tracked:
+            for local, entry in self.watched_edits.items():
+                if entry["remote_path"] == remote_path and not Path(local).is_symlink() and Path(local).is_file():
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(local))
+                    return
+            if remote_path in self.pending_edits:
+                return
+            self.pending_edits[remote_path] = {"tracked": True, "name": name}
+            try:
+                self.transfer_queue.add("编辑", [remote_path])
+            except (OSError, ValueError) as error:
+                self.pending_edits.pop(remote_path, None)
+                self.toast.emit(str(error))
+            self._refresh_edit_summary()
+            return
         local_path = self.paths.downloads / name
-        if local_path.is_file():
+        if local_path.is_file() and not local_path.is_symlink():
             self.watch_local_edit(local_path, remote_path, name)
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(local_path)))
             self.toast.emit(f"已打开 {name}，保存修改后将自动回写到手机")
@@ -749,6 +1136,9 @@ class NativeController(QObject):
 
     @Slot()
     def stopEditWatches(self):
+        for job in self.transfer_queue.jobs:
+            if job["action"] == "编辑" and job["device"] == self._active_device:
+                self.transfer_queue.act(job["id"], "cancel")
         self.pending_edits.clear()
         self.watched_edits.clear()
         self._refresh_edit_summary()
@@ -757,8 +1147,11 @@ class NativeController(QObject):
     @Slot(int)
     def openCopy(self, index):
         if 0 <= index < len(self.data["files"]):
-            filename = self.paths.downloads / PurePosixPath(self.data["files"][index]["path"]).name
-            if filename.is_file():
+            path = self.files[index]["path"]
+            filename = self.transfer_queue.lookup(path) if self._tracked else self.paths.downloads / PurePosixPath(path).name
+            if filename and not self.canOpenFile(filename.name):
+                self.toast.emit("此类型不支持自动打开，请前往接收目录查看")
+            elif filename and not filename.is_symlink() and filename.is_file():
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(filename)))
             else:
                 self.toast.emit("请先下载此文件")
@@ -924,12 +1317,62 @@ class NativeController(QObject):
 
     def _sync_remote_state(self):
         state, settings = self._remote_bridge.state, self._remote_bridge.values
+        transfer = state.get("transfer") or {}
+        label = {"waiting": "等待手机接受", "preparing": "正在准备文件", "offered": "等待接收位置",
+                 "sending": "发送中", "paused": "已暂停", "cancelled": "已取消", "done": "已发送",
+                 "timeout": "确认超时", "failed": "发送失败", "rejected": "对方已拒绝",
+                 "interrupted": "传输已中断"}.get(transfer.get("state"), "")
+        if label and transfer.get("size"):
+            label += f"   {self.format_size(transfer.get('bytes', 0))} / {self.format_size(transfer['size'])}"
         self.update(self.remoteChanged, remoteEnabled=settings["enabled"], remoteBusy=bool(state["busy"]),
                     remoteReady=bool(state["ready"]), remoteActive=bool(state["active"]),
                     remoteStatus=state["status"], remoteMessage=state["message"],
                     remoteDeviceCode=state["device_code"], remotePassword=settings["password"],
                     remoteAllowPassword=settings["allow_password"], remoteLockAfterEnd=settings["lock_after_end"],
+                    remoteShare=settings["share_directory"], remoteClipboard=settings["clipboard"],
+                    remoteUnlockPrompt=settings["unlock_prompt"],
+                    remoteFilesReady=bool(state["active"] and state.get("files_ready")),
+                    remoteFileOnly=bool(state["active"] and state.get("file_only")),
+                    remoteTransfer=label, remoteSending=bool(state["active"] and transfer.get("busy")),
                     remotePeer=state["peer_name"], remoteHistory=state["history"])
+
+    @Slot(QUrl)
+    def setRemoteShare(self, url):
+        if self.remoteActive or self.remoteBusy or (not url.isEmpty() and not url.isLocalFile()):
+            self.toast.emit("请先结束远控，再选择本地共享文件夹")
+            return
+        self._remote_bridge.configure(share_directory=url.toLocalFile())
+
+    @Slot(bool)
+    def setRemoteClipboard(self, enabled):
+        if not self.remoteActive and not self.remoteBusy:
+            self._remote_bridge.configure(clipboard=enabled)
+
+    @Slot(bool)
+    def setRemoteUnlockPrompt(self, enabled):
+        if not self.remoteActive and not self.remoteBusy:
+            self._remote_bridge.configure(unlock_prompt=enabled)
+
+    @Slot()
+    def prepareRemoteSend(self):
+        self._remote_send_session = self._remote_bridge.state["session"] if self.remoteFilesReady else ""
+
+    @Slot("QVariantList")
+    def sendRemoteFiles(self, urls):
+        session, self._remote_send_session = self._remote_send_session, ""
+        if not session or session != self._remote_bridge.state["session"] or not self.remoteFilesReady:
+            self.toast.emit("远控连接已变化，请重新选择文件")
+            return
+        files = [QUrl(url).toLocalFile() for url in urls]
+        if not 1 <= len(files) <= 64 or not all(files) or len(json.dumps(files, ensure_ascii=False).encode()) > 64000:
+            self.toast.emit("请选择 1–64 个本地文件，路径过长时请分批发送")
+            return
+        if not self._remote_bridge.send("send_files", files=files, session=session):
+            self.toast.emit("远控文件通道不可用")
+
+    @Slot()
+    def cancelRemoteSend(self):
+        self._remote_bridge.send("cancel_send", session=self._remote_bridge.state["session"])
 
     @Slot(bool)
     def setRemoteEnabled(self, enabled):
@@ -941,7 +1384,8 @@ class NativeController(QObject):
 
     @Slot(bool)
     def setRemoteLockAfterEnd(self, enabled):
-        self._remote_bridge.configure(lock_after_end=enabled)
+        if not self.remoteActive and not self.remoteBusy:
+            self._remote_bridge.configure(lock_after_end=enabled)
 
     @Slot(str)
     def setRemotePassword(self, password):
@@ -977,6 +1421,7 @@ class NativeController(QObject):
 
     def shutdown(self):
         self.timer.stop()
+        self.transfer_queue.interrupt()
         self._recent_timeout.stop()
         self._notes_bridge.close()
         self._remote_bridge.close()

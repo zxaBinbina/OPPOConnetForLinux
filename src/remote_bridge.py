@@ -19,7 +19,8 @@ class RemoteBridge(QObject):
         self.settings = RemoteSettingsStore(paths.config)
         self.values = self.settings.load()
         self.state = {"status": "disabled", "message": "", "ready": False, "active": False,
-                      "busy": False, "device_code": "", "peer_name": "", "history": []}
+                      "busy": False, "device_code": "", "peer_name": "", "history": [],
+                      "file_only": False, "files_ready": False, "transfer": {}, "session": ""}
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         self.process.readyReadStandardOutput.connect(self._read)
@@ -61,9 +62,11 @@ class RemoteBridge(QObject):
             self.state.update(status="disabled", ready=False, active=False, busy=False, message="")
         self.changed.emit()
 
-    def send(self, action):
+    def send(self, action, **fields):
         if not self.attach and self.process.state() == QProcess.ProcessState.Running:
-            self.process.write((json.dumps({"action": action}) + "\n").encode())
+            self.process.write((json.dumps({"action": action, **fields}, ensure_ascii=False) + "\n").encode())
+            return True
+        return False
 
     def account_changed(self):
         self.send("reload")
@@ -79,6 +82,9 @@ class RemoteBridge(QObject):
             self.buffer = bytearray(rest)
             try:
                 state = json.loads(line)
+                if state.get("event") == "message":
+                    self.message.emit(str(state.get("message", "")))
+                    continue
                 if state.get("event") != "state":
                     continue
                 self.state.update({key: state[key] for key in self.state if key in state})

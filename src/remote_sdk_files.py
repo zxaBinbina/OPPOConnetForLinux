@@ -1,10 +1,15 @@
 """Receive phone-selected files on a bound SDK file-transfer business."""
 
 from dataclasses import dataclass
+import fcntl
+import hashlib
 import os
 from pathlib import Path
+import re
 import secrets
+import stat
 import struct
+import time
 from typing import BinaryIO
 
 from remote_protocol import DesktopMessage, DesktopStream, ProtocolError
@@ -12,6 +17,7 @@ from remote_protocol import DesktopMessage, DesktopStream, ProtocolError
 MAX_FILE_SIZE = 20 * 1024**3
 MAX_CHUNK = 128 * 1024
 MAX_THUMBNAIL = 8 * 1024**2
+HASH_BLOCK = 1024 * 1024
 
 
 @dataclass
@@ -22,20 +28,25 @@ class IncomingFile:
     temporary: str | None = None
     file: BinaryIO | None = None
     received: int = 0
+    fingerprint: bytes = b""
+    digest: object = None
+    rehash: int = 0
 
 
 def _wire(kind, body):
     return DesktopMessage(1, kind, struct.pack('<I', 4 + len(body)) + body).encode()
 
 
-def _response(sender_id, local_id=0, accepted=False):
-    return _wire(1, struct.pack('<IIHHQ', sender_id, local_id, 1, int(accepted), 0))
+def _response(sender_id, local_id=0, accepted=False, offset=0):
+    return _wire(1, struct.pack('<IIHHQ', sender_id, local_id, 1, int(accepted), offset))
 
 
 class RemoteFileReceiver:
-    def __init__(self, directory: Path, *, allowed):
+    def __init__(self, directory: Path, *, allowed, sender=None, resume_owner=""):
         self.directory = directory
         self.allowed = allowed
+        self.sender = sender
+        self.resume_owner = resume_owner
         self.stream = DesktopStream()
         self.incoming = {}
         self.dir_fd = None
@@ -46,31 +57,90 @@ class RemoteFileReceiver:
         if self.dir_fd is None:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             self.dir_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            with os.scandir(self.dir_fd) as entries:
+                for entry in entries:
+                    if re.fullmatch(r"\.oppo-partial-[0-9a-f]{64}\.part", entry.name):
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            if (stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
+                                    and st.st_nlink == 1 and not st.st_mode & 0o077
+                                    and time.time() - st.st_mtime > 86400):
+                                fd = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                             dir_fd=self.dir_fd)
+                                try:
+                                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                    current = os.fstat(fd)
+                                    if os.path.samestat(st, current) and st.st_mtime_ns == current.st_mtime_ns:
+                                        self._unlink_owned(fd, entry.name)
+                                finally:
+                                    os.close(fd)
+                        except OSError:
+                            pass
 
-    def _create_file(self, sender_id, name, size):
+    def _create_file(self, sender_id, name, size, fingerprint):
         self._open_directory()
         disk = os.fstatvfs(self.dir_fd)
         reserved = sum(item.size - item.received for item in self.incoming.values() if item.file is not None)
-        if disk.f_bavail * disk.f_frsize < reserved + size:
-            raise OSError('insufficient file transfer space')
         temporary = '.oppo-' + secrets.token_hex(16) + '.part'
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
-                     dir_fd=self.dir_fd)
-        return IncomingFile(sender_id, name, size, temporary, os.fdopen(fd, 'wb'))
+        resumable = self.resume_owner and re.fullmatch(b"[0-9a-fA-F]{32}", fingerprint)
+        if resumable:
+            key = "\0".join((self.resume_owner, name, str(size), fingerprint.decode("ascii")))
+            temporary = ".oppo-partial-" + hashlib.sha256(key.encode()).hexdigest() + ".part"
+            if any(item.temporary == temporary for item in self.incoming.values()):
+                raise OSError("duplicate transfer")
+        try:
+            fd = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                         dir_fd=self.dir_fd)
+        except FileExistsError:
+            if not resumable:
+                raise
+            fd = os.open(temporary, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.dir_fd)
+        source = os.fdopen(fd, "r+b")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid()
+                    or st.st_mode & 0o077 or st.st_size > size):
+                raise OSError("unsafe partial file")
+            if disk.f_bavail * disk.f_frsize < reserved + size - st.st_size:
+                if not st.st_size:
+                    self._unlink_owned(fd, temporary)
+                raise OSError('insufficient file transfer space')
+            digest = hashlib.md5(usedforsecurity=False) if resumable else None
+            return IncomingFile(sender_id, name, size, temporary, source, st.st_size,
+                                fingerprint.lower() if digest else b"", digest, st.st_size if digest else 0)
+        except BaseException:
+            source.close()
+            raise
+
+    def _unlink_owned(self, fd, temporary):
+        try:
+            named = os.stat(temporary, dir_fd=self.dir_fd, follow_symlinks=False)
+            if os.path.samestat(os.fstat(fd), named):
+                os.unlink(temporary, dir_fd=self.dir_fd)
+        except FileNotFoundError:
+            pass
 
     def _discard(self, item):
         if item.file is None:
             return
         try:
-            item.file.close()
+            self._unlink_owned(item.file.fileno(), item.temporary)
         finally:
-            os.unlink(item.temporary, dir_fd=self.dir_fd)
+            source, item.file = item.file, None
+            source.close()
 
     def _finish(self, item):
         if item.file is None:
             return
+        if item.digest and item.digest.hexdigest().encode("ascii") != item.fingerprint:
+            raise OSError("file checksum mismatch")
         item.file.flush()
         os.fsync(item.file.fileno())
+        current = os.fstat(item.file.fileno())
+        named = os.stat(item.temporary, dir_fd=self.dir_fd, follow_symlinks=False)
+        if current.st_size != item.size or current.st_nlink != 1 or not os.path.samestat(current, named):
+            raise OSError("partial file changed")
         stem, suffix = os.path.splitext(item.name)
         for index in range(1000):
             name = item.name if index == 0 else f'{stem} ({index}){suffix}'
@@ -103,28 +173,51 @@ class RemoteFileReceiver:
         try:
             # Android sends the preview in mode 0 before offering the selected
             # files in mode 1. Acknowledge preview bytes without publishing them.
-            item = self._create_file(sender_id, name, size) if mode else IncomingFile(sender_id, name, size)
+            item = self._create_file(sender_id, name, size, body[24:56]) if mode else IncomingFile(sender_id, name, size)
         except OSError:
             return _response(sender_id)
         local_id = self.next_id
         self.next_id += 1
         self.incoming[local_id] = item
-        if size == 0:
-            try:
+        if item.rehash > HASH_BLOCK:
+            return None
+        return self._accept(local_id, item)
+
+    def _accept(self, local_id, item):
+        # Recheck at most 1 MiB per SDK iteration, even with a multi-GiB
+        # partial file. Do not acknowledge its offset before validation.
+        try:
+            if not self.allowed():
+                raise OSError("file authorization expired")
+            if item.rehash:
+                block = item.file.read(min(item.rehash, HASH_BLOCK))
+                if not block:
+                    raise OSError("truncated partial file")
+                item.digest.update(block)
+                item.rehash -= len(block)
+                if item.rehash:
+                    return None
+            if item.size == item.received:
                 self._finish(item)
-            except OSError:
-                self._discard(item)
-                return _response(sender_id)
-            finally:
                 self.incoming.pop(local_id, None)
-        return _response(sender_id, local_id, accepted=True)
+        except OSError:
+            self.incoming.pop(local_id, None)
+            self._discard(item)
+            return _response(item.sender_id)
+        return _response(item.sender_id, local_id, accepted=True, offset=item.received)
+
+    def resume_pending(self):
+        for local_id, item in self.incoming.items():
+            if item.rehash:
+                return self._accept(local_id, item)
+        return None
 
     def _data(self, body):
         if not 16 < len(body) <= 16 + MAX_CHUNK:
             raise ProtocolError('invalid file-transfer chunk size')
         local_id, sender_id = struct.unpack_from('<II', body, 4)
         item = self.incoming.get(local_id)
-        if item is None or item.sender_id != sender_id:
+        if item is None or item.rehash or item.sender_id != sender_id:
             raise ProtocolError('file data does not match an accepted transfer')
         data = body[16:]
         if not self.allowed() or item.received + len(data) > item.size:
@@ -132,11 +225,15 @@ class RemoteFileReceiver:
         try:
             if item.file is not None:
                 item.file.write(data)
+                if item.digest:
+                    item.digest.update(data)
             item.received += len(data)
             if item.received == item.size:
                 self._finish(item)
                 del self.incoming[local_id]
         except OSError as error:
+            self.incoming.pop(local_id, None)
+            self._discard(item)
             raise ProtocolError('could not save remote file') from error
         return _wire(3, struct.pack('<IHHIQ', sender_id, 1, 0, 0, item.received))
 
@@ -145,22 +242,33 @@ class RemoteFileReceiver:
             if message.group != 1 or len(message.body) < 12 or int.from_bytes(message.body[:4], 'little') != len(message.body):
                 raise ProtocolError('invalid file-transfer frame')
             if message.kind == 0:
-                yield self._request(message.body)
+                response = self._request(message.body)
+                if response is not None:
+                    yield response
             elif message.kind == 2:
                 yield self._data(message.body)
+            elif self.sender and message.kind in (1, 3):
+                self.sender.receive(message.kind, message.body)
             elif message.kind == 4 and len(message.body) == 12:
                 item = self.incoming.pop(int.from_bytes(message.body[4:8], 'little'), None)
                 if item is not None:
                     self._discard(item)
+                elif self.sender:
+                    self.sender.receive(4, message.body)
             else:
                 raise ProtocolError('unsupported inbound file-transfer frame')
 
     def close(self):
+        if self.sender is not None:
+            self.sender.close()
         if self.dir_fd is not None:
             try:
                 for item in self.incoming.values():
                     try:
-                        self._discard(item)
+                        if item.fingerprint and 0 < item.received < item.size:
+                            item.file.close()
+                        else:
+                            self._discard(item)
                     except OSError:
                         continue
             finally:
@@ -168,3 +276,4 @@ class RemoteFileReceiver:
                 os.close(self.dir_fd)
                 self.dir_fd = None
         self.stream = DesktopStream()
+        self.incoming.clear()

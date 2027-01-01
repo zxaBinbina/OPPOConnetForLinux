@@ -9,8 +9,10 @@ target = root / "work/remote-python"
 sys.path.insert(0, str(target))
 try:
     import cryptography
+    from PIL import Image
     from websockets.sync.client import connect
 except ImportError:
     subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-                    "--target", str(target), "cryptography>=44,<47", "websockets>=15,<16"], check=True)
+                    "--target", str(target), "cryptography>=44,<47", "websockets>=15,<16",
+                    "pillow>=11,<14"], check=True)
 print("Remote receiver dependencies ready; system packages unchanged.")

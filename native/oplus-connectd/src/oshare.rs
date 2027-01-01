@@ -1,7 +1,8 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs;
+#[path = "legacy_transfer.rs"]
+mod legacy_transfer;
+use legacy_transfer::IncomingFile;
 use tracing::{info, warn};
 
 /// Connection & mTLS info pushed by the phone in `init.connected` on `app:oshare.mac.agent`.
@@ -23,6 +24,9 @@ pub struct OShareInitInfo {
 /// and handles `app:oshare.mac.agent` JSON RPC + legacy OAF FileTransfer.
 #[derive(Default)]
 pub struct OShareRouter {
+    pub foreground: bool,
+    pub usb: Option<std::sync::Arc<crate::usb::Link>>,
+    pub transfers: crate::transfers::Book,
     /// Maps OAF `session_id` -> `(profile_id, channel_id)`
     sessions: HashMap<u16, (String, u16)>,
     /// Active incoming legacy file transfer (if any)
@@ -33,6 +37,7 @@ pub struct OShareRouter {
     pub ctrl_sid: Option<u16>,
     /// Phone device ID (e.g. "04810748FDFF")
     pub peer_device_id: String,
+    pub peer_address: Option<std::net::IpAddr>,
     /// Active OShare WebSocket endpoint `(ip, port)` to avoid duplicate connections
     active_ws_endpoint: Option<(String, u16)>,
     /// Sender into active client WebSocket (for `get <phone_path>` downloadRequest)
@@ -40,21 +45,78 @@ pub struct OShareRouter {
     /// Queued `downloadRequest` frames waiting for phone `serverstart`
     pub pending_downloads: Vec<String>,
     /// Local mTLS upload server (PC -> Phone)
-    pub upload_server: Option<crate::oshare_transfer::OShareUploadServer>,
+    pub upload_server: Option<std::sync::Arc<crate::oshare_transfer::OShareUploadServer>>,
+    /// Each OAF session owns its preparation jobs. Keep the control loop
+    /// responsive to cancellation and pings while a directory is walked.
+    pub preparing: tokio::task::JoinSet<(crate::transfers::Ticket, anyhow::Result<Vec<u8>>)>,
     /// Last requested `ls` path (used to label the saved listing state)
     pub last_list_path: String,
 }
 
-struct IncomingFile {
-    trans_id: i64,
-    file_name: String,
-    expected_size: u64,
-    received_bytes: u64,
-    dest_path: PathBuf,
-    file: File,
+impl Drop for OShareRouter {
+    fn drop(&mut self) {
+        self.transfers.close();
+    }
 }
 
 impl OShareRouter {
+    pub async fn cancel_transfer(&mut self, id: &str) {
+        let Some(ticket) = self.transfers.find(id) else { return; };
+        if ticket.stopped() { return; }
+        ticket.finish("cancelled", None);
+        if let Some(srv) = &self.upload_server { srv.cancel(id).await; }
+        self.pending_downloads.retain(|p| !p.contains(&format!(r#""taskId":"{id}""#)));
+        if let Some(tx) = &self.ws_client_tx {
+            let _ = tx.send(crate::oshare_transfer::cancel_message(id));
+        }
+    }
+
+    pub async fn start_transfer(
+        &mut self,
+        req: &crate::transfers::Request,
+        ticket: &crate::transfers::Ticket,
+        sender: &str,
+        peer: std::net::IpAddr,
+        local: &str,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let info = self.init_info.as_ref().ok_or_else(|| anyhow::anyhow!("file service offline"))?;
+        let session = format!("oplus-linux-{}", req.id);
+        if req.op == "get" {
+            let frame = Self::build_download_request_ws_msg(std::slice::from_ref(&req.path), sender, Some(&req.id), req.folder && info.file_mgr_version >= 2000);
+            if let Some(tx) = &self.ws_client_tx {
+                if tx.send(frame.clone()).is_ok() { return Ok(None); }
+                self.ws_client_tx = None;
+                self.active_ws_endpoint = None;
+            }
+            self.pending_downloads.push(frame);
+            return Ok(Some(self.build_ws_clientstart_req(&session)));
+        }
+        anyhow::ensure!(self.preparing.len() < 8, "too many pending uploads");
+        if self.upload_server.is_none() {
+            self.upload_server = Some(crate::oshare_transfer::OShareUploadServer::start(info, peer).await?.into());
+        }
+        let server = self.upload_server.as_ref().unwrap().clone();
+        let message = self.build_ws_serverstart_req(local, server.port, &session);
+        let (path, target, edit) = (req.path.clone().into(), req.target.clone(), req.op == "put_edit");
+        let (sender, ticket, usb) = (sender.to_owned(), ticket.clone(), self.usb.clone());
+        self.preparing.spawn(async move {
+            let result = async {
+                ticket.check()?;
+                if let Some(link) = usb { link.reverse(server.port).await?; }
+                ticket.check()?;
+                if edit {
+                    server.queue_edit_file(path, target, &sender, Some(ticket.clone())).await?;
+                } else {
+                    server.queue_files(vec![path], &sender, &target, Some(ticket.clone())).await?;
+                }
+                ticket.check()?;
+                Ok(message)
+            }.await;
+            (ticket, result)
+        });
+        Ok(None)
+    }
+
     pub fn register_service(&mut self, profile_id: &str, session_ids: &[u16], channel_ids: &[u16]) {
         for (idx, &sid) in session_ids.iter().enumerate() {
             let cid = channel_ids.get(idx).copied().unwrap_or(0);
@@ -186,7 +248,7 @@ impl OShareRouter {
 
     /// Build an OShare `downloadRequest` WebSocket frame matching `libOshareLib.dylib`'s
     /// `DownloadFileInfo` (`taskId`, `senderId`, `senderName`, `files: [{ filePath, fileId, fileUri }]`).
-    pub fn build_download_request_ws_msg(phone_paths: &[String], sender_name: &str) -> String {
+    pub fn build_download_request_ws_msg(phone_paths: &[String], sender_name: &str, id: Option<&str>, folder: bool) -> String {
         let now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -195,15 +257,20 @@ impl OShareRouter {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                serde_json::json!({
+                let mut file = serde_json::json!({
                     "filePath": p,
                     "fileId": format!("{}", now_ns.wrapping_add(i as u64 + 1)),
                     "fileUri": ""
-                })
+                });
+                if folder {
+                    file["isfolder"] = true.into();
+                    file["name"] = serde_json::json!(std::path::Path::new(p).file_name().and_then(|n| n.to_str()));
+                }
+                file
             })
             .collect();
         let payload = serde_json::json!({
-            "taskId": format!("{now_ns}"),
+            "taskId": id.map(str::to_owned).unwrap_or_else(|| now_ns.to_string()),
             "senderId": crate::paths::device_id(),
             "senderName": sender_name,
             "files": files
@@ -227,100 +294,35 @@ impl OShareRouter {
             None => return Vec::new(),
         };
 
-        if let Ok(text) = std::str::from_utf8(data) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-                // 1) ColorOS 17 `app:oshare.mac.agent` JSON RPC (`api` field)
-                if let Some(api) = val.get("api").and_then(|v| v.as_str()) {
-                    return self.handle_oshare_api(sid, api, &val);
+        // File content may itself be valid JSON. A different service must
+        // never contribute bytes to an existing transfer.
+        if self.active_rx.as_ref().is_some_and(|rx| rx.profile == profile)
+            && self.ctrl_sid != Some(sid) {
+            let rx = self.active_rx.take().unwrap();
+            match rx.append(data) {
+                Ok((pending, replies)) => {
+                    self.active_rx = pending;
+                    return replies;
                 }
-
-                // 2) Legacy OAF FileTransfer (`msgId` field)
-                let msg_id = val.get("msgId").and_then(|v| v.as_str()).unwrap_or("");
-                info!(
-                    "  -> OShare/Service CTRL (sid={sid}, ch={channel}, profile={profile}): msgId={msg_id:?}"
-                );
-                if msg_id == "filetransfer-setup-req" {
-                    let trans_id = val.get("transId").and_then(|v| v.as_i64()).unwrap_or(1);
-                    let raw_name = val
-                        .get("fileName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("received_file.bin");
-                    let safe_name = PathBuf::from(raw_name)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("received_file.bin")
-                        .to_string();
-                    let expected_size = val.get("fileSize").and_then(|v| v.as_u64()).unwrap_or(0);
-
-                    let download_dir = download_dir();
-                    let _ = fs::create_dir_all(&download_dir);
-                    let dest_path = download_dir.join(&safe_name);
-                    match File::create(&dest_path) {
-                        Ok(file) => {
-                            info!(
-                                "  OShare RX starting: {:?} ({expected_size}B) -> {:?}",
-                                safe_name, dest_path
-                            );
-                            self.active_rx = Some(IncomingFile {
-                                trans_id,
-                                file_name: safe_name.clone(),
-                                expected_size,
-                                received_bytes: 0,
-                                dest_path,
-                                file,
-                            });
-                            let rsp = serde_json::json!({
-                                "msgId": "filetransfer-setup-rsp",
-                                "transId": trans_id,
-                                "result": "ok",
-                                "reason": 0,
-                                "maxWindowSize": 65536,
-                                "flowControlFlag": 0,
-                                "fileName": safe_name,
-                            });
-                            return vec![rsp.to_string().into_bytes()];
-                        }
-                        Err(e) => {
-                            warn!("  Failed to create {:?}: {e}", dest_path);
-                        }
+                Err(error) => warn!(%error, "Discarded incomplete OAF file"),
+            }
+            return Vec::new();
+        }
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(data) {
+            if let Some(api) = val.get("api").and_then(|v| v.as_str()) {
+                return self.handle_oshare_api(sid, api, &val);
+            }
+            if val["msgId"] == "filetransfer-setup-req" && self.active_rx.is_none() {
+                match IncomingFile::begin(profile, &val, crate::paths::download_dir()) {
+                    Ok((pending, replies)) => {
+                        self.active_rx = pending;
+                        return replies;
                     }
+                    Err(error) => warn!(%error, "OAF file setup failed"),
                 }
-                return Vec::new();
             }
         }
-
-        // Otherwise treat as binary file data chunk if a legacy transfer is active
-        if let Some(ref mut rx) = self.active_rx {
-            if let Err(e) = rx.file.write_all(data) {
-                warn!("  OShare write error on {:?}: {e}", rx.dest_path);
-                return Vec::new();
-            }
-            rx.received_bytes += data.len() as u64;
-            if rx.expected_size > 0 && rx.received_bytes >= rx.expected_size {
-                let _ = rx.file.flush();
-                info!(
-                    "  *** OShare FILE RECEIVED! *** {:?} ({}B) saved to {:?}",
-                    rx.file_name, rx.received_bytes, rx.dest_path
-                );
-                let completed_name = rx.file_name.clone();
-                let trans_id = rx.trans_id;
-                self.active_rx = None;
-                let rsp = serde_json::json!({
-                    "msgId": "filetransfer-complete-rsp",
-                    "transId": trans_id,
-                    "result": "ok",
-                    "reason": 0,
-                    "fileName": completed_name,
-                });
-                return vec![rsp.to_string().into_bytes()];
-            }
-        } else {
-            info!(
-                "  -> OShare/Service DATA (sid={sid}, ch={channel}, profile={profile}, {}B): hex={}",
-                data.len(),
-                hex::encode(&data[..data.len().min(64)])
-            );
-        }
+        info!("OShare service data sid={sid}, channel={channel}, size={}", data.len());
         Vec::new()
     }
 
@@ -331,7 +333,7 @@ impl OShareRouter {
                 if let Some(res) = val.get("result") {
                     let info_obj = OShareInitInfo {
                         ip: res.get("ip").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        port: res.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+                        port: res.get("port").and_then(|v| v.as_u64().and_then(|n|n.try_into().ok())).unwrap_or(0),
                         ca_cert: res.get("caCert").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         client_cert: res.get("clientCert").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         client_pri_key: res.get("clientPriKey").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -340,7 +342,7 @@ impl OShareRouter {
                             .and_then(|v| v.as_str())
                             .unwrap_or("/storage/emulated/0/Download/OPPO Connect")
                             .to_string(),
-                        file_mgr_version: res.get("fileMgrVersion").and_then(|v| v.as_i64()).unwrap_or(0),
+                        file_mgr_version: res.get("fileMgrVersion").and_then(|v| v.as_i64().or_else(||v.as_str()?.parse().ok())).unwrap_or(0),
                         app_name: res.get("appName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         app_version: res.get("appVersion").and_then(|v| v.as_str()).unwrap_or("").to_string(),
                         permissions: res.get("permissions").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -354,12 +356,6 @@ impl OShareRouter {
                         info_obj.file_mgr_version,
                         info_obj.permissions,
                         info_obj.default_path,
-                    );
-                    save_oshare_certs(&info_obj);
-                    let _ = fs::write(
-                        crate::paths::runtime_file("oplus-connectd-capabilities.json"),
-                        serde_json::json!({"file_ready":true,"default_path":info_obj.default_path,
-                            "permissions":info_obj.permissions,"version":info_obj.file_mgr_version}).to_string(),
                     );
                     self.init_info = Some(info_obj);
                     self.ctrl_sid = Some(sid);
@@ -386,21 +382,11 @@ impl OShareRouter {
                     info!("    raw: {}", val);
                 }
             }
-            "file.path.list" | "file.recently.list" | "file.category.query" => {
+            "file.path.list" | "file.recently.list" | "file.category.query" if self.foreground => {
                 let items = val
                     .pointer("/result/data/result")
                     .and_then(|v| v.as_array())
                     .or_else(|| val.pointer("/result/data").and_then(|v| v.as_array()));
-                let _ = fs::write(
-                    crate::paths::runtime_file("oplus-files-raw.json"),
-                    serde_json::json!({
-                        "api": api,
-                        "path": self.last_list_path,
-                        "status": status,
-                        "raw": val,
-                    })
-                    .to_string(),
-                );
                 if let Some(arr) = items {
                     info!("  === PHONE FILES ({api}, {} items, status={status}) ===", arr.len());
                     let base = self.last_list_path.clone();
@@ -454,13 +440,16 @@ impl OShareRouter {
             "websocket.request" => {
                 if let Some(body) = val.get("body") {
                     let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                    let ip = body.get("ip").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let port = body.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+                    // Use the authenticated connection's route. A USB phone
+                    // can announce its Wi-Fi address while using a cable.
+                    let Some(address) = self.peer_address else {return Vec::new();};
+                    let ip = address.to_string();
+                    let port = body.get("port").and_then(|v| v.as_u64().and_then(|n|n.try_into().ok())).unwrap_or(0);
                     info!(
                         "  *** OSHARE WEBSOCKET REQUEST *** method={method:?} endpoint={ip}:{port}"
                     );
                     if method == "serverstart" && !ip.is_empty() && port > 0 {
-                        if self.active_ws_endpoint.as_ref() == Some(&(ip.clone(), port)) {
+                        if self.active_ws_endpoint.as_ref() == Some(&(ip.clone(), port)) && self.ws_client_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
                             info!("  OShare WS already connected to {ip}:{port}, reusing existing session");
                             if let Some(ref tx) = self.ws_client_tx {
                                 for pending in self.pending_downloads.drain(..) {
@@ -475,6 +464,8 @@ impl OShareRouter {
                                 port,
                                 init_info.clone(),
                                 pending,
+                                self.transfers.clone(),
+                                self.usb.clone(),
                             );
                             self.ws_client_tx = Some(tx);
                         } else {
@@ -484,30 +475,9 @@ impl OShareRouter {
                 }
             }
             other => {
-                let preview: String = val.to_string().chars().take(500).collect();
-                info!("  -> OShare API {other:?} (status={status}): {preview}");
+                info!("OShare API {other:?} (status={status})");
             }
         }
         Vec::new()
     }
-}
-
-fn save_oshare_certs(info_obj: &OShareInitInfo) {
-    if let Ok(_home) = std::env::var("HOME") {
-        let dir = crate::paths::config_dir().join("oshare_certs");
-        if fs::create_dir_all(&dir).is_ok() {
-            let _ = fs::write(dir.join("ca.pem"), &info_obj.ca_cert);
-            let _ = fs::write(dir.join("client.pem"), &info_obj.client_cert);
-            let _ = fs::write(dir.join("client.key"), &info_obj.client_pri_key);
-            let _ = fs::write(
-                dir.join("endpoint.txt"),
-                format!("{}:{}", info_obj.ip, info_obj.port),
-            );
-            info!("  Saved OShare mTLS certs to {:?}", dir);
-        }
-    }
-}
-
-fn download_dir() -> PathBuf {
-    crate::paths::download_dir()
 }

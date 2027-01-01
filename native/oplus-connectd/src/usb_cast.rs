@@ -50,22 +50,6 @@ impl UsbCastSession {
     }
 }
 
-async fn find_usb_adb_serial() -> Option<String> {
-    let out = tokio::process::Command::new("adb")
-        .arg("devices")
-        .output()
-        .await
-        .ok()?;
-    let txt = String::from_utf8_lossy(&out.stdout);
-    for line in txt.lines().skip(1) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 && parts[1] == "device" && !parts[0].contains(':') {
-            return Some(parts[0].to_string());
-        }
-    }
-    None
-}
-
 async fn pick_free_local_port() -> Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     Ok(listener.local_addr()?.port())
@@ -100,13 +84,11 @@ fn encode_scrcpy_key(action: u32, keycode: u32, meta: u32) -> [u8; 14] {
     buf
 }
 
-pub async fn start_usb_cast(client_id: u32, component: &str) -> Result<UsbCastSession> {
+pub async fn start_usb_cast(client_id: u32, component: &str, serial: String) -> Result<UsbCastSession> {
     if !Path::new(SCRCPY_SERVER_HOST_PATH).exists() {
         return Err(anyhow!("scrcpy-server not found at {SCRCPY_SERVER_HOST_PATH}"));
     }
-    let serial = find_usb_adb_serial()
-        .await
-        .ok_or_else(|| anyhow!("No USB ADB device attached"))?;
+    anyhow::ensure!(component.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/$".contains(&b)), "Invalid app component");
 
     // Push scrcpy-server to device
     let push = tokio::process::Command::new("adb")
@@ -125,7 +107,7 @@ pub async fn start_usb_cast(client_id: u32, component: &str) -> Result<UsbCastSe
     let fwd_port = pick_free_local_port().await?;
 
     let fwd = tokio::process::Command::new("adb")
-        .args(["-s", &serial, "forward", &format!("tcp:{fwd_port}"), &sock_name])
+        .args(["-s", &serial, "forward", "--no-rebind", &format!("tcp:{fwd_port}"), &sock_name])
         .output()
         .await?;
     if !fwd.status.success() {

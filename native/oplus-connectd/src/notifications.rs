@@ -203,6 +203,7 @@ impl NotificationManager {
 
             loop {
                 tokio::select! {
+                    _ = outbound_tx.closed() => break,
                     Some(msg) = action_stream.next() => {
                         if let Ok((id, action_key)) = msg.body().deserialize::<(u32, String)>() {
                             handle_action_invoked(id, &action_key, &state, &outbound_tx).await;

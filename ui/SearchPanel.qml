@@ -14,6 +14,7 @@ Popup {
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
     signal preview(string term)
+    signal submitted(string term)
     signal clearRequested()
     property var recent: []
 
@@ -30,6 +31,7 @@ Popup {
     function search(term) {
         input.text = term
         preview(term)
+        if (term.trim()) submitted(term)
         close()
     }
     onClosed: record(input.text)
@@ -65,7 +67,7 @@ Popup {
         RowLayout {
             Layout.fillWidth: true
             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
-            OText { text: "按名称搜索已加载的手机文件"; font.pixelSize: 11; color: Theme.muted }
+            OText { text: "输入筛选本页，回车搜索整台手机"; font.pixelSize: 11; color: Theme.muted }
             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.line }
         }
         RowLayout {

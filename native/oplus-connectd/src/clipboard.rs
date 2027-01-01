@@ -1,5 +1,8 @@
 use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::Stdio;
+use std::time::SystemTime;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -30,6 +33,23 @@ pub struct ClipboardBridge {
 fn is_wayland() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
+
+// The separate remote desktop worker holds an exclusive lock during
+// clipboard sharing. Its mtime also invalidates changes queued across a
+// short remote session entirely between two watcher polls.
+fn local_guard() -> Option<File> {
+    let file = OpenOptions::new().read(true).write(true).create(true)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW)
+        .open(crate::paths::runtime_file("remote-clipboard.lock")).ok()?;
+    file.try_lock_shared().ok()?;
+    Some(file)
+}
+
+pub fn local_generation() -> Option<SystemTime> {
+    local_guard()?.metadata().ok()?.modified().ok()
+}
+
+pub type Change = (u64, SystemTime, ClipboardItem);
 
 /// Read the user's "Sync clipboards" toggle live from Electron's persisted `config.json`.
 fn is_clipboard_sync_enabled() -> bool {
@@ -122,6 +142,7 @@ impl ClipboardBridge {
 
     /// Write text received from the phone into the Linux clipboard without echo-looping.
     pub async fn set_text_from_phone(&self, text: &str) {
+        let Some(_guard) = local_guard() else { return; };
         if text.is_empty() || !is_clipboard_sync_enabled() {
             return;
         }
@@ -134,9 +155,8 @@ impl ClipboardBridge {
         }
         match write_clipboard_bytes(None, text.as_bytes()).await {
             Ok(()) => {
-                let preview: String = text.chars().take(60).collect();
-                info!("Clipboard <- Phone text ({} chars): {:?}", text.len(), preview);
-                notify_desktop("O+ Connect • Clipboard", &format!("Copied from phone: {preview}")).await;
+                info!("Clipboard <- Phone text ({} bytes)", text.len());
+                notify_desktop("O+ Connect • Clipboard", "Text copied from phone").await;
             }
             Err(e) => warn!("clipboard write (text) failed: {e}"),
         }
@@ -144,7 +164,8 @@ impl ClipboardBridge {
 
     /// Write a PNG image received from the phone into the Linux clipboard without echo-looping.
     pub async fn set_image_from_phone(&self, png_bytes: &[u8]) {
-        if png_bytes.is_empty() || !is_clipboard_sync_enabled() {
+        let Some(_guard) = local_guard() else { return; };
+        if png_bytes.is_empty() || png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES || !is_clipboard_sync_enabled() {
             return;
         }
         let hash: [u8; 32] = Sha256::digest(png_bytes).into();
@@ -175,34 +196,33 @@ impl ClipboardBridge {
     }
 
     /// Spawn a background watcher that emits Linux clipboard changes (text or PNG image) to `tx`.
-    pub fn spawn_watcher(&self, tx: mpsc::UnboundedSender<ClipboardItem>) {
+    pub fn spawn_watcher(&self, tx: mpsc::UnboundedSender<Change>,
+        peers: crate::SharedPeers, device: String) {
         let last_text = self.last_text.clone();
         let last_img_hash = self.last_img_hash.clone();
         tokio::spawn(async move {
-            // Seed with current clipboard so we don't immediately push stale content on connect.
-            if let Some(types) = list_wayland_clipboard_types().await {
-                if is_image_only_clipboard(&types) {
-                    if let Some(png) = read_wayland_clipboard_png().await {
-                        *last_img_hash.write().await = Sha256::digest(&png).into();
-                    }
-                } else if let Some(initial) = read_wayland_clipboard_text().await {
-                    *last_text.write().await = initial;
-                }
-            }
-
+            let mut previous = None;
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(700));
             loop {
                 interval.tick().await;
                 if tx.is_closed() {
                     break;
                 }
-                if !is_clipboard_sync_enabled() {
+                let Some(epoch) = peers.selected(&device).filter(|_| is_clipboard_sync_enabled()) else {
+                    previous = None;
                     continue;
-                }
+                };
+                let Some(generation) = local_generation() else {
+                    previous = None;
+                    continue;
+                };
                 let Some(types) = list_wayland_clipboard_types().await else {
                     continue;
                 };
 
+                // On each selection, seed from the current clipboard without sending it.
+                // The previous phone may be the source of that content.
+                let seed = previous != Some((epoch, generation));
                 if is_image_only_clipboard(&types) {
                     if let Some(png) = read_wayland_clipboard_png().await {
                         if png.is_empty() || png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
@@ -210,16 +230,18 @@ impl ClipboardBridge {
                         }
                         let hash: [u8; 32] = Sha256::digest(&png).into();
                         let mut last = last_img_hash.write().await;
+                        previous = Some((epoch, generation));
+                        if seed { *last = hash; continue; }
                         if *last != hash {
                             *last = hash;
                             drop(last);
                             let (width, height) = parse_png_dimensions(&png).unwrap_or((0, 0));
                             if tx
-                                .send(ClipboardItem::Image {
+                                .send((epoch, generation, ClipboardItem::Image {
                                     png_bytes: png,
                                     width,
                                     height,
-                                })
+                                }))
                                 .is_err()
                             {
                                 break;
@@ -231,10 +253,12 @@ impl ClipboardBridge {
                         continue;
                     }
                     let mut last = last_text.write().await;
+                    previous = Some((epoch, generation));
+                    if seed { *last = current; continue; }
                     if *last != current {
                         *last = current.clone();
                         drop(last);
-                        if tx.send(ClipboardItem::Text(current)).is_err() {
+                        if tx.send((epoch, generation, ClipboardItem::Text(current))).is_err() {
                             break;
                         }
                     }

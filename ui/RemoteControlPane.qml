@@ -1,13 +1,14 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Dialogs
 import "."
 
 Item {
     id: pane
     property bool passwordVisible: false
     readonly property bool remoteConnecting: backend.remoteReady && backend.remoteStatus === "connecting"
-    readonly property string statusLabel: backend.remoteActive ? "正在控制本设备" :
+    readonly property string statusLabel: backend.remoteFileOnly ? "正在访问共享文件" : backend.remoteActive ? "正在控制本设备" :
         remoteConnecting ? "正在建立远控连接…" :
         backend.remoteBusy ? "正在连接服务器…" :
         backend.remoteReady ? "可连接" :
@@ -31,6 +32,12 @@ Item {
         implicitHeight: 32
     }
 
+    FileDialog {
+        id: remotePicker
+        title: "发送到当前远控设备"
+        fileMode: FileDialog.OpenFiles
+        onAccepted: backend.sendRemoteFiles(selectedFiles)
+    }
     ScrollView {
         id: scroll
         anchors.fill: parent
@@ -133,6 +140,32 @@ Item {
                         Layout.fillWidth: true
                     }
                     OButton { text: "重试"; quiet: true; enabled: !backend.remoteBusy; onClicked: backend.retryRemote() }
+                }
+            }
+            Rectangle {
+                visible: backend.remoteActive
+                Layout.fillWidth: true; implicitHeight: 78
+                radius: 16; color: Theme.card
+                RowLayout {
+                    anchors.fill: parent; anchors.margins: 16
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        LabelText { text: "发送文件至 " + backend.remotePeer; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                        LabelText {
+                            text: backend.remoteTransfer || (backend.remoteFilesReady ? "手机确认后开始传输" : "等待文件通道连接")
+                            font.pixelSize: 12; color: Theme.muted; Layout.fillWidth: true
+                        }
+                    }
+                    OButton {
+                        objectName: "remoteSend"
+                        text: backend.remoteSending ? "取消发送" : "选择文件"
+                        reason: backend.remoteFilesReady ? "" : "手机尚未连接文件通道"
+                        primary: !backend.remoteSending
+                        onClicked: {
+                            if (backend.remoteSending) backend.cancelRemoteSend()
+                            else { backend.prepareRemoteSend(); remotePicker.open() }
+                        }
+                    }
                 }
             }
             GridLayout {
@@ -260,10 +293,10 @@ Item {
     OPanel {
         id: guide
         title: "远程控制操作指引"
-        width: 494; height: 284
+        width: 494; height: 398
         OText {
             x: 24; width: parent.width - 48
-            text: "1. 在电脑上打开“允许远程控制”。\n\n2. 在手机或平板上登录同一账号，打开“设置 - 设备互联 - 与电脑互联 - 远程控制电脑”。\n\n3. 选择此电脑，或输入设备识别码和连接密码。\n\n请保持电脑连接网络与电源。"
+            text: "1. 在电脑上打开“允许远程控制”。\n\n2. 在手机或平板上登录同一账号，打开“设置 - 设备互联 - 与电脑互联 - 远程控制电脑”。\n\n3. 选择此电脑，或输入设备识别码和连接密码。首次共享桌面须在电脑上授权。\n\n4. 在电脑的远控设置中可选一个只读共享文件夹，也可开启控制期间的文字剪贴板同步。\n\n锁屏时仍需通过 Linux 系统认证。请保持电脑连接网络与电源。"
             wrapMode: Text.Wrap
             lineHeight: 1.25
         }

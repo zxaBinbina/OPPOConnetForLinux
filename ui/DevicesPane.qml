@@ -9,11 +9,12 @@ Item {
     signal sync()
     signal help()
     signal support()
-    signal disconnectDevice()
+    signal deviceAction(int index, string action, string name)
     readonly property bool history: backend.connected || backend.hasPaired
     readonly property bool wide: Window.width >= 1080
     readonly property bool multi: backend.devices.length > 1
-    readonly property string busyReason: backend.connected ? "Linux 版暂时只支持同时连接一台设备，请先断开当前设备" : ""
+    readonly property string busyReason: backend.connecting ? "正在连接设备，请稍候"
+        : backend.connected && !backend.multiDevice ? "请更新连接服务后使用多设备功能" : ""
 
     WelcomePane {
         anchors.fill: parent
@@ -61,7 +62,8 @@ Item {
                     }
                 }
                 OText {
-                    text: "在同一 WLAN 下，本机可自动连接相同账号的手机/平板"
+                    text: backend.onlineCount > 1 ? "已连接 " + backend.onlineCount + " 台设备，内容同步和投屏使用当前设备"
+                        : "在同一 WLAN 下，本机可自动连接相同账号的手机/平板"
                     font.pixelSize: page.wide ? 14 : 12
                     color: Theme.muted
                     ToolTip.visible: hover.hovered
@@ -100,6 +102,7 @@ Item {
                 required property var modelData
                 required property int index
                 readonly property bool online: modelData.connected
+                readonly property bool selected: online && index === 0
                 width: page.multi ? Math.floor((list.width - 8) / 2) : list.width
                 height: list.height
                 color: Theme.card
@@ -144,7 +147,8 @@ Item {
                         OText {
                             id: tag
                             x: 14; height: parent.height
-                            text: card.online ? "已连接" : "最近连接"
+                            text: card.selected ? (backend.onlineCount > 1 ? "当前设备" : "已连接") +
+                                (backend.transport === "usb" ? " · USB" : "") : card.online ? "已连接" : "最近连接"
                             font.pixelSize: 12
                             color: card.online ? "#32ac45" : Theme.ink
                         }
@@ -161,9 +165,11 @@ Item {
                     anchors.bottom: parent.bottom
                     anchors.bottomMargin: 30
                     anchors.horizontalCenter: parent.horizontalCenter
-                    visible: !card.online && page.multi
-                    text: "发起连接"; primary: true; implicitWidth: 180
-                    reason: page.busyReason || (backend.running ? "" : "请先启动连接服务")
+                    objectName: "useDevice-" + card.index
+                    visible: !card.selected && page.multi
+                    text: card.online ? "切换到此设备" : "发起连接"; primary: true; implicitWidth: 180
+                    reason: !backend.running ? "请先启动连接服务" : card.online
+                        ? (backend.castActive || backend.expandActive ? "请先结束投屏或屏幕协同" : "") : page.busyReason
                     onClicked: backend.connectDevice(card.index)
                 }
                 Row {
@@ -171,25 +177,27 @@ Item {
                     anchors.rightMargin: 4
                     y: 4
                     OButton {
-                        objectName: "disconnect"
+                        objectName: card.selected ? "disconnect" : "disconnect-" + card.index
                         visible: card.online
                         artwork: Theme.icon("device_disconnected"); hint: "断开连接"; quiet: true
-                        onClicked: page.disconnectDevice()
+                        onClicked: page.deviceAction(card.index, "disconnect", card.modelData.name)
                     }
                     OButton {
+                        objectName: "moreDevice-" + card.index
                         artwork: Theme.icon("remove_connected_devices"); hint: "更多"; quiet: true
                         onClicked: menu.open()
                         OMenu {
                             id: menu
                             x: parent.width - width; y: parent.height
                             entries: (card.online ? [{key: "disconnect", label: "断开连接"}] : []).concat(
-                                [{key: "delete", label: "删除设备", danger: true, reason: "Linux 连接服务暂不支持删除配对记录"}])
-                            onPicked: key => { if (key === "disconnect") page.disconnectDevice() }
+                                [{key: "delete", label: "删除设备", danger: true, reason: card.online ? "请先断开此设备"
+                                    : !backend.multiDevice ? "请启动新版连接服务" : page.busyReason}])
+                            onPicked: key => page.deviceAction(card.index, key === "delete" ? "forget" : key, card.modelData.name)
                         }
                     }
                 }
                 Row {
-                    visible: card.online
+                    visible: card.selected
                     x: page.multi ? 12 : left.width + 16
                     width: card.width - x - 16
                     height: 98

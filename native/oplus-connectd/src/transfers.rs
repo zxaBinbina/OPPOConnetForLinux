@@ -1,0 +1,282 @@
+//! OShare task bookkeeping. Task IDs originate in the desktop and are also
+//! used on the wire. Each authenticated peer owns a separate book.
+use anyhow::{bail, ensure, Result};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub id: String,
+    pub device: String,
+    pub op: String,
+    pub path: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub folder: bool,
+}
+
+impl Request {
+    pub fn validate(&self, peer: &str) -> Result<()> {
+        ensure!(
+            !peer.is_empty() && self.device.eq_ignore_ascii_case(peer),
+            "wrong peer"
+        );
+        ensure!(
+            (16..=19).contains(&self.id.len())
+                && self.id.parse::<i64>().is_ok()
+                && self.id.bytes().all(|b| b.is_ascii_digit()),
+            "invalid transfer id"
+        );
+        let valid_path = |path: &str| {
+            let p = Path::new(path);
+            p.is_absolute()
+                && p.file_name().is_some()
+                && !path.contains(['\0', '\n', '\r'])
+                && !p.components().any(|c| c == Component::ParentDir)
+        };
+        ensure!(valid_path(&self.path), "invalid path");
+        ensure!(!self.folder || self.op == "get", "invalid folder request");
+        match self.op.as_str() {
+            "put" if self.target.is_empty() => {}
+            "put" | "put_edit" => ensure!(
+                valid_path(&self.target) && self.target.starts_with("/storage/"),
+                "invalid destination"
+            ),
+            "get" => ensure!(self.target.is_empty(), "unexpected destination"),
+            _ => bail!("unrecognized transfer operation"),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Ticket(Arc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    id: String,
+    device: String,
+    output: PathBuf,
+    state: Mutex<Progress>,
+    stopped: watch::Sender<bool>,
+}
+
+#[derive(Debug)]
+struct Progress {
+    phase: &'static str,
+    total: u64,
+    bytes: u64,
+    per_file: HashMap<String, u64>,
+    last: Instant,
+    saved: Option<String>,
+}
+
+impl Ticket {
+    pub(crate) fn new(id: &str, device: &str, output: PathBuf) -> Self {
+        let t = Self(Arc::new(Inner {
+            id: id.into(),
+            device: device.into(),
+            output,
+            state: Mutex::new(Progress {
+                phase: "waiting",
+                total: 0,
+                bytes: 0,
+                per_file: HashMap::new(),
+                last: Instant::now(),
+                saved: None,
+            }),
+            stopped: watch::channel(false).0,
+        }));
+        t.publish(&mut t.0.state.lock().unwrap());
+        t
+    }
+
+    pub fn id(&self) -> &str {
+        &self.0.id
+    }
+
+    fn publish(&self, p: &mut Progress) {
+        let data = serde_json::json!({
+            "id": self.0.id, "device": self.0.device, "state": p.phase,
+            "bytes": p.bytes, "total": p.total, "saved": p.saved,
+        });
+        if let Err(error) = crate::paths::write_private(&self.0.output, &data.to_string()) {
+            tracing::warn!(%error, "Unable to publish transfer status");
+        }
+        p.last = Instant::now();
+    }
+
+    pub fn saved(&self) -> Option<String> {
+        let p = self.0.state.lock().unwrap();
+        (p.phase == "done").then(|| p.saved.clone()).flatten()
+    }
+
+    pub fn stopped(&self) -> bool {
+        *self.0.stopped.borrow()
+    }
+
+    pub async fn terminated(&self) {
+        let mut rx = self.0.stopped.subscribe();
+        let _ = rx.wait_for(|done| *done).await;
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        if self.stopped() {
+            return Err(io::Error::other("transfer stopped"));
+        }
+        Ok(())
+    }
+
+    pub fn set_total(&self, total: u64) {
+        let mut p = self.0.state.lock().unwrap();
+        if !self.stopped() {
+            p.total = total;
+            self.publish(&mut p);
+        }
+    }
+
+    /// A retry or repeated HTTP GET for the same file must not double count.
+    pub fn update(&self, file: &str, written: u64, awaiting_ack: bool) -> io::Result<()> {
+        let mut p = self.0.state.lock().unwrap();
+        self.check()?;
+        let old = p.per_file.insert(file.to_owned(), written).unwrap_or(0);
+        p.bytes = p.bytes.saturating_sub(old).saturating_add(written);
+        let phase = if awaiting_ack && p.bytes >= p.total {
+            "confirming"
+        } else {
+            "running"
+        };
+        if phase != p.phase || p.last.elapsed() >= Duration::from_millis(150) {
+            p.phase = phase;
+            self.publish(&mut p);
+        }
+        Ok(())
+    }
+
+    pub fn finish(&self, phase: &'static str, saved: Option<String>) {
+        let mut p = self.0.state.lock().unwrap();
+        if self.stopped() {
+            return;
+        }
+        p.phase = phase;
+        p.saved = saved;
+        if phase == "done" {
+            p.total = p.total.max(p.bytes);
+            p.bytes = p.total;
+        }
+        self.publish(&mut p);
+        self.0.stopped.send_replace(true);
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Book(Arc<Mutex<HashMap<String, Ticket>>>);
+
+impl Book {
+    pub fn register(&self, req: &Request, device: &str) -> Result<Ticket> {
+        req.validate(device)?;
+        let mut jobs = self.0.lock().unwrap();
+        ensure!(!jobs.contains_key(&req.id), "duplicate transfer");
+        if jobs.len() >= 256 {
+            jobs.retain(|_, t| !t.stopped());
+        }
+        ensure!(jobs.len() < 256, "too many transfers");
+        let output = crate::paths::runtime_file(&format!("transfer-{}.json", req.id));
+        let t = Ticket::new(&req.id, device, output);
+        jobs.insert(req.id.clone(), t.clone());
+        Ok(t)
+    }
+
+    pub fn find(&self, id: &str) -> Option<Ticket> {
+        self.0.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn close(&self) {
+        for t in self.0.lock().unwrap().values() {
+            t.finish("interrupted", None);
+        }
+    }
+}
+
+/// Report bytes accepted by the destination, including chunked HTTP bodies.
+pub struct CountedWriter<W: Write> {
+    pub writer: W,
+    pub ticker: Option<(Ticket, String)>,
+    pub bytes: u64,
+}
+
+impl<W: Write> Write for CountedWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if let Some((t, _)) = &self.ticker {
+            t.check()?;
+        }
+        let n = self.writer.write(data)?;
+        self.bytes += n as u64;
+        if let Some((t, key)) = &self.ticker {
+            t.update(key, self.bytes, false)?;
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_peer_id_and_destination() {
+        let mut r = Request {
+            id: "1234567890123456789".into(),
+            device: "AA".into(),
+            folder: false,
+            op: "put".into(),
+            path: "/tmp/file".into(),
+            target: "/storage/emulated/0".into(),
+        };
+        assert!(r.validate("aa").is_ok());
+        assert!(r.validate("BB").is_err());
+        r.target = "/storage/../escape".into();
+        assert!(r.validate("AA").is_err());
+        r.target.clear();
+        r.id = "../invalid".into();
+        assert!(r.validate("AA").is_err());
+    }
+
+    #[tokio::test]
+    async fn accounting_cancellation_and_terminal_ack() {
+        let output =
+            std::env::temp_dir().join(format!("oshare-test-{}.json", rand::random::<u64>()));
+        let t = Ticket::new("123", "AA", output.clone());
+        let read = || {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&output).unwrap()).unwrap()
+        };
+        t.set_total(10);
+        t.update("a", 4, false).unwrap();
+        t.update("a", 4, false).unwrap();
+        t.update("b", 6, true).unwrap();
+        assert_eq!(read()["bytes"], 10);
+        assert_eq!(read()["state"], "confirming");
+        t.finish("cancelled", None);
+        t.terminated().await;
+        let mut w = CountedWriter {
+            writer: Vec::new(),
+            ticker: Some((t.clone(), "x".into())),
+            bytes: 0,
+        };
+        assert!(w.write_all(&[1]).is_err());
+        assert!(w.writer.is_empty());
+        t.finish("done", None);
+        assert_eq!(read()["state"], "cancelled");
+        std::fs::remove_file(output).unwrap();
+    }
+}
