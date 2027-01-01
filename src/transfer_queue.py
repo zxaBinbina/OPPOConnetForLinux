@@ -14,6 +14,7 @@ STATES = {
     "interrupted": "已中断", "timeout": "确认超时", "submitted": "已提交，未确认",
     "unverified": "未能验证手机传输证书",
 }
+CAST_DROP = "投放应用"
 ACTIONS = {"下载": "get", "导入": "put", "编辑": "get", "回写": "put_edit", "预览": "get"}
 ACTIVE = {"waiting", "running", "confirming", "cancelling"}
 RETRYABLE = {"cancelled", "failed", "timeout", "interrupted", "no_space", "rejected", "unverified"}
@@ -56,7 +57,7 @@ class TransferQueue:
         return (isinstance(job, dict)
                 and all(isinstance(job.get(k), str) for k in (
                     "id", "action", "state", "path", "target", "device", "time", "name", "label"))
-                and job["action"] in ACTIONS and job["state"] in STATES
+                and (job["action"] in ACTIONS or job["action"] == CAST_DROP) and job["state"] in STATES
                 and type(job.get("folder", False)) is bool
                 and ("directory" not in job or valid_download_directory(job["directory"]))
                 and len(job["id"]) == 19 and job["id"].isascii() and job["id"].isdigit()
@@ -83,7 +84,7 @@ class TransferQueue:
                              label=job["label"], state=state, status=text, is_dir=job.get("folder", False),
                              progress=min(1., size / total) if total else -1.,
                              cancel=state in {"queued", "running", "waiting", "confirming"},
-                             retry=state in RETRYABLE, saved=bool(job.get("saved"))))
+                             retry=state in RETRYABLE and job["action"] != CAST_DROP, saved=bool(job.get("saved"))))
         self.ui.update(self.ui.transfersChanged, transfers=rows,
                        activeTransfers=sum(j["state"] in ACTIVE | {"queued"} for j in self.jobs))
         if not save:
@@ -147,6 +148,25 @@ class TransferQueue:
             # Never persist this choice or attach it to a subsequent request.
             self.tick(force=True, verify_id=jobs[0]["id"] if verify_adb else None)
         return True
+
+    def cast_drop(self, device, instance, epoch, point, files):
+        """This gesture expires with its window. Never queue up an old drop for retry."""
+        if self.ui.active_file_device().casefold() != device or self.ui._selection != epoch:
+            raise ValueError("设备已切换")
+        if any(j["device"] == device and j["state"] in ACTIVE | {"queued"} for j in self.jobs):
+            return "请等当前传输结束后重新拖入"
+        ident = make_id()
+        msg = dict(id=ident, device=device, selection=epoch, instance=instance, files=files, **point)
+        data = json.dumps(msg, ensure_ascii=False, separators=(",", ":"))
+        if len(data.encode()) > 32768 or not self.ui.command("cast_drop " + data):
+            return "未能提交投放请求"
+        path = files[0]["path"]
+        self.jobs.insert(0, dict(id=ident, action=CAST_DROP, name=Path(path).name, path=path, target="",
+                                 device=device, label=self.ui.deviceName, time=time.strftime("%m-%d %H:%M"),
+                                 state="waiting", folder=False, bytes=0, total=sum(i["size"] for i in files)))
+        self.activity[ident] = time.monotonic()
+        self.publish()
+        return "已请求投放，请查看手机端提示和传输记录"
 
     def pending_writes(self, device):
         return {j["target"] for j in self.jobs if j["device"] == device
@@ -260,7 +280,7 @@ class TransferQueue:
                 j["state"] = "cancelling"
                 self.activity[ident] = time.monotonic()
             self.publish()
-        if action in ("retry", "verify") and j["state"] in RETRYABLE:
+        if action in ("retry", "verify") and j["state"] in RETRYABLE and j["action"] != CAST_DROP:
             single = (action == "verify" and self.ui.verifiedDownloadReady
                       and j["action"] == "下载" and (not j.get("folder") or self.ui.verifiedFolderReady))
             if action == "verify" and (not single and j["state"] != "unverified"

@@ -32,6 +32,8 @@ from native_backend import NativePaths, PROJECT_ROOT, send_control
 from cast_controller import INSTANCE, viewer_socket
 from cast_decoder import Gst, H264SocketDecoder, HARDWARE
 from cast_preferences import load_preferences, CONFIG
+import cast_drop
+from cast_drop_dialog import DropDialog
 
 KEY_MAP = {
     Qt.Key.Key_Return: 66,
@@ -314,6 +316,8 @@ class MirrorWindow(QMainWindow):
 
         self.canvas = MirrorCanvas(paths, cid, self, instance=instance)
         self._notify_close = True
+        self._drop_owner = self._drop_review = None
+        self.setAcceptDrops(bool(instance))
         self.canvas.orientationChanged.connect(self._resize_for_rotation)
         self.status_label = QLabel("正在连接投屏流...", self)
         self.status_label.setStyleSheet("color: #666; font-size: 12px;")
@@ -391,6 +395,74 @@ class MirrorWindow(QMainWindow):
         self._load_options()
         self.canvas._read_rotation()
         self.decoder.start()
+
+    def _drop_point(self, event):
+        canvas = self.canvas
+        canvas._read_rotation()
+        if canvas.covered or canvas.image is None or canvas.image.isNull() or canvas.dragging:
+            return
+        pos = canvas.mapFrom(self, event.position())
+        rot = -canvas.device_rotation % 4
+        xy = map_widget_to_phone(pos.x(), pos.y(), canvas.width(), canvas.height(),
+                                 canvas.frame_w, canvas.frame_h, canvas.rotation, rot)
+        if xy is not None:
+            w, h = canvas.frame_w, canvas.frame_h
+            return (*xy, *((h, w) if rot % 2 else (w, h)), canvas.device_rotation)
+
+    def dragEnterEvent(self, event):
+        self._drop_owner = None
+        if (event.mimeData().hasUrls() and not self._drop_review
+                and event.possibleActions() & Qt.DropAction.CopyAction):
+            self._drop_owner = cast_drop.owner(self.paths, self.cid, self.canvas.instance)
+        if self._drop_owner:
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+            self.status_label.setText("拖到手机画面上，松开后选择发送方式")
+        else:
+            event.ignore()
+            if event.mimeData().hasUrls():
+                self.status_label.setText("当前投屏状态或文件传输服务不可用")
+
+    def dragMoveEvent(self, event):
+        if self._drop_owner and self._drop_point(event):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._drop_owner = None
+        self.status_label.setText("正在投屏")
+        event.accept()
+
+    def dropEvent(self, event):
+        target, self._drop_owner = self._drop_owner, None
+        point = self._drop_point(event)
+        if (not target or not point or self._drop_review or not event.possibleActions() & Qt.DropAction.CopyAction
+                or cast_drop.owner(self.paths, self.cid, self.canvas.instance) != target):
+            event.ignore()
+            self.status_label.setText("投屏状态已变化，请重新拖入")
+            return
+        try:
+            files = cast_drop.local_files(event.mimeData().urls())
+        except (OSError, ValueError, RuntimeError):
+            event.ignore()
+            self.status_label.setText("请拖入可读取的本地文件或文件夹，不能包含符号链接")
+            return
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        dialog = self._drop_review = DropDialog(self, target, files, point)
+        dialog.finished.connect(self._submit_drop)
+        dialog.open()
+
+    def _submit_drop(self, result):
+        dialog, self._drop_review = self._drop_review, None
+        if result and dialog.request:
+            self.status_label.setText("正在提交文件…")
+            cast_drop.send(self, dialog.request, self.status_label.setText)
+        else:
+            self.status_label.setText("已取消投放")
+        dialog.deleteLater()
 
     def _load_options(self):
         try:

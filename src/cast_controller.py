@@ -18,6 +18,7 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from native_backend import PROJECT_ROOT
 from cast_preferences import CastPreferences
+from cast_drop import DropBridge
 from phone_thumbnails import safe_image
 
 CATALOG_LIMIT = 16 * 1024 * 1024
@@ -112,6 +113,7 @@ class CastController(QObject):
         super().__init__(owner)
         self.ui = owner
         self._options = CastPreferences(owner)
+        self._drops = DropBridge(self)
         self._owner = self._endpoint = self._job = None
         self._catalog = None
         self._recent = []
@@ -139,6 +141,7 @@ class CastController(QObject):
     audioHint = Property(str, lambda self: self._audio_status, notify=changed)
 
     def clear(self):
+        self._drops.sync([])
         self._owner = self._endpoint = self._job = self._catalog = None
         self._recent, self._rows, self._windows = [], [], []
         self._waiting.clear()
@@ -198,6 +201,7 @@ class CastController(QObject):
         windows.sort(key=lambda w: w["cid"])
         dirty = windows != self._windows
         self._windows = windows
+        self._drops.sync(windows if state.get("file_ready") and state.get("transfer_api") == 1 else [])
         status = screen.get("adb_audio") if windows else None
         hint = AUDIO_STATUS.get(status, "") if isinstance(status, str) else ""
         if hint != self._audio_status:

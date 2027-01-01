@@ -986,10 +986,16 @@ class NativeController(QObject):
         self._key_mouse.drop.completed(job)
         action, state = job["action"], job["state"]
         if state == "done":
-            self._support.record("sent" if action in ("回写", "导入") else "received")
+            self._support.record("sent" if action in ("回写", "导入", "投放应用") else "received")
         elif state != "cancelled":
             self._support.record("failed")
         if job["device"] != self._active_device:
+            return
+        if action == "投放应用":
+            if state == "done":
+                self.toast.emit("手机已确认接收文件，投放结果请在手机端查看")
+            elif state != "cancelled":
+                self.toast.emit("投放未完成，请在手机支持的应用中重新拖入")
             return
         if action == "编辑":
             self.pending_edits.pop(job["path"], None)

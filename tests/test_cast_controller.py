@@ -233,6 +233,124 @@ class CastWindowTest(unittest.TestCase):
         with patch("cast_controller.server_available", return_value=True):
             self.launch()
 
+    def _mirror_drop(self):
+        from mirror_viewer import MirrorWindow
+        from PySide6.QtGui import QImage
+        from PySide6.QtTest import QTest
+        token = "0123456789abcdef"
+        window = dict(cid=0, app="", game=False, selection=1, instance=token)
+        screen = dict(windows=[window])
+        self.state.update(file_ready=True, transfer_api=1, multi_device=True, cast_drop_api=1)
+        self.ui._tracked = True
+        self.ui._ready_peers = {"aa"}
+        self.ui.data["fileReady"] = True
+        self.update(screen)
+        save_private_json(self.paths.runtime / "oplus-connectd-screen.json", screen)
+        for name in ["privacy-0", "oplus-connectd-rotation-0"]:
+            (self.paths.runtime / f"{name}.flag").write_text("0")
+        self.enterContext(patch.object(NativePaths, "backend_available", return_value=True))
+        self.enterContext(patch("mirror_viewer.H264SocketDecoder.start"))
+        self.enterContext(patch("mirror_viewer.send_control"))
+        viewer = MirrorWindow(self.paths, 0, instance=token)
+        self.addCleanup(viewer.deleteLater)
+        self.addCleanup(viewer.close)
+        viewer.show()
+        frame = QImage(600, 1200, QImage.Format.Format_RGB32)
+        frame.fill(0xff445566)
+        viewer.canvas._on_frame(frame)
+        QTest.qWait(30)
+        return viewer
+
+    @staticmethod
+    def _drag(viewer, path, x=None):
+        from PySide6.QtCore import QPoint, QMimeData, QUrl
+        from PySide6.QtGui import QDragEnterEvent, QDropEvent
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(path))])
+        canvas = viewer.canvas
+        pos = canvas.mapTo(viewer, QPoint(x if x is not None else canvas.width() // 2, canvas.height() // 2))
+        args = Qt.CopyAction | Qt.MoveAction, mime, Qt.LeftButton, Qt.NoModifier
+        start = QDragEnterEvent(pos.toPointF(), *args)
+        viewer.dragEnterEvent(start)
+        if not start.isAccepted():
+            return False
+        event = QDropEvent(pos, *args)
+        viewer.dropEvent(event)
+        return event.isAccepted() and event.dropAction() == Qt.CopyAction
+
+    def test_viewer_drop_through_private_socket_scales_position_and_never_retries(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QPushButton
+        from transfer_queue import TransferQueue
+        viewer = self._mirror_drop()
+        path = self.paths.runtime / "示例.txt"
+        path.write_text("local file")
+        self.assertTrue(self._drag(viewer, path))
+        self.command.assert_not_called()
+        box = viewer._drop_review
+        box.width_box.setValue(1200)
+        box.height_box.setValue(2400)
+        box.findChild(QPushButton, "drop-app").click()
+        QTest.qWait(90)
+        self.assertIn("已请求投放", viewer.status_label.text())
+        self.command.assert_called_once()
+        text = self.command.call_args.args[0]
+        self.assertTrue(text.startswith("cast_drop "))
+        req = json.loads(text.removeprefix("cast_drop "))
+        self.assertEqual((req["device"], req["selection"], req["instance"]), ("aa", 1, viewer.canvas.instance))
+        self.assertAlmostEqual(req["x"], 600, delta=6)
+        self.assertAlmostEqual(req["y"], 1200, delta=6)
+        self.assertEqual(req["files"][0]["ino"], path.stat().st_ino)
+        q = self.ui.transfer_queue
+        self.assertEqual(q.jobs[0]["id"], req["id"])
+        self.assertNotIn("instance", q.path.read_text())
+        q.act(req["id"], "cancel")
+        self.command.assert_called_with("peer aa cancel_transfer " + req["id"])
+        restored = TransferQueue(self.ui)
+        self.assertFalse(self.ui.transfers[0]["retry"])
+        self.command.reset_mock()
+        restored.act(req["id"], "retry")
+        restored.tick(force=True)
+        self.command.assert_not_called()
+
+    def test_viewer_drop_rechecks_privacy_replacement_epoch_and_folder_mode(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QPushButton
+        viewer = self._mirror_drop()
+        path = self.paths.runtime / "例子.txt"
+        path.write_text("private")
+        self.assertFalse(self._drag(viewer, path, 0))  # left letterbox
+        self.assertTrue(self._drag(viewer, path))
+        (self.paths.runtime / "privacy-0.flag").write_text("1")
+        viewer._drop_review.check()
+        self.assertIsNone(viewer._drop_review)
+        self.assertFalse(self._drag(viewer, path))
+        (self.paths.runtime / "privacy-0.flag").write_text("0")
+        viewer.canvas._read_rotation()
+        from PySide6.QtGui import QImage
+        viewer.canvas._on_frame(QImage(600, 1200, QImage.Format.Format_RGB32))
+        self.assertTrue(self._drag(viewer, path))
+        path.write_text("changed after review")
+        viewer._drop_review.submit("app")
+        QTest.qWait(80)
+        self.assertIn("未能发送", viewer.status_label.text())
+        self.command.assert_not_called()
+        folder = self.paths.runtime / "folder"
+        folder.mkdir()
+        self.assertTrue(self._drag(viewer, folder))
+        box = viewer._drop_review
+        self.assertIsNone(box.findChild(QPushButton,"drop-app"))
+        box.submit("inbox")
+        QTest.qWait(80)
+        self.assertTrue(self.command.call_args.args[0].startswith("transfer "))
+        self.command.reset_mock()
+        self.assertTrue(self._drag(viewer, path))
+        self.state.update(selection=2)
+        self.update({})
+        viewer._drop_review.submit("app")
+        self.assertIsNone(viewer._drop_review)
+        self.command.assert_not_called()
+
     def test_game_requires_exclusive_native_channel(self):
         self.state.update(transport="usb", peer="127.0.0.1")
         self.update({})
