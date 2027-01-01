@@ -486,6 +486,40 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertIs(req["verify_adb"], True)
             self.assertFalse(self.ctrl.fileReady)
 
+        def test_search_offline_folder_and_ordered_phone_answer(self):
+            self.win.resize(880, 620)
+            folder = self.paths.downloads
+            folder.mkdir()
+            (folder / "旅行计划.PDF").write_bytes(b"sample")
+            (folder / "link.pdf").symlink_to(folder / "旅行计划.PDF")
+            (folder / ".secret.pdf").touch()
+            self.ctrl.search.choose(QUrl.fromLocalFile(str(folder)))
+            self.click("openSearch")
+            self.item("sideQuery").setProperty("text", "pdf")
+            self.click("side-local")
+            for _ in range(50):
+                if not self.ctrl.search.busy:
+                    break
+                QTest.qWait(20)
+            self.assertEqual(self.item("extendedResults").property("count"), 1)
+            self.assertEqual(self.ctrl.search.results[0]["name"], "旅行计划.PDF")
+            self.screenshot("search-local")
+            self.device()
+            self.item("query").setProperty("text", "上次旅行的照片")
+            with patch.object(self.ctrl, "active_file_device", return_value="phone"), \
+                    patch.object(self.ctrl, "write_file_request", return_value=True) as wire:
+                self.click("searchAI")
+            req = wire.call_args.args[0]
+            for pos, text in [(1, "附近。"), (0, "海滩")]:
+                self.ctrl.search.handle(dict(api="push.ai.search", deviceId="phone",
+                    result=dict(queryId=req["body"]["queryId"], flag=3, pos=pos, result=text, isCompleted=pos == 1)))
+            QTest.qWait(50)
+            self.assertEqual(self.item("phoneAnswer").property("text"), "海滩附近。")
+            self.assertFalse(self.ctrl.search.busy)
+            self.screenshot("search-ai")
+            self.ctrl._clear_files()
+            self.assertFalse(self.ctrl.search.answer)
+
         def test_file_categories_selection_menus_and_search(self):
             self.win.resize(880, 620)
             self.device()

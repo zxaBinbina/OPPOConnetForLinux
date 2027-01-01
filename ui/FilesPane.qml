@@ -8,6 +8,24 @@ Item {
     id: pane
     property bool searching: false
     property alias searchTerm: query.text
+    property string scope: "phone"
+    readonly property bool extendedSearch: searching && scope !== "phone"
+    function searchIn(target, term) {
+        query.text = term
+        scope = target
+        clearSelection()
+        if (term.trim()) submitted(term)
+        if (target === "phone") {
+            backend.search.clear()
+            backend.searchPhone(term)
+        } else {
+            backend.endSearch()
+            if (target === "local") backend.search.local(term)
+            else if (term.trim()) backend.search.ask(term)
+            else backend.search.clear()
+        }
+        query.forceActiveFocus()
+    }
     property bool grid: true
     property bool typesOpen: true
     property bool sourcesOpen: false
@@ -96,7 +114,7 @@ Item {
     }
     Shortcut { sequence: "Ctrl+A"; enabled: view.activeFocus; onActivated: pane.selected = pane.results.slice() }
     Shortcut { sequence: "Ctrl+L"; enabled: !pane.searching && !pane.offline; onActivated: pane.editPath() }
-    Shortcut { sequence: "F5"; enabled: backend.managementReady; onActivated: backend.refreshFiles() }
+    Shortcut { sequence: "F5"; enabled: backend.managementReady && !pane.extendedSearch; onActivated: backend.refreshFiles() }
     readonly property bool trash: backend.fileCategory === 1001 && !backend.searchWord
     readonly property string actionReason: pane.offline || (backend.fileBusy ? "正在等待手机完成操作" :
         backend.loading ? "正在读取手机文件" : "")
@@ -116,7 +134,15 @@ Item {
     Shortcut { sequence: "F2"; enabled: pane.actionKeys && !!pane.entry && !pane.trash; onActivated: pane.operate("rename") }
     Shortcut { sequence: "Delete"; enabled: pane.actionKeys; onActivated: pane.operate(pane.trash ? "purge" : "delete") }
     PhoneFileDialog { id: phoneDialog }
-    onSearchingChanged: if (!searching) backend.endSearch()
+    onSearchingChanged: if (!searching) {
+        scope = "phone"
+        backend.search.clear()
+        backend.endSearch()
+    }
+    Component.onDestruction: if (searching && backend) {
+        backend.search.clear()
+        backend.endSearch()
+    }
     function editPath() {
         clearSelection()
         pathField.text = backend.remotePath
@@ -135,9 +161,10 @@ Item {
             objectName: "query"
             Layout.fillWidth: true
             leftPadding: 14; rightPadding: 34
-            placeholderText: "按回车搜索手机文件和相册"
+            placeholderText: pane.scope === "local" ? "输入文件名" : pane.scope === "ai" ? "向手机提问，至少 4 个字" : "按回车搜索手机文件和相册"
             maximumLength: 200
-            onAccepted: { pane.submitted(text); backend.searchPhone(text) }
+            onAccepted: pane.searchIn(pane.scope, text)
+            onTextEdited: if (pane.extendedSearch) backend.search.clear()
             onTextChanged: if (backend.searchWord && text.trim() !== backend.searchWord) backend.endSearch()
             selectByMouse: true
             Keys.onEscapePressed: pane.back()
@@ -150,13 +177,22 @@ Item {
                 onClicked: { query.clear(); query.forceActiveFocus() }
             }
         }
-        OButton { text: "搜索手机"; objectName: "searchPhone"; reason: pane.offline; primary: true; onClicked: query.accepted() }
-        OButton { text: "电脑本地"; reason: "Linux 版暂未接入本地文件索引"; quiet: true }
-        OButton { text: "AI 搜索"; reason: "Linux 版暂未接入 AI 搜索服务"; quiet: true }
+        OButton { text: "搜索手机"; objectName: "searchPhone"; reason: pane.offline; primary: pane.scope === "phone"; onClicked: pane.searchIn("phone", query.text) }
+        OButton { text: "电脑本地"; objectName: "searchLocal"; primary: pane.scope === "local"; onClicked: pane.searchIn("local", query.text) }
+        OButton { text: "AI 搜索"; objectName: "searchAI"; reason: pane.offline; primary: pane.scope === "ai"; onClicked: pane.searchIn("ai", query.text) }
+    }
+    Loader {
+        anchors { top: searchHeader.bottom; bottom: parent.bottom; left: parent.left; right: parent.right; margins: 14 }
+        active: pane.extendedSearch
+        sourceComponent: SearchResults {
+            local: pane.scope === "local"
+            onRun: pane.searchIn(pane.scope, query.text)
+        }
     }
 
     Item {
         id: side
+        visible: !pane.extendedSearch
         anchors.top: searchHeader.bottom
         anchors.bottom: parent.bottom
         width: 138
@@ -223,6 +259,7 @@ Item {
     }
     ColumnLayout {
         id: files
+        visible: !pane.extendedSearch
         anchors.left: side.right
         anchors.right: parent.right
         anchors.top: searchHeader.bottom

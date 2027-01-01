@@ -8,13 +8,14 @@ Popup {
     objectName: "searchPanel"
     parent: Overlay.overlay
     x: 0; y: 48
-    width: 310; height: 330
+    width: 310; height: 370
     padding: 12
     topPadding: 16
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
     signal preview(string term)
     signal submitted(string term)
+    signal scoped(string scope, string term)
     signal clearRequested()
     property var recent: []
 
@@ -31,7 +32,10 @@ Popup {
     function search(term) {
         input.text = term
         preview(term)
-        if (term.trim()) submitted(term)
+        if (term.trim()) {
+            if (backend.managementReady) submitted(term)
+            else scoped("local", term)
+        }
         close()
     }
     onClosed: record(input.text)
@@ -67,8 +71,23 @@ Popup {
         RowLayout {
             Layout.fillWidth: true
             Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.line }
-            OText { text: "输入筛选本页，回车搜索整台手机"; font.pixelSize: 11; color: Theme.muted }
+            OText { text: backend.managementReady ? "输入筛选本页，回车搜索整台手机" : "回车搜索电脑文件"; font.pixelSize: 11; color: Theme.muted }
             Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Theme.line }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            Repeater {
+                model: [{label:"电脑本地", scope:"local"}, {label:"手机 AI 搜索", scope:"ai"}]
+                OButton {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    objectName: "side-" + modelData.scope
+                    implicitHeight: 30
+                    text: modelData.label
+                    reason: modelData.scope === "ai" && !backend.managementReady ? "连接手机并开启跨端文件管理后使用" : ""
+                    onClicked: { panel.scoped(modelData.scope, input.text); panel.close() }
+                }
+            }
         }
         RowLayout {
             Layout.fillWidth: true

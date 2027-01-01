@@ -39,6 +39,7 @@ from remote_bridge import RemoteBridge
 from phone_files import FileWorkspace
 from phone_thumbnails import PhoneThumbnails
 from transfer_queue import TransferQueue
+from device_search import SearchController
 
 
 def value_property(name, kind, signal):
@@ -70,6 +71,7 @@ class NativeController(QObject):
     accountLoginFinished = Signal()
 
     connected = value_property("connected", bool, connectionChanged)
+    search = Property(QObject, lambda self: self._search, constant=True)
     multiDevice = value_property("multiDevice", bool, connectionChanged)
     connectionHint = value_property("connectionHint", str, connectionChanged)
     usbChoices = value_property("usbChoices", "QVariantList", connectionChanged)
@@ -215,6 +217,7 @@ class NativeController(QObject):
         self._selection = None
         self._upload_target = None
         self.workspace = FileWorkspace(self)
+        self._search = SearchController(self)
         self.thumbnails = PhoneThumbnails(self)
         self._tracked = False
         self._ready_peers = set()
@@ -350,6 +353,7 @@ class NativeController(QObject):
                     deviceName=devices[0]["name"] if devices else "手机")
 
     def _clear_files(self):
+        self._search.disconnect_device()
         self._upload_target = None
         self.requests.clear()
         self.thumbnails.clear()
@@ -587,6 +591,8 @@ class NativeController(QObject):
             if not isinstance(message, dict):
                 continue
             if message.get("deviceId") and self._active_device and str(message["deviceId"]).casefold() != self._active_device:
+                continue
+            if self._search.handle(message):
                 continue
             session = message.get("sessionId")
             if not isinstance(session, str):
@@ -1500,6 +1506,7 @@ class NativeController(QObject):
 
     def shutdown(self):
         self.timer.stop()
+        self._search.clear()
         self.transfer_queue.interrupt()
         self._recent_timeout.stop()
         self._notes_bridge.close()

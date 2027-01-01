@@ -157,6 +157,40 @@ class WorkspaceLoopback(unittest.TestCase):
             c.poll()
             self.assertFalse(c.files or c.fileReady or c.managementReady)
 
+    def test_ai_push_without_session_handles_replay_stale_devices_and_late_sources(self):
+        search = self.c.search
+        search.ask("查找旅行计划")
+        old = self.read()
+        search.ask("查找旅行文件")
+        req = self.read()
+        self.assertEqual(req["api"], "ask.query")
+        self.assertEqual(req["body"]["queryScope"], 37)
+        self.send(req, {"aiStatusCode": 0}, deviceId=DEVICE, statusCode=0)
+
+        def push(flag, result, request=req, device=DEVICE, **extra):
+            body = dict(queryId=request["body"]["queryId"], flag=flag, result=result, **extra)
+            wire = json.dumps(dict(api="push.ai.search", result=body, deviceId=device))
+            self.peer.sendall((wire + "\n").encode())
+            self.assertTrue(self.c.oshare.waitForReadyRead(500))
+
+        push(3, "stale", request=old, pos=0)
+        push(3, "other", device="other", pos=0)
+        push(3, "文件", pos=0)
+        push(3, "duplicate", pos=0)
+        push(3, "。", pos=1, isCompleted=True)
+        push(2, [dict(dataType="DOCUMENT", originMetadata=json.dumps({"absolutePath": FILE["path"]})),
+                 dict(dataType="PICTURE", originMetadata={"absolutePath": "/tmp/local.jpg"}),
+                 dict(dataType="NOTE", originMetadata="broken")])
+        self.assertEqual(search.answer, "文件。")
+        self.assertEqual([r["path"] for r in search.results], [FILE["path"]])
+        revision = search.revision
+        self.c._clear_files()
+        push(3, "late", pos=2)
+        with patch.object(self.c, "_download_items") as download:
+            search.act(revision, 0, "download")
+            download.assert_not_called()
+        self.assertFalse(search.results or search.answer)
+
     def test_mutation_is_bound_to_snapshot_device_and_session(self):
         c = self.c
         self.assertTrue(c.fileAction("rename", [0], "note.txt", 0))

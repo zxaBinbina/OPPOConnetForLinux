@@ -125,7 +125,14 @@ ApplicationWindow {
     }
     SearchPanel {
         id: searchPanel
-        onSubmitted: term => backend.searchPhone(term)
+        onSubmitted: term => fileLoader.pane?.searchIn("phone", term)
+        onScoped: (scope, term) => {
+            if (window.page !== "search") {
+                fileLoader.searchReturn = window.page
+                window.section = "search"
+            }
+            fileLoader.pane?.searchIn(scope, term)
+        }
         onPreview: term => {
             if (!term.trim()) {
                 if (window.page === "search") window.section = fileLoader.searchReturn
