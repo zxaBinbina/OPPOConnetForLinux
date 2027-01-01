@@ -85,7 +85,24 @@ OPanel {
                     onClicked: panel.options.setHardware(checked)
                 }
             }
-            OButton { text: "自动解锁手机"; reason: "需要同账号手机授权" }
+            RowLayout {
+                width: parent.width
+                Column {
+                    Layout.fillWidth: true; spacing: 5
+                    OText { text: "投屏时自动解锁手机" }
+                    OText {
+                        text: backend.cast.unlockPending ? "正在更新此设备的设置…" : backend.cast.unlockAvailable
+                            ? "仅对当前同账号手机生效，是否允许解锁由手机决定" : "需要通过同账号认证连接手机"
+                        color: Theme.muted; font.pixelSize: 12
+                    }
+                }
+                OSwitch {
+                    objectName: "castUnlock"
+                    checked: backend.cast.autoUnlock
+                    enabled: backend.cast.unlockAvailable && !backend.cast.unlockPending
+                    onClicked: backend.cast.setAutoUnlock(checked)
+                }
+            }
             OText {
                 width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.3
                 font.pixelSize: 12; color: Theme.muted

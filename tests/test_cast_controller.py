@@ -115,6 +115,28 @@ class CastWindowTest(unittest.TestCase):
         save_private_json(self.paths.runtime / "oplus-connectd-state.json", self.state)
         self.cast.sync(self.state, screen)
 
+    def test_unlock_preference_requires_a_current_authenticated_phone_and_confirmation(self):
+        self.assertFalse(self.cast.unlockAvailable)
+        self.cast.setAutoUnlock(True)
+        self.command.assert_not_called()
+        self.state["cast_unlock"] = "every"
+        self.update({})
+        self.cast.setAutoUnlock(True)
+        self.assertTrue(self.cast.unlockPending)
+        self.assertFalse(self.cast.autoUnlock)
+        self.command.assert_called_once_with("cast_lock 1 auto")
+        self.state["cast_unlock"] = "auto"
+        self.update({})
+        self.assertTrue(self.cast.autoUnlock)
+        self.assertFalse(self.cast.unlockPending)
+        self.command.reset_mock()
+        save_private_json(self.paths.runtime / "oplus-connectd-state.json", self.state | {"selection": 4})
+        self.cast.setAutoUnlock(False)
+        self.command.assert_not_called()
+        self.state.update(selection=4, device_id="bb", cast_unlock=None)
+        self.update({})
+        self.assertFalse(self.cast.autoUnlock or self.cast.unlockAvailable)
+
     def launch(self, package="", game=False, screen=None):
         self.cast.start(package, game)
         command = self.command.call_args.args[0]

@@ -104,6 +104,7 @@ class CastController(QObject):
         self._rows = []
         self._windows = []
         self._waiting = {}
+        self._unlock = self._unlock_request = None
         self._hint = ""
         self._received.connect(self._finish)
 
@@ -115,11 +116,15 @@ class CastController(QObject):
     windows = Property("QVariantList", lambda self: self._windows, notify=changed)
     game = Property(bool, lambda self: any(w["game"] for w in self._windows), notify=changed)
     mirror = Property(bool, lambda self: any(w["cid"] == 0 for w in self._windows), notify=changed)
+    unlockAvailable = Property(bool, lambda self: self._unlock is not None, notify=changed)
+    autoUnlock = Property(bool, lambda self: self._unlock == "auto", notify=changed)
+    unlockPending = Property(bool, lambda self: self._unlock_request is not None, notify=changed)
 
     def clear(self):
         self._owner = self._endpoint = self._job = self._catalog = None
         self._recent, self._rows, self._windows = [], [], []
         self._waiting.clear()
+        self._unlock = self._unlock_request = None
         self._hint = ""
         self.changed.emit()
 
@@ -141,6 +146,17 @@ class CastController(QObject):
             self._owner = key
         if not key:
             return
+        unlock = state.get("cast_unlock")
+        if unlock not in ("auto", "every") or type(key[1]) is not int:
+            unlock = None
+        if self._unlock != unlock:
+            self._unlock = unlock
+            self._unlock_request = None
+            self.changed.emit()
+        elif self._unlock_request and time.monotonic() > self._unlock_request:
+            self._unlock_request = None
+            self.ui.toast.emit("未收到投屏设置更新，请检查设备连接后重试")
+            self.changed.emit()
         address = endpoint(state)
         if address != self._endpoint:
             self._catalog = self._job = None
@@ -178,6 +194,22 @@ class CastController(QObject):
     def _current(self):
         state = self.ui.paths.read_json("oplus-connectd-state.json", {})
         return state if self._owner and self._owner == session(state) else {}
+
+    @Slot()
+    def showFirst(self):
+        if self._windows:
+            self.show(self._windows[0]["instance"])
+
+    @Slot(bool)
+    def setAutoUnlock(self, enabled):
+        state = self._current()
+        if not self.unlockAvailable or state.get("cast_unlock") != self._unlock:
+            self.ui.toast.emit("请先通过同账号认证连接这台手机")
+        elif not self.unlockPending and self.autoUnlock != enabled:
+            mode = "auto" if enabled else "every"
+            if self.ui.command(f"cast_lock {state['selection']} {mode}"):
+                self._unlock_request = time.monotonic() + 5
+        self.changed.emit()
 
     @Slot()
     def refresh(self):
@@ -242,11 +274,6 @@ class CastController(QObject):
         current = next((w for w in self._windows if w["instance"] == token), None)
         if current and self._current():
             self._open(current)
-
-    @Slot()
-    def showFirst(self):
-        if self._windows:
-            self.show(self._windows[0]["instance"])
 
     @Slot(str)
     def stop(self, token):

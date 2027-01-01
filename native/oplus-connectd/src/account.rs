@@ -77,7 +77,10 @@ pub fn local_digest() -> Option<String> {
 /// Full account namespace, independent of tokens and the 24-bit candidate AD.
 /// This opaque local value is used to isolate policy state on account changes.
 pub fn identity_scope() -> Option<String> {
-    let session = read_session()?;
+    session_scope(&read_session()?)
+}
+
+pub(crate) fn session_scope(session: &Value) -> Option<String> {
     let id = session.get("user")?.get("ssoId")?.as_str()?;
     if id.is_empty() { return None; }
     let identity = serde_json::json!([

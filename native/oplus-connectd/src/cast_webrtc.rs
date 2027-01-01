@@ -538,42 +538,6 @@ pub fn notify_external_cast_stopped() {
     let _ = audio_active_channel().send_replace(left);
 }
 
-const AUDIO_MODE_FLAG_PATH: &str = "/tmp/oplus-connect-audio-mode.flag";
-const PHONE_LOCK_FLAG_PATH: &str = "/tmp/oplus-connect-phone-lock.flag";
-
-static PHONE_SCREEN_OFF_OR_LOCKED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static PHONE_LOCK_COVER_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Update tracked phone screen/lock state from DataSync `15001` or `Oplus_Cast` `SyncLockStatus`.
-pub fn set_phone_lock_state(state: &str) {
-    let effective = match state {
-        "lock_cover" => {
-            PHONE_LOCK_COVER_ACTIVE.store(true, Ordering::Relaxed);
-            "lock_cover"
-        }
-        "unlocked" => {
-            PHONE_LOCK_COVER_ACTIVE.store(false, Ordering::Relaxed);
-            "unlocked"
-        }
-        other => {
-            if PHONE_LOCK_COVER_ACTIVE.load(Ordering::Relaxed) {
-                "lock_cover"
-            } else {
-                other
-            }
-        }
-    };
-    let off_or_locked = matches!(effective, "off" | "locked" | "lock_cover");
-    PHONE_SCREEN_OFF_OR_LOCKED.store(off_or_locked, Ordering::Relaxed);
-    let _ = std::fs::write(PHONE_LOCK_FLAG_PATH, effective);
-}
-
-pub fn is_phone_screen_off_or_locked() -> bool {
-    PHONE_SCREEN_OFF_OR_LOCKED.load(Ordering::Relaxed)
-}
-
 /// Return the ColorOS `Oplus_Cast` `pc_vdc_audio_event` value for the current audio mode.
 pub fn current_audio_output_path() -> &'static str {
     match audio_mode_channel().borrow().as_str() {
@@ -600,7 +564,7 @@ pub fn set_audio_output_mode(mode: &str) {
         _ => "pc",
     };
     let _ = audio_mode_channel().send_replace(norm.to_string());
-    let _ = std::fs::write(AUDIO_MODE_FLAG_PATH, norm);
+    let _ = crate::paths::write_private(&crate::paths::runtime_file("audio-mode.flag"), norm);
     info!("  Cast audio output mode set -> {norm}");
 }
 
@@ -805,24 +769,8 @@ impl OdmfWebRtcSession {
         }
 
         let dc = pc.create_data_channel("OdmfDataChannel", None).await?;
-        let dc_wake = Arc::downgrade(&dc);
         dc.on_open(Box::new(move || {
             info!("  *** WEBRTC `OdmfDataChannel` OPEN! (audio={is_audio}) ***");
-            if !is_audio && (client_id == 0 || is_phone_screen_off_or_locked()) {
-                if let Some(ch) = dc_wake.upgrade() {
-                    let cid = client_id.max(0) as u32;
-                    tokio::spawn(async move {
-                        // Official macOS `MainScreen::sendUnlockLightSrceen` -> `handleKeyLightenEvent` (0x152=338)
-                        // followed by Android `KEYCODE_WAKEUP` (224) over native O+ Connect ReverseControl.
-                        // Both are safe no-ops if the phone is already awake.
-                        info!("  <- Auto-wake: TX native ReverseControl lighten/wakeup (cid={cid}, kc=338+224)");
-                        for kc in [338u32, 224u32] {
-                            let _ = ch.send(&bytes::Bytes::from(encode_key_event(0, kc, 0, cid))).await;
-                            let _ = ch.send(&bytes::Bytes::from(encode_key_event(1, kc, 0, cid))).await;
-                        }
-                    });
-                }
-            }
             Box::pin(async {})
         }));
         dc.on_message(Box::new(move |msg| {

@@ -160,6 +160,17 @@ impl Peers {
         }
     }
 
+    pub fn cast_unlock(&self, id: &str, mode: Option<crate::cast_unlock::Mode>) {
+        let mut state = self.lock();
+        if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
+            let value = json!(mode.map(|m| m.wire()));
+            if entry["cast_unlock"] != value {
+                entry["cast_unlock"] = value;
+                self.publish(&mut state, false);
+            }
+        }
+    }
+
     pub fn management_ready(&self, id: &str) {
         let mut state = self.lock();
         if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
@@ -301,6 +312,11 @@ mod tests {
             .is_none());
         assert_eq!(status()["transport"], "lan");
         assert!(peers.contains(b) && peers.contains(a));
+        peers.cast_unlock(b, Some(crate::cast_unlock::Mode::Auto));
+        assert!(status().get("cast_unlock").is_none());
+        assert_eq!(status()["devices"][1]["cast_unlock"], "auto");
+        peers.cast_unlock(b, None);
+        assert!(status()["devices"][1]["cast_unlock"].is_null());
         peers.cast_apps(b, crate::cast_apps::Update::Port(12345));
         assert!(status().get("cast_app_port").is_none());
         assert_eq!(status()["devices"][1]["cast_app_port"], 12345);

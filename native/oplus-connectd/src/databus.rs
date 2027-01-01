@@ -432,28 +432,6 @@ impl DataBusMsg {
         Self::build_mac_topic_data(local_dev_id, peer_dev_id, "clipboard_state_first_time", &state, seq)
     }
 
-    /// Read the user's `phoneLock` preference (`"auto"` or `"every"`) from Electron's `config.json`.
-    /// Matches official macOS `O+Connect.app` `background.js@434803`.
-    pub fn read_cast_unlock_mode() -> &'static str {
-        if let Ok(_home) = std::env::var("HOME") {
-            let path = crate::paths::preferences_path();
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    if let Some(map) = v.get("castScreenSettingMap").and_then(|x| x.as_object()) {
-                        for (_dev, cfg) in map {
-                            if let Some(mode) = cfg.get("phoneLock").and_then(|x| x.as_str()) {
-                                if mode.eq_ignore_ascii_case("auto") {
-                                    return "auto";
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        "every"
-    }
-
     /// Global clipboard, notification and MaterialFlow switches in config.json.
     pub fn read_sync_switches() -> (bool, bool, bool) {
         let path = crate::paths::preferences_path();
@@ -481,9 +459,10 @@ impl DataBusMsg {
     pub fn build_pc_ability(
         local_dev_id: [u8; 6],
         peer_dev_id: [u8; 6],
+        mode: crate::cast_unlock::Mode,
         seq: u64,
     ) -> Self {
-        let unlock_mode = Self::read_cast_unlock_mode();
+        let unlock_mode = mode.wire();
         let (clip_on, notif_on, file_on) = Self::read_sync_switches();
         let ability = serde_json::json!({
             "PCVersion": "17.100.15",
@@ -521,15 +500,14 @@ impl DataBusMsg {
         Self::build_mac_topic_data(local_dev_id, peer_dev_id, "pcSsid", &val, seq)
     }
 
-    /// Build a `cast_lockscreen_mode` update on `Oplus_MacConnect` (`"0"` = ask every time, `"1"` = auto-unlock).
+    /// ColorOS applies a per-peer preference through the same key as pcAbility.
     pub fn build_cast_lockscreen_mode(
         local_dev_id: [u8; 6],
         peer_dev_id: [u8; 6],
-        mode: &str,
+        mode: crate::cast_unlock::Mode,
         seq: u64,
     ) -> Self {
-        let val = if mode.eq_ignore_ascii_case("auto") || mode == "1" { "1" } else { "0" };
-        Self::build_mac_topic_data(local_dev_id, peer_dev_id, "cast_lockscreen_mode", val, seq)
+        Self::build_mac_topic_data(local_dev_id, peer_dev_id, "Synergy_CastUnlock_Mode", mode.wire(), seq)
     }
 
     /// Build a `clipboard_data` message on `Oplus_MacConnect` (ColorOS 17 `ClipboardBean` v1200).
@@ -749,7 +727,7 @@ mod tests {
 
     #[test]
     fn pc_ability_uses_official_object_and_zero_for_enabled() {
-        let message = DataBusMsg::build_pc_ability([1; 6], [2; 6], 42);
+        let message = DataBusMsg::build_pc_ability([1; 6], [2; 6], crate::cast_unlock::Mode::Every, 42);
         let outer: serde_json::Value = serde_json::from_str(&message.payload_text()).unwrap();
         let inner: serde_json::Value =
             serde_json::from_str(outer["dbs_msg_payload"].as_str().unwrap()).unwrap();
@@ -761,6 +739,23 @@ mod tests {
         assert_eq!(val["Notice_ClipBoard"], 0);
         assert_eq!(val["Notice_MaterialFlow"], 0);
         assert_eq!(val["OSType"], "macos");
+        assert_eq!(val["Synergy_CastUnlock_Mode"], "every");
+    }
+
+    #[test]
+    fn cast_mode_update_uses_the_same_string_key_and_value_as_initial_ability() {
+        use crate::cast_unlock::Mode;
+        let inner = |msg: DataBusMsg| -> serde_json::Value {
+            let envelope: serde_json::Value = serde_json::from_str(&msg.payload_text()).unwrap();
+            serde_json::from_str(envelope["dbs_msg_payload"].as_str().unwrap()).unwrap()
+        };
+        for mode in [Mode::Auto, Mode::Every] {
+            let message = inner(DataBusMsg::build_cast_lockscreen_mode([1; 6], [2; 6], mode, 42));
+            let ability = inner(DataBusMsg::build_pc_ability([1; 6], [2; 6], mode, 43));
+            assert_eq!(message["key"], "Synergy_CastUnlock_Mode");
+            assert_eq!(message["value"], mode.wire());
+            assert_eq!(ability["value"]["Synergy_CastUnlock_Mode"], message["value"]);
+        }
     }
 
     #[test]

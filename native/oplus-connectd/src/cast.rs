@@ -427,7 +427,6 @@ pub struct OdmfSignalingServer {
     pub launch: crate::cast_apps::Launch,
     pub reverse_ctrl_tx: broadcast::Sender<Vec<u8>>,
     video_ready_rx: watch::Receiver<bool>,
-    unlock_prompt_sent: Arc<AtomicBool>,
     screen_off_inflight: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -489,7 +488,6 @@ impl OdmfSignalingServer {
             launch,
             reverse_ctrl_tx,
             video_ready_rx,
-            unlock_prompt_sent: Arc::new(AtomicBool::new(false)),
             screen_off_inflight: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
         })
@@ -503,153 +501,15 @@ impl OdmfSignalingServer {
         *self.video_ready_rx.borrow()
     }
 
-    /// Clear the one-shot guard so a future lock cycle during the same cast can reveal the keypad again.
-    pub fn reset_unlock_prompt(&self) {
-        self.unlock_prompt_sent.store(false, Ordering::SeqCst);
-    }
-
-    /// Locked-phone-across-the-room helper (main mirror `client_id == 0` only):
-    /// Waits for the ODMF video WebRTC session + native auto-wake (`kc=338+224`), then injects a
-    /// single clean bottom-to-top swipe-up so the ColorOS PIN/password keypad appears on the cast window.
-    pub fn trigger_unlock_prompt(&self) {
-        if self.client_id != 0 {
-            return;
-        }
-        if self.unlock_prompt_sent.swap(true, Ordering::SeqCst) {
+    /// Called only by an explicit user action after checking this phone's lock state.
+    pub fn turn_off_display(&self) {
+        if self.client_id != 0 || !self.is_video_ready() || self.screen_off_inflight.swap(true, Ordering::SeqCst) {
             return;
         }
         let ctrl_tx = self.reverse_ctrl_tx.clone();
-        let mut ready_rx = self.video_ready_rx.clone();
-        let mut stop_rx = self.shutdown_tx.subscribe();
-        let sent_flag = self.unlock_prompt_sent.clone();
-        tokio::spawn(async move {
-            // Wait up to 15s for the video WebRTC SDP answer so the DataChannel is coming up.
-            if !*ready_rx.borrow() {
-                let wait_ready = async {
-                    loop {
-                        if ready_rx.changed().await.is_err() {
-                            return false;
-                        }
-                        if *ready_rx.borrow() {
-                            return true;
-                        }
-                    }
-                };
-                let ok = tokio::select! {
-                    _ = stop_rx.changed() => false,
-                    res = tokio::time::timeout(std::time::Duration::from_secs(15), wait_ready) => {
-                        res.unwrap_or(false)
-                    }
-                };
-                if !ok {
-                    sent_flag.store(false, Ordering::SeqCst);
-                    return;
-                }
-            }
-
-            // Give OdmfDataChannel::on_open + native auto-wake (kc=338+224) time to light the lock screen.
-            tokio::select! {
-                _ = stop_rx.changed() => return,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(900)) => {}
-            }
-            if !cast_webrtc::is_phone_screen_off_or_locked() {
-                return;
-            }
-
-            // Ensure the lock screen is awake before swiping (kc=338 is heycast's non-locking screen-bright wake).
-            let _ = ctrl_tx.send(cast_webrtc::encode_key_event(0, 338, 0, 0));
-            let _ = ctrl_tx.send(cast_webrtc::encode_key_event(1, 338, 0, 0));
-            tokio::select! {
-                _ = stop_rx.changed() => return,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(350)) => {}
-            }
-            if !cast_webrtc::is_phone_screen_off_or_locked() {
-                return;
-            }
-
-            // Single smooth bottom-to-top swipe-up in 1220x2712 logical coords to dismiss the lock curtain
-            // and bring up the PIN/password keypad cleanly.
-            info!("  <- Auto-unlock-prompt: TX ReverseControl swipe-up to reveal PIN/password keypad (cid=0)");
-            let (w, h, x) = (1220u16, 2712u16, 610u32);
-            let ys = [2150u32, 1900, 1650, 1400, 1150, 900, 650];
-            let _ = ctrl_tx.send(cast_webrtc::encode_touch_event(0, x, ys[0], w, h, 0));
-            for &y in &ys[1..ys.len() - 1] {
-                tokio::select! {
-                    _ = stop_rx.changed() => return,
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(22)) => {}
-                }
-                let _ = ctrl_tx.send(cast_webrtc::encode_touch_event(2, x, y, w, h, 0));
-            }
-            tokio::select! {
-                _ = stop_rx.changed() => return,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(22)) => {}
-            }
-            let _ = ctrl_tx.send(cast_webrtc::encode_touch_event(1, x, *ys.last().unwrap(), w, h, 0));
-        });
-    }
-
-    /// Turn the phone's physical OLED display OFF without locking via ColorOS 17's native
-    /// `CastManagerService` (`enableCMS=true`, `setCastMode=1`, auto-enabled by `com.oplus.cast`
-    /// `Lk2/g;->N` on `SYNERGY_MAC` main mirror cast `client_id == 0`).
-    ///
-    /// While `CastManagerService` has `bCastStatus == true`, `OplusPowerManagerHelper` intercepts
-    /// `KEYCODE_POWER` (`26`, `goToSleepInternal ignore. reason=4`) and calls `setDisplayPowerMode(0)`
-    /// while holding `mWakeLock`, keeping the phone awake, unlocked, and casting.
-    ///
-    /// Guarded so it NEVER fires for secondary app casts (`client_id != 0`), NEVER fires while
-    /// locked, and deduplicates rapid unlock events (`SyncLockStatus` + DataSync `15001`).
-    pub fn schedule_cast_screen_off(&self, delay_ms: u64) {
-        if self.client_id != 0 {
-            return;
-        }
-        if self.screen_off_inflight.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let ctrl_tx = self.reverse_ctrl_tx.clone();
-        let mut ready_rx = self.video_ready_rx.clone();
         let mut stop_rx = self.shutdown_tx.subscribe();
         let inflight = self.screen_off_inflight.clone();
         tokio::spawn(async move {
-            if !*ready_rx.borrow() {
-                let wait_ready = async {
-                    loop {
-                        if ready_rx.changed().await.is_err() {
-                            return false;
-                        }
-                        if *ready_rx.borrow() {
-                            return true;
-                        }
-                    }
-                };
-                let ok = tokio::select! {
-                    _ = stop_rx.changed() => false,
-                    res = tokio::time::timeout(std::time::Duration::from_secs(10), wait_ready) => {
-                        res.unwrap_or(false)
-                    }
-                };
-                if !ok {
-                    inflight.store(false, Ordering::SeqCst);
-                    return;
-                }
-            }
-
-            if delay_ms > 0 {
-                tokio::select! {
-                    _ = stop_rx.changed() => {
-                        inflight.store(false, Ordering::SeqCst);
-                        return;
-                    }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
-                }
-            }
-
-            if cast_webrtc::is_phone_screen_off_or_locked() {
-                info!("  CastScreenOff skipped: phone is currently locked/off");
-                inflight.store(false, Ordering::SeqCst);
-                return;
-            }
-
-            info!("  <- CastScreenOff: TX ReverseControl KEYCODE_POWER (26) for non-locking physical screen off (cid=0)");
             let _ = ctrl_tx.send(cast_webrtc::encode_key_event(0, 26, 0, 0));
             tokio::select! {
                 _ = stop_rx.changed() => {
@@ -660,7 +520,7 @@ impl OdmfSignalingServer {
             }
             let _ = ctrl_tx.send(cast_webrtc::encode_key_event(1, 26, 0, 0));
 
-            // 2s cooldown so duplicate unlock notifications (SyncLockStatus + DataSync 15001) cannot toggle it back on.
+            // Debounce rapid clicks so the power key cannot immediately toggle back on.
             tokio::select! {
                 _ = stop_rx.changed() => {}
                 _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}

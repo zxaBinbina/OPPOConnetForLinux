@@ -17,6 +17,7 @@ mod seamless;
 mod ble_adv;
 mod cast;
 mod cast_apps;
+mod cast_unlock;
 mod cast_webrtc;
 mod expand_cast;
 mod remote_media;
@@ -834,7 +835,7 @@ async fn serve_datatrans(
             let mut usb_casts: std::collections::HashMap<u32, usb_cast::UsbCastSession> =
                 std::collections::HashMap::new();
             let mut expand_session: Option<expand_cast::ExpandCastSession> = None;
-            let mut pending_unlock_screen_off = false;
+            let mut phone_display = cast_unlock::DisplayState::default();
             let mut clip_watcher_started = false;
             let mut reassembler = oaf::TlReassembler::default();
             let mut rx_buf = Vec::with_capacity(65536);
@@ -961,9 +962,6 @@ async fn serve_datatrans(
                                         info!("No active cast session (cid={stop_cid:?}).");
                                     } else {
                                         let remaining_casts = cast_servers.len();
-                                if !cast_servers.contains_key(&0) {
-                                    pending_unlock_screen_off = false;
-                                }
                                         for srv in to_stop {
                                             let cid = srv.client_id;
                                             srv.stop();
@@ -1068,17 +1066,6 @@ async fn serve_datatrans(
                                                     let frame = oaf::frame_tl_data(oaf::session_id::DATABUS_8, &enc);
                                                     let _ = stream.write_all(&frame).await;
                                                     info!("  <- TX Oplus_Cast `{lbl}` (cid={client_id}, port={}, {}B)", srv.port, frame.len());
-                                                }
-                                            }
-                                            if client_id_u32 == 0 {
-                                                let started_locked = cast_webrtc::is_phone_screen_off_or_locked();
-                                                if started_locked {
-                                                    pending_unlock_screen_off = true;
-                                                    srv.trigger_unlock_prompt();
-                                                    info!("  Cast cid=0 started while phone is locked/off — armed auto-keypad swipe & post-unlock CastScreenOff");
-                                                } else {
-                                                    pending_unlock_screen_off = false;
-                                                    info!("  Cast cid=0 started while phone is unlocked — leaving unlocked (ColorOS CastManagerService handles non-locking screen-off)");
                                                 }
                                             }
                                             cast_servers.insert(client_id_u32, srv);
@@ -1398,10 +1385,10 @@ async fn serve_datatrans(
                                 if let Some(srv) = cast_servers.get(&0) {
                                     if !srv.is_video_ready() {
                                         warn!("  screen_off refused: main cast (cid=0) WebRTC session not ready yet");
-                                    } else if cast_webrtc::is_phone_screen_off_or_locked() {
-                                        warn!("  screen_off refused: phone is currently locked/off");
+                                    } else if !phone_display.can_turn_off() {
+                                        warn!("  screen_off refused: phone not known to be on and unlocked");
                                     } else {
-                                        srv.schedule_cast_screen_off(0);
+                                        srv.turn_off_display();
                                     }
                                 } else {
                                     warn!("  screen_off refused: requires active main screen mirror cast (cid=0) so ColorOS CastManagerService intercepts power without locking");
@@ -1731,6 +1718,28 @@ async fn serve_datatrans(
                                     warn!("OShare not ready yet (wait for '*** OSHARE READY! ***')");
                                 }
                             }
+                            "cast_lock" => {
+                                let id = &oshare_router.peer_device_id;
+                                let Some(mode) = cast_unlock::Mode::request(arg, peers.selected(id)) else { continue; };
+                                let Some(pref) = cast_unlock::Preference::verified(id, oob_account_binding.as_ref()) else {
+                                    peers.cast_unlock(id, None);
+                                    continue;
+                                };
+                                if let (Some(cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
+                                    if pref.save(mode).is_err() {
+                                        warn!("Unable to save the phone trust preference");
+                                        continue;
+                                    }
+                                    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64).unwrap_or(1);
+                                    let msg = databus::DataBusMsg::build_cast_lockscreen_mode(
+                                        paths::device_id_bytes(), peer_id, mode, now_ms);
+                                    let Ok(enc) = cipher.encrypt_frame(&msg.encode()) else { return; };
+                                    let frame = oaf::frame_tl_data(oaf::session_id::DATABUS_8, &enc);
+                                    if stream.write_all(&frame).await.is_err() { return; }
+                                    peers.cast_unlock(id, Some(mode));
+                                }
+                            }
                             "push_ability" => {
                                 if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
                                     let now_ms = std::time::SystemTime::now()
@@ -1740,6 +1749,7 @@ async fn serve_datatrans(
                                     let msg = databus::DataBusMsg::build_pc_ability(
                                         paths::device_id_bytes(),
                                         peer_id,
+                                        cast_unlock::current(peer_id, &oshare_router.peer_device_id, oob_account_binding.as_ref()),
                                         now_ms,
                                     );
                                     if let Ok(enc) = cipher.encrypt_frame(&msg.encode()) {
@@ -1914,6 +1924,8 @@ async fn serve_datatrans(
                                             connection = peers.register(id, peer.ip(), usb.is_some());
                                             drop(store);
                                             if connection.is_none() { return; }
+                                            let pref = cast_unlock::Preference::verified(id, oob_account_binding.as_ref());
+                                            peers.cast_unlock(id, pref.map(|p| p.mode()));
                                             oshare_router.usb = usb;
                                             oshare_router.peer_address = Some(peer.ip());
                                             if let Err(error) = policy.note_success(&oshare_router.peer_device_id, false) {
@@ -2210,30 +2222,7 @@ async fn serve_datatrans(
                                                                                             if let Ok(ds_val) = serde_json::from_str::<serde_json::Value>(ds_str) {
                                                                                                 let screen_on = ds_val.get("device_screen_status").and_then(|x| x.as_bool());
                                                                                                 let locked = ds_val.get("device_screen_locked_status").and_then(|x| x.as_bool());
-                                                                                                if screen_on.is_some() || locked.is_some() {
-                                                                                                    let st = if screen_on == Some(false) {
-                                                                                                        "off"
-                                                                                                    } else if locked == Some(true) {
-                                                                                                        "locked"
-                                                                                                    } else {
-                                                                                                        "unlocked"
-                                                                                                    };
-                                                                                                    cast_webrtc::set_phone_lock_state(st);
-                                                                                                    info!("  Phone screen/lock state (DataSync 15001) -> {st}");
-                                                                                                    if let Some(srv) = cast_servers.get(&0) {
-                                                                                                        if locked == Some(true) {
-                                                                                                            pending_unlock_screen_off = true;
-                                                                                                            srv.trigger_unlock_prompt();
-                                                                                                        } else if st == "unlocked" {
-                                                                                                            srv.reset_unlock_prompt();
-                                                                                                            if pending_unlock_screen_off {
-                                                                                                                pending_unlock_screen_off = false;
-                                                                                                                info!("  Phone unlocked during cast (DataSync 15001) — scheduling ColorOS CastScreenOff");
-                                                                                                                srv.schedule_cast_screen_off(1200);
-                                                                                                            }
-                                                                                                        }
-                                                                                                    }
-                                                                                                }
+                                                                                                phone_display.update(screen_on, locked);
                                                                                                 if let Some(bat) = ds_val.get("batteryInfo") {
                                                                                                     let level = bat.get("batteryLevel").and_then(|x| x.as_i64()).unwrap_or(0);
                                                                                                     let charging = bat.get("batteryCharging").and_then(|x| x.as_i64()).unwrap_or(0);
@@ -2374,6 +2363,7 @@ async fn serve_datatrans(
                                                                                         databus::DataBusMsg::build_pc_ability(
                                                                                             pc_id,
                                                                                             msg.local_src,
+                                                                                            cast_unlock::current(msg.local_src, &oshare_router.peer_device_id, oob_account_binding.as_ref()),
                                                                                             now_ms + 1,
                                                                                         ),
                                                                                     ),
@@ -2579,7 +2569,6 @@ async fn serve_datatrans(
                                                                             {
                                                                                 for cid in cast_apps::stopped(&payload_str, cast_servers.values().map(|s| &s.launch)) {
                                                                                     if let Some(srv) = cast_servers.remove(&cid) {
-                                                                                        if cid == 0 { pending_unlock_screen_off = false; }
                                                                                         srv.stop();
                                                                                     }
                                                                                 }
@@ -2591,41 +2580,7 @@ async fn serve_datatrans(
                                                                                         if let Ok(p) = serde_json::from_str::<serde_json::Value>(p_str) {
                                                                                             if let Some(val_str) = p.get("value").and_then(|x| x.as_str()) {
                                                                                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(val_str) {
-                                                                                                    if let Some(lc) = val.get("Lock_Cover").and_then(|x| x.as_str()) {
-                                                                                                        let st = if lc == "1" { "lock_cover" } else { "unlocked" };
-                                                                                                        cast_webrtc::set_phone_lock_state(st);
-                                                                                                        info!("  Phone SyncLockStatus -> {st} (Lock_Cover={lc})");
-                                                                                                        if let Some(srv) = cast_servers.get(&0) {
-                                                                                                            if lc == "1" {
-                                                                                                                pending_unlock_screen_off = true;
-                                                                                                                srv.trigger_unlock_prompt();
-                                                                                                            } else {
-                                                                                                                srv.reset_unlock_prompt();
-                                                                                                                if pending_unlock_screen_off {
-                                                                                                                    pending_unlock_screen_off = false;
-                                                                                                                    info!("  Phone unlocked during cast (SyncLockStatus Lock_Cover=0) — scheduling ColorOS CastScreenOff");
-                                                                                                                    srv.schedule_cast_screen_off(1200);
-                                                                                                                }
-                                                                                                            }
-                                                                                                        }
-                                                                                                    } else if let Some(ls) = val.get("Lock_Status").and_then(|x| x.as_str()) {
-                                                                                                        let st = if ls == "1" { "locked" } else { "unlocked" };
-                                                                                                        cast_webrtc::set_phone_lock_state(st);
-                                                                                                        info!("  Phone SyncLockStatus -> {st} (Lock_Status={ls})");
-                                                                                                        if let Some(srv) = cast_servers.get(&0) {
-                                                                                                            if ls == "1" {
-                                                                                                                pending_unlock_screen_off = true;
-                                                                                                                srv.trigger_unlock_prompt();
-                                                                                                            } else {
-                                                                                                                srv.reset_unlock_prompt();
-                                                                                                                if pending_unlock_screen_off {
-                                                                                                                    pending_unlock_screen_off = false;
-                                                                                                                    info!("  Phone unlocked during cast (SyncLockStatus Lock_Status=0) — scheduling ColorOS CastScreenOff");
-                                                                                                                    srv.schedule_cast_screen_off(1200);
-                                                                                                                }
-                                                                                                            }
-                                                                                                        }
-                                                                                                    }
+                                                                                                    phone_display.sync_lock(&val);
                                                                                                 }
                                                                                             }
                                                                                         }
@@ -3759,7 +3714,8 @@ async fn main() -> anyhow::Result<()> {
                         connection_status("forget_busy", &[]);
                         continue;
                     }
-                    if policy_c.manual_disconnect(&id, true).is_err() || store.forget(&id).is_err() {
+                    if policy_c.manual_disconnect(&id, true).is_err() || cast_unlock::forget(&id).is_err()
+                        || store.forget(&id).is_err() {
                         connection_status("forget_failed", &[]);
                         continue;
                     }
