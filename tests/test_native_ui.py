@@ -316,6 +316,45 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("sync-notifications")
             self.assertEqual(self.win.property("section"), "notifications")
 
+        def test_handoff_replacement_aborts_pending_confirmation(self):
+            import time
+            self.win.resize(880, 620)
+            self.enterContext(patch.object(NativePaths, "backend_available", return_value=True))
+            state = dict(connected=True, device_id="021122334455", multi_device=True, selection=4, handoff_api=1,
+                         devices=[dict(device_id="021122334455", device_name="演示手机")])
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            web = dict(title="https://example.org", package="org.example.mobile", kind="web", id="a"*32,
+                       selection=4, until=int(time.time()) + 80)
+            wifi = web | dict(title="手机网络", package="", kind="wifi", id="b"*32)
+            app = web | dict(title="演示阅读", kind="app", id="c"*32)
+            def publish(items):
+                (self.paths.runtime / "oplus-connectd-handoff.json").write_text(json.dumps(items))
+                self.ctrl.poll()
+                QTest.qWait(100)
+            publish([web, wifi, app])
+            self.click("card-sync", wait=200)
+            self.click("sync-handoff", wait=200)
+            self.assertFalse(self.ctrl.handoff.items)
+            self.click("enableHandoff", wait=180)
+            self.assertTrue(self.ctrl.appRelay)
+            self.screenshot("handoff")
+            self.click("inspect-web", wait=200)
+            self.assertEqual(self.item("handoffSite").property("text"), web["title"])
+            self.command.reset_mock()
+            publish([wifi, app])
+            self.assertFalse(any(i.objectName() == "handoffConfirm" for i in self.items(self.win.contentItem())))
+            self.command.assert_not_called()
+            self.click("inspect-wifi", wait=200)
+            self.screenshot("handoff-review")
+            self.assertEqual(self.item("handoffSite").property("text"), wifi["title"])
+            self.click("handoffConfirm")
+            self.command.assert_called_once_with(f"handoff {wifi['id']} join")
+            self.click("inspect-app", wait=180)
+            self.assertEqual(self.item("castSearch").property("text"), app["package"])
+            publish([])
+            self.assertFalse(any(i.objectName() == "castSearch" for i in self.items(self.win.contentItem())))
+            self.command.assert_called_once_with(f"handoff {wifi['id']} join")
+
         def test_new_file_quick_update_and_verified_download_follow_the_active_event(self):
             import time
             self.win.resize(880, 620)

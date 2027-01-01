@@ -212,7 +212,7 @@ class NativePaths:
             return False
 
     def save_preferences(self, *, clipboard: bool, notifications: bool, hide_details: bool = False,
-                         rich_clipboard: bool | None = None,
+                         rich_clipboard: bool | None = None, app_relay: bool | None = None,
                          auto_connect: bool | None = None, file_reminders: bool | None = None) -> None:
         path = self.config / "config.json"
         try:
@@ -230,6 +230,8 @@ class NativePaths:
             devices["linux"] = {}
         devices["linux"].update(peerClipboardOn=clipboard, peerNoticeOn=notifications,
                                 isHideNotifications=hide_details)
+        if app_relay is not None:
+            data["AppRelay"] = app_relay
         if rich_clipboard is not None:
             devices["linux"]["richClipboard"] = rich_clipboard
         save_private_json(path, data)

@@ -130,6 +130,45 @@ class StartupReconnectTests(unittest.TestCase):
         c.incomingFiles.sync()
         self.assertFalse(c.incomingFiles.items)
 
+    def test_handoff_consent_cannot_be_replayed_or_retargeted(self):
+        import time
+        from phone_handoff import rows, SNAPSHOT
+        c = self.controller
+        c.data.update(connected=True, multiDevice=True)
+        c._active_device, c._selection = "aa", 6
+        state = dict(connected=True, device_id="AA", multi_device=True, selection=6, handoff_api=1)
+        session = self.paths.runtime / "oplus-connectd-state.json"
+        session.write_text(json.dumps(state))
+        web = dict(kind="web", package="org.example.browser", title="https://example.org", until=int(time.time()) + 80,
+                   selection=6, id="a"*32)
+        snap = self.paths.runtime / SNAPSHOT
+        snap.write_text(json.dumps([web]))
+        c.handoff.sync(state)
+        self.assertFalse(c.handoff.items)
+        c.setAppRelay(True)
+        self.assertEqual(c.handoff.items, [{k: v for k, v in web.items() if k != "selection"}])
+        self.assertTrue(json.loads((self.paths.config / "config.json").read_text())["AppRelay"])
+        for bad in [dict(title="https://user@example.org"), dict(until=1), dict(title="https://abc.def/path?token="),
+                    dict(kind="wifi"), dict(id="x"), dict(kind="sms"), dict(package="bad\nname")]:
+            self.assertFalse(rows([web | bad], 6))
+        self.assertFalse(c.handoff.act(web["id"], "join"))
+        snap.write_text(json.dumps([web | dict(title="https://new.example.org")]))
+        self.assertFalse(c.handoff.act(web["id"], "open"))
+        session.write_text(json.dumps(state | dict(selection=7)))
+        self.assertFalse(c.handoff.act(web["id"], "open"))
+        session.write_text(json.dumps(state))
+        c.handoff.sync(state)
+        self.assertTrue(c.handoff.act(web["id"], "open"))
+        c.handoff.sync(state)
+        self.assertFalse(c.handoff.items)
+        self.assertFalse(c.handoff.act(web["id"], "open"))
+        with self.listener.accept()[0] as sock:
+            self.assertEqual(sock.recv(4096).decode().strip(), f"peer aa handoff {web['id']} open")
+        with self.assertRaises(TimeoutError):
+            self.listener.accept()
+        c.setAppRelay(False)
+        self.assertFalse(c.handoff.items)
+
     def test_notification_commands_require_an_exact_active_row_and_target(self):
         c = self.controller
         c.data.update(connected=True, multiDevice=True)

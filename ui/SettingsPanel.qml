@@ -299,6 +299,15 @@ OPanel {
                     }
                 }
                 Setting {
+                    label: "应用与网络接力"
+                    info: "接收当前设备发来的投屏、网页或热点建议。每次操作都需要确认。"
+                    OSwitch {
+                        objectName: "appRelaySwitch"; checked: backend.appRelay
+                        Accessible.name: "应用与网络接力"
+                        onToggled: backend.setAppRelay(checked)
+                    }
+                }
+                Setting {
                     label: "拖拽至悬浮窗发送文件"
                     info: "当前设备可收发文件时显示，拖动悬浮窗可调整位置"
                     OSwitch {

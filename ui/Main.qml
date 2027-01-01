@@ -105,6 +105,7 @@ ApplicationWindow {
                 window.section = "devices"
                 connectPanel.open()
             } else if (route === "newFiles") newFiles.open()
+            else if (route === "handoff") relayPanel.open()
             else if (route) window.setSection(route)
         }
     }
@@ -338,8 +339,10 @@ ApplicationWindow {
         id: syncDialog
         onSettings: { close(); window.openSettings("connect") }
         onShowNewFiles: { close(); newFiles.open() }
+        onShowHandoff: { close(); relayPanel.open() }
         onNavigate: value => { close(); window.setSection(value) }
     }
+    HandoffPanel { id: relayPanel }
     NewFilesPanel { id: newFiles; onSettings: window.openSettings("connect") }
     Popup {
         id: accountPanel

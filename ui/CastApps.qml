@@ -9,11 +9,17 @@ OPanel {
     width: 648
     height: 512
     readonly property var service: backend.cast
+    property string suggestedApp: ""
     onAboutToShow: {
-        filter.clear()
+        filter.text = suggestedApp
         service.refresh()
     }
     onOpened: filter.forceActiveFocus()
+    Connections {
+        target: backend
+        function onDeviceSwitched() { panel.close() }
+        function onConnectionChanged() { if (!backend.connected) panel.close() }
+    }
     ColumnLayout {
         anchors.fill: parent
         anchors.leftMargin: 24; anchors.rightMargin: 24; anchors.bottomMargin: 20
@@ -27,6 +33,7 @@ OPanel {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 36
                 leftPadding: 12
+                readOnly: !!panel.suggestedApp
                 placeholderText: "搜索应用名称或包名"
                 background: Rectangle { radius: 10; color: Theme.panel; border.color: filter.activeFocus ? Theme.blue : Theme.line }
             }
@@ -38,7 +45,9 @@ OPanel {
         }
         OText {
             Layout.fillWidth: true
-            text: panel.service.hint || "由手机提供应用列表，最近使用的应用排在前面"
+            text: panel.suggestedApp && !panel.service.busy && !list.count
+                ? panel.service.hint || "当前手机未提供此应用的投屏入口"
+                : panel.service.hint || "由手机提供应用列表，最近使用的应用排在前面"
             color: Theme.muted; font.pixelSize: 13
         }
         ListView {
@@ -47,7 +56,8 @@ OPanel {
             clip: true
             ScrollBar.vertical: ScrollBar {}
             readonly property string query: filter.text.trim().toLowerCase()
-            model: panel.service.apps.filter(app => (app.name + " " + app.package).toLowerCase().includes(query))
+            model: panel.service.apps.filter(app => panel.suggestedApp
+                ? app.package === panel.suggestedApp : (app.name + " " + app.package).toLowerCase().includes(query))
             delegate: Rectangle {
                 id: row
                 required property var modelData

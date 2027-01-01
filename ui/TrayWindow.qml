@@ -151,6 +151,12 @@ Window {
                     }
                 }
             }
+            OButton {
+                objectName: "miniHandoff"; visible: backend.handoff.items.length > 0
+                Layout.fillWidth: true; implicitHeight: 32; textColor: Theme.blue
+                text: "应用与网络接力  ·  " + backend.handoff.items.length + " 条待处理"
+                onClicked: mini.openMain("handoff")
+            }
             RowLayout {
                 Layout.fillWidth: true
                 OText { text: "最近文件"; Layout.fillWidth: true; font.weight: Font.Medium }

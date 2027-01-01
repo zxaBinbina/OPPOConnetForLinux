@@ -7,9 +7,10 @@ OPanel {
     objectName: "syncPanel"
     title: "内容同步"
     width: 452
-    height: 352
+    height: 426
     signal settings()
     signal showNewFiles()
+    signal showHandoff()
     signal navigate(string value)
     Column {
         x: 16; width: parent.width - 32
@@ -17,7 +18,8 @@ OPanel {
             model: [
                 {label: "通知同步", info: "实时接收来自手机的通知", icon: "notifi_sync", route: "notifications"},
                 {label: "新增文件提醒", info: "手机新增文件时，电脑将收到提醒", icon: "file_sync", route: "new"},
-                {label: "剪贴板同步", info: "剪贴板复制的文字将在电脑和手机间自动同步", icon: "clipboard_sync", route: "clipboard"}
+                {label: "剪贴板同步", info: "剪贴板复制的文字将在电脑和手机间自动同步", icon: "clipboard_sync", route: "clipboard"},
+                {label: "应用与网络接力", info: "查看手机发来的应用、网页和热点", icon: "app_relay", route: "handoff"}
             ]
             delegate: OButton {
                 id: row
@@ -26,7 +28,7 @@ OPanel {
                 width: parent.width; height: 74
                 quiet: true
                 text: modelData.label
-                hint: modelData.route === "new" ? "查看新增文件提醒" : modelData.route === "clipboard" ? "打开剪贴板" : "查看手机通知"
+                hint: modelData.route === "handoff" ? "查看接力请求" : modelData.route === "new" ? "查看新增文件提醒" : modelData.route === "clipboard" ? "打开剪贴板" : "查看手机通知"
                 contentItem: RowLayout {
                     opacity: row.enabled ? 1 : 0.4
                     spacing: 12
@@ -38,7 +40,9 @@ OPanel {
                         OText { text: row.modelData.info; color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.Wrap }
                     }
                     OText {
-                        text: row.modelData.route === "new" && backend.incomingFiles.items.length
+                        text: row.modelData.route === "handoff" ? (backend.handoff.items.length
+                               ? backend.handoff.items.length + " 条待处理" : backend.appRelay ? "已开启" : "电脑端未开启")
+                               : row.modelData.route === "new" && backend.incomingFiles.items.length
                                ? backend.incomingFiles.items.length + " 条提醒"
                                : (row.modelData.route === "new" ? backend.fileReminders :
                                row.modelData.route === "clipboard" ? backend.clipboardOn : backend.notificationsOn)
@@ -48,7 +52,8 @@ OPanel {
                     Image { source: Qt.resolvedUrl(officialAssets + Theme.icon("arrow-right")); Layout.preferredWidth: 14; Layout.preferredHeight: 14; Layout.rightMargin: 8 }
                 }
                 onClicked: {
-                    if (modelData.route !== "new") panel.navigate(modelData.route)
+                    if (modelData.route === "handoff") panel.showHandoff()
+                    else if (modelData.route !== "new") panel.navigate(modelData.route)
                     else if (backend.incomingFiles.items.length) panel.showNewFiles()
                     else panel.settings()
                 }
