@@ -16,6 +16,7 @@ import unicodedata
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from native_backend import PROJECT_ROOT
+from cast_preferences import CastPreferences
 from phone_thumbnails import safe_image
 
 CATALOG_LIMIT = 16 * 1024 * 1024
@@ -96,6 +97,7 @@ class CastController(QObject):
     def __init__(self, owner):
         super().__init__(owner)
         self.ui = owner
+        self._options = CastPreferences(owner)
         self._owner = self._endpoint = self._job = None
         self._catalog = None
         self._recent = []
@@ -106,6 +108,7 @@ class CastController(QObject):
         self._received.connect(self._finish)
 
     apps = Property("QVariantList", lambda self: self._rows, notify=changed)
+    options = Property(QObject, lambda self: self._options, constant=True)
     hint = Property(str, lambda self: self._hint, notify=changed)
     busy = Property(bool, lambda self: self._job is not None, notify=changed)
     pending = Property(bool, lambda self: bool(self._waiting), notify=changed)
@@ -239,6 +242,11 @@ class CastController(QObject):
         current = next((w for w in self._windows if w["instance"] == token), None)
         if current and self._current():
             self._open(current)
+
+    @Slot()
+    def showFirst(self):
+        if self._windows:
+            self.show(self._windows[0]["instance"])
 
     @Slot(str)
     def stop(self, token):

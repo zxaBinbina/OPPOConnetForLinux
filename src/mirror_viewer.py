@@ -7,18 +7,14 @@ import argparse
 import fcntl
 import json
 import signal
-import socket
+import os
+import tempfile
 import sys
 import threading
 import time
 
-import gi
-gi.require_version("Gst", "1.0")
-gi.require_version("GstVideo", "1.0")
-from gi.repository import Gst, GstVideo
-
-from PySide6.QtCore import Qt, QTimer, Signal, QRectF
-from PySide6.QtGui import QIcon, QImage, QPainter
+from PySide6.QtCore import Qt, QTimer, Signal, QRectF, QBuffer, QIODevice
+from PySide6.QtGui import QIcon, QImage, QPainter, QKeySequence, QShortcut, QTransform
 from PySide6.QtNetwork import QLocalServer
 from PySide6.QtWidgets import (
     QApplication,
@@ -34,6 +30,8 @@ from PySide6.QtWidgets import (
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_backend import NativePaths, PROJECT_ROOT, send_control
 from cast_controller import INSTANCE, viewer_socket
+from cast_decoder import Gst, H264SocketDecoder, HARDWARE
+from cast_preferences import load_preferences, CONFIG
 
 KEY_MAP = {
     Qt.Key.Key_Return: 66,
@@ -123,7 +121,7 @@ class MirrorCanvas(QWidget):
     def _present_latest(self):
         with self._frame_lock:
             pending, self._pending_frame = self._pending_frame, None
-        if pending is not None:
+        if pending is not None and not self.covered:
             img, received = pending
             self.latest_frame_age_ms = (time.monotonic() - received) * 1000
             self._on_frame(img)
@@ -131,12 +129,15 @@ class MirrorCanvas(QWidget):
 
     def _read_rotation(self):
         try:
-            covered = (self.paths.runtime / f"privacy-{self.cid}.flag").read_text() == "1"
-        except OSError:
+            covered = (self.paths.runtime / f"privacy-{self.cid}.flag").read_bytes().strip() != b"0"
+        except FileNotFoundError:
             covered = False
+        except OSError:
+            covered = True
         if covered != self.covered:
             self.covered = covered
             self.dragging = False
+            self._last_touch = None
             self.image = None
             with self._frame_lock:
                 self._pending_frame = None
@@ -275,109 +276,27 @@ class MirrorCanvas(QWidget):
         super().keyPressEvent(event)
 
 
-class H264SocketDecoder:
-    """Connects to oplus-connectd's Unix H.264 Annex-B socket and decodes frames via GStreamer."""
-
-    def __init__(self, sock_path: Path, on_frame, on_status):
-        self.sock_path = sock_path
-        self.on_frame = on_frame
-        self.on_status = on_status
-        self.stop_event = threading.Event()
-        self.pipeline = None
-        self.thread: threading.Thread | None = None
-        self.decoded_frames = 0
-        self.recoveries = 0
-        self.queue_bytes = 0
-        self.queue_ms = 0.0
-
-    def start(self):
-        Gst.init(None)
-        self.thread = threading.Thread(target=self._run, name="oplus-mirror-rx", daemon=True)
-        self.thread.start()
-
-    def stop(self):
-        self.stop_event.set()
-        if self.pipeline is not None:
-            self.pipeline.set_state(Gst.State.NULL)
-
-    def _build_pipeline(self):
-        desc = (
-            "appsrc name=src is-live=true format=time do-timestamp=true block=false ! "
-            "h264parse ! avdec_h264 max-threads=4 thread-type=slice ! "
-            "queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
-            "videoconvert ! video/x-raw,format=BGRx ! "
-            "appsink name=sink emit-signals=true sync=false drop=true max-buffers=1"
-        )
-        pipeline = Gst.parse_launch(desc)
-        appsrc = pipeline.get_by_name("src")
-        appsink = pipeline.get_by_name("sink")
-
-        def on_new_sample(sink):
-            sample = sink.emit("pull-sample")
-            if sample is None:
-                return Gst.FlowReturn.OK
-            caps = sample.get_caps()
-            video_info = GstVideo.VideoInfo.new_from_caps(caps)
-            w, h = video_info.width, video_info.height
-            buf = sample.get_buffer()
-            ok, map_info = buf.map(Gst.MapFlags.READ)
-            if ok:
-                try:
-                    img = QImage(map_info.data, w, h, video_info.stride[0], QImage.Format.Format_RGB32).copy()
-                    self.decoded_frames += 1
-                    self.on_frame(img)
-                finally:
-                    buf.unmap(map_info)
-            return Gst.FlowReturn.OK
-
-        appsink.connect("new-sample", on_new_sample)
-        pipeline.set_state(Gst.State.PLAYING)
-        return pipeline, appsrc
-
-    def _run(self):
-        while not self.stop_event.is_set():
-            if not self.sock_path.exists():
-                self.on_status("正在等待手机投屏视频通道建立...")
-                time.sleep(0.4)
-                continue
+def save_frame(paths, image, rotation):
+    """Publish a complete, private PNG without replacing an existing screenshot."""
+    out = QBuffer()
+    out.open(QIODevice.OpenModeFlag.WriteOnly)
+    rotated = image.transformed(QTransform().rotate(90 * rotation))
+    if not rotated.save(out, "PNG"):
+        raise OSError("无法编码截屏")
+    folder = paths.current_downloads()
+    folder.mkdir(mode=0o700, exist_ok=True, parents=True)
+    stem = time.strftime("手机截屏-%Y%m%d-%H%M%S")
+    with tempfile.NamedTemporaryFile(dir=folder, prefix=".oppo-shot-") as temp:
+        temp.write(out.data())
+        temp.flush()
+        for i in range(1000):
+            path = folder / (stem + (f"-{i}" if i else "") + ".png")
             try:
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                sock.settimeout(1.0)
-                sock.connect(str(self.sock_path))
-            except OSError:
-                time.sleep(0.4)
+                os.link(temp.name, path)
+            except FileExistsError:
                 continue
-
-            self.on_status("已连接视频流，正在解码画面...")
-            pipeline, appsrc = self._build_pipeline()
-            self.pipeline = pipeline
-            try:
-                while not self.stop_event.is_set():
-                    try:
-                        chunk = sock.recv(65536)
-                    except socket.timeout:
-                        continue
-                    if not chunk:
-                        break
-                    gst_buf = Gst.Buffer.new_wrapped(chunk)
-                    appsrc.emit("push-buffer", gst_buf)
-                    self.queue_bytes = appsrc.get_property("current-level-bytes")
-                    self.queue_ms = appsrc.get_property("current-level-time") / Gst.MSECOND
-                    if self.queue_ms > 750 or self.queue_bytes > 4 * 1024 * 1024:
-                        # Reconnect at a fresh keyframe instead of playing an
-                        # ever-growing backlog or dropping arbitrary H.264 bytes.
-                        self.recoveries += 1
-                        self.on_status("正在恢复实时画面...")
-                        break
-            except OSError:
-                pass
-            finally:
-                sock.close()
-                pipeline.set_state(Gst.State.NULL)
-                self.pipeline = None
-            if not self.stop_event.is_set():
-                self.on_status("视频流已断开，正在重新等待...")
-                time.sleep(0.5)
+            return path
+    raise OSError("同名文件过多")
 
 
 class MirrorWindow(QMainWindow):
@@ -409,12 +328,8 @@ class MirrorWindow(QMainWindow):
             ("返回", f"key 4 0 tap {cid}"),
             ("主页", f"key 3 0 tap {cid}"),
             ("多任务", f"key 187 0 tap {cid}"),
-            ("亮屏", f"wake {cid}"),
-            ("熄屏投屏", "screen_off"),
             ("结束投屏", f"cast stop {cid}"),
         ]:
-            if cid and cmd == "screen_off":
-                continue
             btn = QPushButton(label, bar)
             btn.setStyleSheet(
                 "QPushButton { background: #f2f3f5; color: #222; border: none; border-radius: 6px; padding: 5px 10px; font-size: 12px; }"
@@ -422,11 +337,19 @@ class MirrorWindow(QMainWindow):
             )
             btn.clicked.connect(lambda _=False, c=cmd: self._send_cmd(c))
             row.addWidget(btn)
-        rotate_button = QPushButton("旋转", bar)
+        rotate_button = QPushButton("更多", bar)
         rotate_menu = QMenu(rotate_button)
         rotate_menu.addAction("顺时针旋转 90°", lambda: self.canvas.rotate_picture(1))
         rotate_menu.addAction("逆时针旋转 90°", lambda: self.canvas.rotate_picture(-1))
         rotate_menu.addAction("恢复自动旋转", self.canvas.reset_rotation)
+        rotate_menu.addSeparator()
+        rotate_menu.addAction("放大窗口", lambda: self._zoom(1.15))
+        rotate_menu.addAction("缩小窗口", lambda: self._zoom(1 / 1.15))
+        rotate_menu.addAction("保存截屏到接收目录", self._screenshot)
+        rotate_menu.addSeparator()
+        rotate_menu.addAction("亮屏", lambda: self._send_cmd(f"wake {cid}"))
+        if not cid:
+            rotate_menu.addAction("熄屏投屏", lambda: self._send_cmd("screen_off"))
         rotate_button.setMenu(rotate_menu)
         row.addWidget(rotate_button)
 
@@ -437,13 +360,25 @@ class MirrorWindow(QMainWindow):
         top = QWidget(self)
         top_row = QHBoxLayout(top)
         top_row.setContentsMargins(12, 6, 12, 6)
-        top_row.addWidget(self.status_label)
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
+        top_row.addWidget(self.status_label, 1)
+        self.stats = QLabel(top)
+        self.stats.setStyleSheet("color: #888; font-size: 12px;")
+        top_row.addWidget(self.stats)
         layout.addWidget(top)
         layout.addWidget(self.canvas, 1)
         layout.addWidget(bar)
         self.setCentralWidget(container)
 
         sock_name = "oplus-connectd-video.sock" if cid == 0 else f"oplus-connectd-video-{cid}.sock"
+        self._config_stamp = None
+        self._shortcuts = {}
+        self._stats_time = time.monotonic()
+        self._presented = 0
+        self._stats_timer = QTimer(self)
+        self._stats_timer.timeout.connect(self._tick)
+        self._stats_timer.start(1000)
         self.decoder = H264SocketDecoder(
             paths.runtime / sock_name,
             self.canvas.submit_frame,
@@ -453,7 +388,72 @@ class MirrorWindow(QMainWindow):
             self._watch = QTimer(self)
             self._watch.timeout.connect(self._check_owner)
             self._watch.start(350)
+        self._load_options()
+        self.canvas._read_rotation()
         self.decoder.start()
+
+    def _load_options(self):
+        try:
+            info = (self.paths.config / CONFIG).stat()
+            stamp = (info.st_ino, info.st_mtime_ns)
+        except OSError:
+            stamp = ()
+        if stamp == self._config_stamp:
+            return
+        self._config_stamp = stamp
+        prefs = load_preferences(self.paths)
+        self.decoder.set_hardware(prefs["hardware"])
+        actions = {
+            "toggle": self.showMinimized,
+            "zoomIn": lambda: self._zoom(1.15),
+            "zoomOut": lambda: self._zoom(1 / 1.15),
+            "screenshot": self._screenshot,
+            "home": lambda: self._send_cmd(f"key 3 0 tap {self.cid}"),
+        }
+        for name, key in prefs["keys"].items():
+            if name not in self._shortcuts:
+                shortcut = self._shortcuts[name] = QShortcut(self)
+                shortcut.setAutoRepeat(name in ("zoomIn", "zoomOut"))
+                shortcut.activated.connect(actions[name])
+            self._shortcuts[name].setKey(QKeySequence.fromString(key))
+
+    def _tick(self):
+        self._load_options()
+        now, shown = time.monotonic(), self.canvas.presented_frames
+        fps = round((shown - self._presented) / max(.01, now - self._stats_time))
+        self._stats_time, self._presented = now, shown
+        if self.canvas.covered or not self.decoder.decoder_name:
+            self.stats.clear()
+            return
+        label = "硬解" if self.decoder.decoder_name in HARDWARE else "软解"
+        self.stats.setText(f"{label} · {fps} fps")
+        self.stats.setToolTip(self.decoder.decoder_name + " · 实际显示帧率")
+        if fps and self.status_label.text().startswith("已连接视频流"):
+            self.status_label.setText("正在投屏")
+
+    def _zoom(self, scale):
+        if self.isFullScreen() or self.isMaximized():
+            if scale > 1:
+                return
+            self.showNormal()
+        available = self.screen().availableGeometry()
+        ratio = min(scale, available.width() / self.width(), available.height() / self.height())
+        self.resize(round(self.width() * ratio), round(self.height() * ratio))
+
+    def _screenshot(self):
+        self.canvas._read_rotation()
+        if (self.canvas.covered or self.canvas.image is None or self.canvas.image.isNull()
+                or not self.isVisible() or self.isMinimized()
+                or self.canvas.instance and not owned_window(self.paths, self.cid, self.canvas.instance)):
+            self.status_label.setText("当前画面无法截屏")
+            return
+        try:
+            saved = save_frame(self.paths, self.canvas.image, self.canvas.rotation)
+        except OSError:
+            self.status_label.setText("无法保存截屏，请检查接收目录")
+            return
+        self.status_label.setText("已保存到接收目录")
+        self.status_label.setToolTip(str(saved))
 
     def _check_owner(self):
         current = owned_window(self.paths, self.cid, self.canvas.instance)
@@ -551,6 +551,8 @@ def main():
                 "decoded_queue_ms": round(window.decoder.queue_ms, 1),
                 "presentation_age_ms": round(window.canvas.latest_frame_age_ms, 1),
                 "recoveries": window.decoder.recoveries,
+                "decoder": window.decoder.decoder_name,
+                "fallbacks": window.decoder.fallbacks,
             }
             args.metrics.write_text(json.dumps(metrics, ensure_ascii=False, indent=2))
             if args.screenshot:

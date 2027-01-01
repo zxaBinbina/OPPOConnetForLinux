@@ -13,11 +13,13 @@ import time
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from cast_controller import endpoint, fetch_apps, viewer_socket
+from cast_preferences import CONFIG, DEFAULT_KEYS, load_preferences
 from native_backend import NativePaths, save_private_json
 from native_controller import NativeController
 
@@ -71,7 +73,25 @@ class CatalogTest(unittest.TestCase):
 class CastWindowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = QCoreApplication.instance() or QCoreApplication([])
+        cls.app = QApplication.instance() or QApplication(["cast-tests", "-platform", "offscreen"])
+
+    def test_settings_are_durable_and_reject_duplicate_or_reserved_keys(self):
+        options = self.cast.options
+        options.setHardware(False)
+        self.ui.setFrameRate(144)
+        self.ui.setAudioMode("phone")
+        self.ui.setQualityMode("uhd")
+        self.assertTrue(options.setKey("home", Qt.Key_W, Qt.AltModifier.value))
+        self.assertTrue(options.setKey("home", Qt.Key_F4, Qt.AltModifier.value))
+        self.assertTrue(options.setKey("home", Qt.Key_L, Qt.ControlModifier.value))
+        self.assertFalse(options.setKey("home", Qt.Key_R, Qt.AltModifier.value))
+        self.assertEqual(load_preferences(self.paths), dict(hardware=False, frameRate=144, qualityMode="uhd",
+                         audioMode="phone", keys=DEFAULT_KEYS | {"home": "Alt+R"}))
+        self.assertEqual((self.paths.config / CONFIG).stat().st_mode & 0o777, 0o600)
+        save_private_json(self.paths.config / CONFIG, dict(hardware="1", frameRate=480, audioMode=["pc"],
+                          keys=DEFAULT_KEYS | {"home": "Alt+W"}))
+        self.assertEqual(load_preferences(self.paths), dict(hardware=True, frameRate=60, qualityMode="standard",
+                         audioMode="pc", keys=DEFAULT_KEYS))
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -77,6 +77,22 @@ StartupNotify=false
             os.link(new, path)
 
 
+def display_settings_command():
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").casefold().split(":")
+    kde = [("kcmshell6", ["kcm_kscreen"]), ("systemsettings", ["kcm_kscreen"]),
+           ("kcmshell5", ["kcm_kscreen"])]
+    choices = {"gnome": [("gnome-control-center", ["display"])],
+               "xfce": [("xfce4-display-settings", [])],
+               "cinnamon": [("cinnamon-settings", ["display"])],
+               "mate": [("mate-display-properties", [])],
+               "kde": kde}
+    candidates = next((choices[k] for k in desktop if k in choices), kde + choices["gnome"])
+    for executable, args in candidates:
+        if program := shutil.which(executable):
+            return program, args
+    return None
+
+
 def sound_command():
     """Use the active desktop theme before falling back to freedesktop sounds."""
     canberra = shutil.which("canberra-gtk-play")

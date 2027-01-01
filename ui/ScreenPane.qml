@@ -244,57 +244,7 @@ Item {
         }
     }
 
-    OPanel {
-        id: settings
-        width: 506; height: 412
-        title: "手机投屏设置"
-        Column {
-            x: 24; width: parent.width - 48; spacing: 14
-            Row {
-                spacing: 8
-                OButton { text: "设置"; active: true; quiet: true }
-                OButton { text: "快捷键"; quiet: true; reason: "Linux 版暂不支持修改投屏快捷键" }
-            }
-            Row {
-                spacing: 6
-                OText { width: 88; height: 36; text: "画质" }
-                Repeater {
-                    model: ["自动", "流畅", "高清", "超清"]
-                    OButton {
-                        required property int index
-                        required property string modelData
-                        readonly property string quality: ["standard", "smooth", "hd", "uhd"][index]
-                        text: modelData
-                        primary: backend.qualityMode === quality
-                        onClicked: backend.setQualityMode(quality)
-                    }
-                }
-            }
-            Row {
-                spacing: 6
-                OText { width: 88; height: 36; text: "声音输出" }
-                Repeater {
-                    model: ["电脑", "手机", "双端播放"]
-                    OButton {
-                        required property int index
-                        required property string modelData
-                        readonly property string mode: ["pc", "phone", "both"][index]
-                        text: modelData
-                        primary: backend.audioMode === mode
-                        onClicked: backend.setAudioMode(mode)
-                    }
-                }
-            }
-            Row {
-                spacing: 6
-                OText { width: 88; height: 36; text: "目标帧率" }
-                SpinBox { from: 15; to: 240; value: backend.frameRate; editable: true; onValueModified: backend.setFrameRate(value) }
-                OText { text: "fps"; height: 36; color: Theme.muted }
-            }
-            OButton { text: "自动解锁手机"; reason: "Linux 版暂不支持自动解锁手机" }
-            OButton { text: "硬件加速"; reason: "当前投屏窗口由系统选择解码方式，暂不支持手动切换" }
-        }
-    }
+    CastSettings { id: settings }
     OPanel {
         id: shareOptions
         title: "屏幕协同设置"
@@ -305,7 +255,7 @@ Item {
                 width: parent.width; wrapMode: Text.Wrap; lineHeight: 1.35
                 text: "开始协同后，请在系统共享对话框中选择要镜像的显示器，或选择虚拟输出以扩展桌面。"
             }
-            OButton { text: "显示器布局与方向"; reason: "请在 Linux 桌面系统的显示设置中调整布局与方向" }
+            OButton { objectName: "displaySettings"; text: "显示器布局与方向"; onClicked: backend.openDisplaySettings() }
             OButton { text: "键鼠穿越偏好"; reason: "Linux 版暂不支持独立键鼠共享" }
         }
     }

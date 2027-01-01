@@ -364,6 +364,31 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertEqual(self.win.property("section"), "devices")
             self.assertFalse(self.win.grabWindow().isNull())
 
+        def test_cast_decode_preference_and_shortcut_capture(self):
+            self.win.resize(880, 620)
+            self.device()
+            self.click("card-mirror")
+            self.click("screenSettings", wait=200)
+            self.screenshot("cast-settings")
+            self.click("castHardware")
+            self.assertFalse(self.ctrl.cast.options.hardware)
+            self.click("castSettingsKeys")
+            self.click("castKey-home")
+            QTest.keyClick(self.win, Qt.Key_W, Qt.AltModifier)
+            self.assertIn("其他", self.item("castKeyHint").property("text"))
+            QTest.keyClick(self.win, Qt.Key_R, Qt.AltModifier | Qt.ControlModifier)
+            self.assertEqual(self.item("castKey-home").property("text"), "Ctrl+Alt+R")
+            self.screenshot("cast-keys")
+            self.click("castResetKeys")
+            self.assertEqual(self.item("castKey-home").property("text"), "Alt+H")
+            self.escape()
+            self.click("nav-extend")
+            self.click("screenSettings", wait=200)
+            with patch("native_controller.QProcess.startDetached", return_value=(True, 1)) as run, \
+                    patch("desktop_integration.display_settings_command", return_value=("settings", ["display"])):
+                self.click("displaySettings")
+                run.assert_called_once_with("settings", ["display"])
+
         def test_application_cast_and_game_modes(self):
             self.win.resize(880, 620)
             self.device()

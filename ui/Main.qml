@@ -109,6 +109,12 @@ ApplicationWindow {
         searchPanel.show(window.page === "search" && fileLoader.pane ? fileLoader.pane.searchTerm : "")
     }
     Shortcut {
+        sequence: backend.cast.options.keys.toggle
+        enabled: backend.cast.windows.length > 0 && window.active
+        autoRepeat: false
+        onActivated: backend.cast.showFirst()
+    }
+    Shortcut {
         sequences: [StandardKey.Find]
         enabled: !searchPanel.visible && window.section === "files"
         onActivated: window.openSearch()

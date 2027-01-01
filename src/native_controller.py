@@ -1421,7 +1421,7 @@ class NativeController(QObject):
 
     @Slot(str)
     def setAudioMode(self, mode):
-        if mode not in ("pc", "phone", "both"):
+        if mode not in ("pc", "phone", "both") or not self._cast.options.save(audioMode=mode):
             return
         self.update(self.screenChanged, audioMode=mode)
         if self.data["connected"]:
@@ -1429,7 +1429,7 @@ class NativeController(QObject):
 
     @Slot(str)
     def setQualityMode(self, mode):
-        if mode not in ("smooth", "standard", "hd", "uhd"):
+        if mode not in ("smooth", "standard", "hd", "uhd") or not self._cast.options.save(qualityMode=mode):
             return
         self.update(self.screenChanged, qualityMode=mode)
         if self.data["connected"]:
@@ -1437,7 +1437,7 @@ class NativeController(QObject):
 
     @Slot(int)
     def setFrameRate(self, fps):
-        if not 15 <= fps <= 240:
+        if not 15 <= fps <= 240 or not self._cast.options.save(frameRate=fps):
             return
         self.update(self.screenChanged, frameRate=fps)
         if self.data["connected"]:
@@ -1455,6 +1455,12 @@ class NativeController(QObject):
         if self.command(f"expand start {target}"):
             label = "屏幕扩展（虚拟副屏）" if target == 1 else "屏幕镜像（共享桌面）"
             self.toast.emit(f"已启动{label}，请在 KDE 屏幕共享弹窗中确认")
+
+    @Slot()
+    def openDisplaySettings(self):
+        command = desktop_integration.display_settings_command()
+        if not command or not QProcess.startDetached(command[0], command[1])[0]:
+            self.toast.emit("请在系统显示设置中调整布局与方向")
 
     @Slot()
     def stopExpand(self):

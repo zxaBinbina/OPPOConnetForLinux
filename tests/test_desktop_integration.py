@@ -17,6 +17,15 @@ class DesktopIntegrationTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=str(self.root)))
         self.entry = desktop.autostart_path()
 
+    def test_display_settings_match_the_desktop_and_support_missing_modules(self):
+        with patch("shutil.which", side_effect=lambda name: "/bin/" + name):
+            with patch.dict(os.environ, XDG_CURRENT_DESKTOP="KDE"):
+                self.assertEqual(desktop.display_settings_command(), ("/bin/kcmshell6", ["kcm_kscreen"]))
+            with patch.dict(os.environ, XDG_CURRENT_DESKTOP="ubuntu:GNOME"):
+                self.assertEqual(desktop.display_settings_command(), ("/bin/gnome-control-center", ["display"]))
+        with patch("shutil.which", return_value=None):
+            self.assertIsNone(desktop.display_settings_command())
+
     def test_explicit_autostart_is_valid_idempotent_and_removable(self):
         self.assertEqual(desktop.autostart_state(), (False, False))
         self.assertFalse(self.entry.exists())
