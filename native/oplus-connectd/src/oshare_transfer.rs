@@ -32,6 +32,23 @@ pub(crate) mod legacy_folder;
 
 const IO_BUF_SIZE: usize = 256 * 1024;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+const DEFAULT_INBOX: &str = "/storage/emulated/0/Download/OPPO Connect";
+
+/// Use the phone's localized inbox only for sends without an explicit target.
+/// Reject storage roots, traversal and app-private destinations.
+fn phone_inbox(path: &str) -> &str {
+    let path = path.trim_end_matches('/');
+    let Some(relative) = path.strip_prefix("/storage/emulated/0/") else {
+        return DEFAULT_INBOX;
+    };
+    if relative.split('/').any(|part| matches!(part, "" | "." | ".."))
+        || relative.contains('\\') || relative.chars().any(char::is_control)
+        || relative.split('/').next().is_some_and(|part| part.eq_ignore_ascii_case("Android"))
+    {
+        return DEFAULT_INBOX;
+    }
+    path
+}
 
 #[derive(Debug)]
 struct OShareCertVerifier(CertificateDer<'static>);
@@ -170,7 +187,7 @@ impl UploadTask {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let first = &self.files[0];
-        let dest_dir = "/storage/emulated/0/Download/OPPO Connect";
+        let dest_dir = DEFAULT_INBOX;
         let top_target = if self.files.len() == 1 {
             first
                 .target_path
@@ -235,6 +252,7 @@ pub struct OShareUploadServer {
     cancel_tx: mpsc::UnboundedSender<String>,
     pub port: u16,
     folder_stream: bool,
+    inbox: String,
     tasks: Arc<Mutex<HashMap<String, UploadTask>>>,
     pending_ws_tx: mpsc::UnboundedSender<UploadTask>,
 }
@@ -303,6 +321,7 @@ impl OShareUploadServer {
         Ok(Self {
             port,
             folder_stream: info_obj.file_mgr_version >= 2000,
+            inbox: phone_inbox(&info_obj.default_path).to_owned(),
             tasks,
             listener,
             cancel_tx,
@@ -313,7 +332,7 @@ impl OShareUploadServer {
     pub async fn queue_files(&self, local_paths: Vec<PathBuf>, sender_name: &str,
         target: &str, ticket: Option<Ticket>) -> Result<UploadTask> {
         let name = sender_name.to_owned();
-        let target = target.to_owned();
+        let target = if target.is_empty() { self.inbox.clone() } else { target.to_owned() };
         let folders = self.folder_stream;
         let task = tokio::task::spawn_blocking(move ||
             prepare_upload(local_paths, name, &target, ticket, folders)).await??;
@@ -695,7 +714,7 @@ fn prepare_upload(roots: Vec<PathBuf>, sender_name: String, target: &str,
                   ticket: Option<Ticket>, folder_stream: bool) -> Result<UploadTask> {
     let now_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64;
     let mut files = Vec::new();
-    let destination = if target.is_empty() { "/storage/emulated/0/Download/OPPO Connect" } else { target };
+    let destination = if target.is_empty() { DEFAULT_INBOX } else { target };
     for root in roots {
         let base = root.parent().ok_or_else(|| anyhow!("cannot send a filesystem root"))?;
         if let Some(t) = &ticket { t.check()?; }
@@ -1755,6 +1774,34 @@ mod tests {
         let mut out = Vec::new();
         let err = stream_chunked_to_writer(&mut cursor, &[], &mut out).await;
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn phone_supplied_inbox_cannot_select_a_private_or_malformed_path() {
+        for path in ["", "/", "/storage/emulated/0", "/storage/emulated/0/Android/data",
+                     "/storage/emulated/0/android/obb", "/storage/emulated/0/Download/../a",
+                     "/storage/emulated/0//Download", "/storage/emulated/0/a\rb",
+                     "/storage/emulated/0/./a", "/storage/emulated/0/a\\b"] {
+            assert_eq!(phone_inbox(path), DEFAULT_INBOX, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn quick_send_uses_phone_inbox_but_explicit_import_preserves_target() -> Result<()> {
+        let dir = DownloadStage::new(&std::env::temp_dir())?;
+        let file = dir.0.join("示例.txt");
+        fs::write(&file, "123")?;
+        let mut info = test_identity()?;
+        info.default_path = "/storage/emulated/0/Download/OPPO 互联/".into();
+        let server = OShareUploadServer::start(&info, "127.0.0.1".parse()?).await?;
+        let explicit = "/storage/emulated/0/Documents";
+        for (target, expected) in [("", info.default_path.trim_end_matches('/')), (explicit, explicit)] {
+            let task = server.queue_files(vec![file.clone()], "Linux", target, None).await?;
+            let data: serde_json::Value = serde_json::from_str(&task.manifest_json())?;
+            assert_eq!(data["targetPath"], format!("{expected}/示例.txt"));
+            assert_eq!(data["file"][0]["targetPath"], data["targetPath"]);
+        }
+        Ok(())
     }
 
     #[test]
