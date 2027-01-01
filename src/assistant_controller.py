@@ -38,7 +38,7 @@ class Assistant(QObject):
         self._archive = None
         self._client = None
         self._session = session
-        self._owner = scope(session)
+        self._owner = self._scope(session)
         self._keys = {}
         self._lane = LOCAL
         self._official = self._tag = self._status = self._stage = ""
@@ -57,6 +57,7 @@ class Assistant(QObject):
     stage = Property(str, lambda self: self._stage, notify=changed)
     status = Property(str, lambda self: self._status, notify=changed)
     tools = Property(bool, lambda self: self._tool_enabled, notify=changed)
+    persistent = Property(bool, lambda self: bool(self._owner), notify=changed)
     title = Property(str, lambda self: self._chat.title if self._chat else "新对话", notify=changed)
     current = Property(str, lambda self: self._chat.id if self._chat else "", notify=changed)
     tokens = Property(int, lambda self: min(self._chat.usage, 2_000_000_000) if self._chat else 0, notify=changed)
@@ -116,9 +117,13 @@ class Assistant(QObject):
         self.transcriptChanged.emit()
         self.changed.emit()
 
+    def _scope(self, session):
+        return "" if session and self.ui.account_store.is_expired(session) else scope(session)
+
     def check_account(self, session):
-        owner = scope(session)
-        if owner != self._owner:
+        owner = self._scope(session)
+        updated = (session or {}).get("token") != (self._session or {}).get("token")
+        if owner != self._owner or (not owner and updated):
             self.stop()
             self._owner, self._archive = owner, None
             self._keys.clear()
@@ -127,7 +132,7 @@ class Assistant(QObject):
             self._session = session
             self._reset()
             self.closed.emit()
-        elif (session or {}).get("token") != (self._session or {}).get("token"):
+        elif updated:
             self._allowed = False
             if self._lane == NEXT:
                 self.stop()
@@ -136,12 +141,12 @@ class Assistant(QObject):
 
     def _current(self):
         current = self.ui.account_store.load_session()
-        if scope(current) != self._owner:
+        if self._scope(current) != self._owner:
             self.check_account(current)
             return False
         if (current or {}).get("token") != (self._session or {}).get("token"):
             self.check_account(current)
-            if self._lane == NEXT:
+            if self._lane == NEXT or not self._owner:
                 return False
         return not self._closed
 
@@ -155,13 +160,17 @@ class Assistant(QObject):
     def activate(self, lane):
         if self.busy or lane not in (NEXT, LOCAL) or not self._current():
             return False
-        if self._archive is None:
-            self._archive = Archive(self.ui.paths.config, self._owner)
         if lane == NEXT:
             self._client = official_client()
         if self.lane != lane:
             self._lane = lane
             self._reset()
+        if self._archive is None:
+            config, owner = self.ui.paths.config, self._owner
+            if owner and (config / "assistant" / owner).exists():
+                self._work("archive", lambda stop: Archive(config, owner, stop))
+                return True
+            self._archive = Archive(config, owner)
         self.changed.emit()
         return True
 
@@ -308,10 +317,13 @@ class Assistant(QObject):
             except Exception:
                 error = "无法读取选中的内容"
             if not stop.is_set():
-                self._prepared.emit(tag, data, error)
+                try:
+                    self._prepared.emit(tag, data, error)
+                except RuntimeError:  # Qt parent already destroyed on shutdown
+                    pass
 
         threading.Thread(target=run, name="assistant-files", daemon=True).start()
-        self._notify("正在准备附件" if kind == "files" else "正在查找文件")
+        self._notify({"files": "正在准备附件", "archive": "正在读取历史会话", "lookup": "正在查找文件"}[kind])
 
     @Slot("QVariantList")
     def attach(self, urls):
@@ -361,6 +373,14 @@ class Assistant(QObject):
         if tag != self._tag or not self._current():
             return
         self._cancel = None
+        if self._stage == "archive":
+            self._stage = self._tag = ""
+            self._archive = data
+            self._notify("")
+            if error:
+                self.ui.toast.emit("无法读取历史会话")
+                self.closed.emit()
+            return
         if self._stage == "lookup":
             if error:
                 self._failed(tag, error)
@@ -474,6 +494,7 @@ class Assistant(QObject):
 
     def _prompt(self):
         self._stage = "action"
+        self._save(self._chat)
         self._notify("等待你确认工具请求")
         self.transcriptChanged.emit()
         self.review.emit()
@@ -552,11 +573,14 @@ class Assistant(QObject):
     def stop(self):
         if not self.busy:
             return
+        reading = self._stage == "archive"
         if self._cancel:
             self._cancel.set()
             self._cancel = None
         self.transport.cancel()
         self._end("已停止")
+        if reading:
+            self.closed.emit()
 
     def _export(self, name, text):
         path = export_file(self.ui.paths.downloads, name, text.encode("utf-8"))

@@ -31,9 +31,8 @@ def scope(session):
         return "local"
     sso = account_scope(session)
     if not sso:
-        # A session without a stable owner must never fall back to another
-        # local user's archive. This bucket expires at logout or token renewal.
-        sso = "unidentified:" + str(session.get("token", ""))
+        # No persistent location can be attributed to this session.
+        return ""
     return sha256(("assistant-" + sso).encode()).hexdigest()
 
 
@@ -141,12 +140,14 @@ def read_json(path, limit):
 
 
 class Archive:
-    def __init__(self, config_dir, owner):
-        self.root = config_dir / "assistant" / owner
-        self.index = self.root / "models.json"
+    def __init__(self, config_dir, owner, stop=None):
         self.profiles = {}
         self.chats = {}
         self.selected = ""
+        self.root = config_dir / "assistant" / owner if owner else None
+        if self.root is None:
+            return
+        self.index = self.root / "models.json"
         if self.root.is_symlink() or self.root.parent.is_symlink():
             return
         settings = read_json(self.index, 65536)
@@ -167,6 +168,8 @@ class Archive:
             paths = []
         size = 0
         for path in paths[:MAX_CHATS]:
+            if stop is not None and stop.is_set():
+                return
             if not ID.fullmatch(path.stem[5:]):
                 continue
             data = read_json(path, 4 * 1024 * 1024)
@@ -188,8 +191,9 @@ class Archive:
             raise ModelError("最多配置 24 个模型")
         if selected not in profiles and profiles:
             raise ModelError("请选择有效的模型")
-        self.prepare()
-        save_private_json(self.index, dict(profiles=[p.as_dict() for p in profiles.values()], selected=selected))
+        if self.root:
+            self.prepare()
+            save_private_json(self.index, dict(profiles=[p.as_dict() for p in profiles.values()], selected=selected))
         self.profiles, self.selected = profiles, selected
 
     def save(self, chat):
@@ -200,13 +204,16 @@ class Archive:
         data = chat.as_dict()
         if len(chat.messages) > MAX_TURNS or len(json.dumps(data, ensure_ascii=False).encode()) > 4 * 1024 * 1024:
             raise ModelError("对话过长，请新建会话")
-        self.prepare()
-        save_private_json(self.root / ("chat-" + chat.id + ".json"), data)
+        if self.root:
+            self.prepare()
+            save_private_json(self.root / ("chat-" + chat.id + ".json"), data)
         self.chats[chat.id] = chat
 
     def remove(self, key):
         if ID.fullmatch(key) and key in self.chats:
-            (self.root / f"chat-{key}.json").unlink(missing_ok=True)
+            if self.root:
+                self.prepare()
+                (self.root / f"chat-{key}.json").unlink(missing_ok=True)
             del self.chats[key]
 
     def search(self, lane, term):

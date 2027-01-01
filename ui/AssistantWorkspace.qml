@@ -119,7 +119,8 @@ ColumnLayout {
                 Layout.fillWidth: true; visible: !!status.text || review.visible
                 OText {
                     id: status; objectName: "assistantStatus"; color: Theme.muted
-                    Layout.fillWidth: true; text: page.agent.status || page.agent.reason
+                    Layout.fillWidth: true; text: page.agent.status || page.agent.reason ||
+                        (!page.agent.persistent ? "账号信息不完整，本次模型设置和对话仅在内存中保留" : "")
                     wrapMode: Text.Wrap; font.pixelSize: 13; maximumLineCount: 2
                 }
                 OButton {

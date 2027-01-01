@@ -24,7 +24,7 @@ OPanel {
         ListView {
             id: list
             Layout.fillWidth: true; Layout.fillHeight: true
-            model: panel.agent.history; clip: true; spacing: 4
+            model: panel.visible ? panel.agent.history : []; clip: true; spacing: 4
             ScrollBar.vertical: ScrollBar {}
             OText {
                 anchors.centerIn: parent; visible: !list.count; color: Theme.muted
@@ -57,7 +57,8 @@ OPanel {
             }
         }
         OText {
-            text: "会话保存在本机，删除后无法恢复。附件仅记录文件名。"
+            text: panel.agent.persistent ? "会话保存在本机，删除后无法恢复。附件仅记录文件名。"
+                : "账号信息不完整，此次会话和模型不会保存在磁盘。"
             Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 12; color: Theme.muted
         }
     }

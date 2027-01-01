@@ -215,3 +215,44 @@ class Controller(unittest.TestCase):
         self.assertIn(b"manual excerpt", self.post.call_args.args[1].body)
         c.stop()
         self.assertFalse(c.busy or c.action)
+
+    def test_unidentified_or_expired_sessions_never_share_or_write_an_archive(self):
+        c = self.chat
+        for account in (self.session | {"user": {}}, self.session | {"expirationDate": 1}):
+            with self.subTest(expired=account["expirationDate"] == 1):
+                self.ui.account_store.save_session(account)
+                c.check_account(account)
+                c.activate(LOCAL)
+                self.assertFalse(c.persistent)
+                self.configure()
+                self.assertTrue(c.send("temporary"))
+                self.reply("transient")
+                self.assertEqual(len(c.history), 1)
+                self.assertFalse((self.ui.paths.config / "assistant").exists())
+                newer = account | {"token": "different-token"}
+                self.ui.account_store.save_session(newer)
+                self.assertFalse(c.send("stale"))
+                self.assertFalse(c.history or c.models or c.messages)
+                self.assertFalse(c._keys)
+
+    def test_refresh_archive_in_worker_and_ignore_early_cancel(self):
+        c = self.chat
+        self.configure()
+        self.assertTrue(c.send("test"))
+        self.reply("answer")
+        key = c.current
+        for cancelled in (True, False):
+            fresh = Assistant(self.ui, None)
+            self.addCleanup(fresh.shutdown)
+            self.assertTrue(fresh.activate(LOCAL))
+            self.assertEqual(fresh.stage, "archive")
+            if cancelled:
+                fresh.stop()
+                QTest.qWait(75)
+                self.assertFalse(fresh.models or fresh.history)
+                continue
+            self.wait(lambda: not fresh.busy)
+            self.assertEqual(len(fresh.history), 1)
+            self.assertFalse(fresh.model["hasKey"])
+            fresh.open(key)
+            self.assertEqual(fresh.messages[1]["text"], "answer")
