@@ -176,7 +176,7 @@ class FileWorkspace:
 
     def perform(self, action, indices, value, revision, now):
         ui = self.ui
-        if revision != ui.fileRevision or not ui.fileReady or not ui._active_device or ui.loading:
+        if revision != ui.fileRevision or not ui.managementReady or not ui._active_device or ui.loading:
             raise ValueError("文件列表或连接已改变，请重新选择")
         if self.pending:
             raise ValueError("请等待上一项文件操作完成")
@@ -207,7 +207,7 @@ class FileWorkspace:
             editing.extend(ui.transfer_queue.pending_writes(ui._active_device))
             if any(PurePosixPath(name).is_relative_to(i["path"]) for name in editing for i in items):
                 raise ValueError("请先停止编辑监听，并等待相关回写结束或取消传输")
-        req = file_operation_request(ui.active_file_device(), action, items, ui.remotePath, value)
+        req = file_operation_request(ui.active_file_device(management=True), action, items, ui.remotePath, value)
         if not ui.write_file_request(req):
             raise ValueError("手机文件通道不可用，请重新连接")
         self.pending = (req["sessionId"], action, now + 60)
@@ -266,7 +266,7 @@ class FileWorkspace:
             self.leave_search()
             return
         try:
-            requests = search_requests(ui.active_file_device(), term)
+            requests = search_requests(ui.active_file_device(management=True), term)
         except ValueError as error:
             ui.toast.emit(str(error))
             return

@@ -17,7 +17,8 @@ Item {
     property var selected: []
     property int startIndex: -1
     readonly property var entry: selected.length === 1 ? pane.directory[selected[0]] : null
-    readonly property string offline: !backend.connected ? "请先连接手机" : !backend.fileReady ? "请在手机上允许文件访问" : ""
+    readonly property string offline: !backend.connected ? "请先连接手机" : !backend.managementReady ? "请在手机上允许文件访问" : ""
+    readonly property string transferReason: offline || (!backend.fileReady ? "手机文件传输服务尚未就绪" : "")
     readonly property var categories: [
         [2048, "最近文件", "2048"], [0, "全部文件", "sn"],
         [-1, "类型", "type"], [1, "图片", "1"], [4, "视频", "4"], [2, "音频", "2"],
@@ -71,7 +72,7 @@ Item {
         }
     }
     function openEntry(index) {
-        if (index === undefined || !backend.fileReady) return
+        if (index === undefined || !backend.managementReady) return
         if (trash) { pane.selected = [index]; operate("restore"); return }
         const folder = searching && pane.directory[index].is_dir
         backend.openEntry(index)
@@ -95,7 +96,7 @@ Item {
     }
     Shortcut { sequence: "Ctrl+A"; enabled: view.activeFocus; onActivated: pane.selected = pane.results.slice() }
     Shortcut { sequence: "Ctrl+L"; enabled: !pane.searching && !pane.offline; onActivated: pane.editPath() }
-    Shortcut { sequence: "F5"; enabled: backend.fileReady; onActivated: backend.refreshFiles() }
+    Shortcut { sequence: "F5"; enabled: backend.managementReady; onActivated: backend.refreshFiles() }
     readonly property bool trash: backend.fileCategory === 1001 && !backend.searchWord
     readonly property string actionReason: pane.offline || (backend.fileBusy ? "正在等待手机完成操作" :
         backend.loading ? "正在读取手机文件" : "")
@@ -307,7 +308,7 @@ Item {
                 visible: !pane.trash && !pane.searching
                 text: "导入文件 ﹀"
                 objectName: "import"
-                reason: pane.offline
+                reason: pane.transferReason
                 primary: true; font.pixelSize: 12; implicitHeight: 30
                 onClicked: importMenu.open()
                 OMenu {
@@ -531,6 +532,13 @@ Item {
             OText {
                 Layout.fillWidth: true; text: pane.offline ? "" : backend.fileBusy ? "正在等待手机完成操作…" :
                     pane.searching && query.text && !backend.searchWord ? "本页匹配 " + pane.results.length + " 项，按回车搜索手机" : backend.fileHint
+                elide: Text.ElideRight
+                color: Theme.muted; font.pixelSize: 12
+            }
+            OText {
+                objectName: "transferPendingHint"
+                visible: backend.managementReady && !backend.fileReady
+                text: "文件传输尚未就绪"
                 color: Theme.muted; font.pixelSize: 12
             }
             OButton { text: "上一页"; quiet: true; visible: backend.pageNumber > 1; enabled: !backend.loading; onClicked: backend.nextPage(-1) }
@@ -540,14 +548,14 @@ Item {
         }
     }
     readonly property string editReason: !entry || entry.is_dir ? "请选择单个文件"
-        : !backend.canOpenFile(entry.name || "") ? "请下载后在接收目录查看此类型的文件" : offline
-    readonly property string downloadReason: selected.some(i => pane.directory[i]?.bucket) ? "请进入相册选择要下载的文件" : offline
+        : !backend.canOpenFile(entry.name || "") ? "请下载后在接收目录查看此类型的文件" : transferReason
+    readonly property string downloadReason: selected.some(i => pane.directory[i]?.bucket) ? "请进入相册选择要下载的文件" : transferReason
     OMenu {
         id: blankMenu
         entries: [
             {key:"refresh", label:"刷新"}, {key:"all", label:"全选", reason: pane.results.length ? "" : "暂无可选文件"},
-            {key:"import", label:"导入电脑文件", reason:pane.trash ? "请先退出最近删除" : ""},
-            {key:"folder", label:"导入电脑文件夹", reason:pane.trash ? "请先退出最近删除" : ""},
+            {key:"import", label:"导入电脑文件", reason:pane.trash ? "请先退出最近删除" : pane.transferReason},
+            {key:"folder", label:"导入电脑文件夹", reason:pane.trash ? "请先退出最近删除" : pane.transferReason},
             {key:"paste", label:"粘贴", reason:pane.folderReason || (backend.clipboardLabel ? "" : "请先复制或剪切手机文件")},
             {key:"new", label:"新建文件夹", reason:pane.folderReason}
         ]
@@ -566,7 +574,7 @@ Item {
             {key:"purge", label:"彻底删除", danger:true, reason:pane.selectionReason},
             {key:"details", label:"详细信息", reason: !pane.entry ? "请选择单个项目" : ""}
         ] : [
-            {key:"open", label:pane.entry?.is_dir ? "打开" : "预览或下载", reason: !pane.entry ? "请选择单个项目" : ""},
+            {key:"open", label:pane.entry?.is_dir ? "打开" : "预览或下载", reason: !pane.entry ? "请选择单个项目" : pane.entry.is_dir ? "" : pane.transferReason},
             {key:"download", label:"保存至电脑", reason:pane.downloadReason},
             {key:"duplicate", label:"复制", reason:pane.selectionReason},
             {key:"cut", label:"剪切", reason:pane.selectionReason},

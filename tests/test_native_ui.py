@@ -416,6 +416,28 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.escape()
                 QTest.qWait(200)
 
+        def test_management_remains_available_while_transfers_initialize(self):
+            self.win.resize(880, 620)
+            self.device()
+            self.ctrl.update(self.ctrl.connectionChanged, fileReady=False, managementReady=True)
+            self.click("card-files")
+            self.click("category-0")
+            self.assertTrue(self.item("category-1001").isEnabled())
+            self.assertFalse(self.item("import").isEnabled())
+            self.assertIn("传输", self.item("transferPendingHint").property("text"))
+            self.ctrl.update(self.ctrl.filesChanged, files=[
+                dict(name="报告.txt", path="/报告.txt", is_dir=False, typeLabel="TXT",
+                     modified="", bucket="", sizeLabel="16 B")], fileHint="共 1 项")
+            QTest.qWait(90)
+            self.click("entry-0")
+            self.assertFalse(self.item("download").isEnabled())
+            self.screenshot("management")
+            self.ctrl.update(self.ctrl.connectionChanged, fileReady=True)
+            QTest.qWait(70)
+            self.assertTrue(self.item("download").isEnabled())
+            self.click("clearSelection")
+            self.assertTrue(self.item("import").isEnabled())
+
         def test_file_categories_selection_menus_and_search(self):
             self.win.resize(880, 620)
             self.device()

@@ -62,6 +62,8 @@ def send_files(paths, files):
     if not state.get("connected"):
         raise OSError(f"未连接到手机，请先打开{APP_NAME}并完成连接。")
     capability = state if state.get("multi_device") else paths.read_json("oplus-connectd-capabilities.json", {})
+    if state.get("multi_device") and state.get("management_ready") and not state.get("file_ready"):
+        raise OSError("手机文件管理已连接，文件传输服务尚未就绪。请稍后重试。")
     if (not capability.get("file_ready") or capability.get("device_id") and
             str(capability.get("device_id")).casefold() != str(state.get("device_id")).casefold()):
         raise OSError("手机文件服务尚未就绪，请确认手机端已授予文件访问权限。")

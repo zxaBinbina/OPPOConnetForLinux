@@ -118,6 +118,45 @@ class WorkspaceLoopback(unittest.TestCase):
         self.peer.sendall((wire + "\n").encode())
         self.assertTrue(self.c.oshare.waitForReadyRead(500))
 
+    def test_management_without_transfers_then_late_initialization(self):
+        c = self.c
+        state = dict(device_id=DEVICE, connected=True, selection=8, multi_device=True,
+                     management_ready=True, file_ready=False)
+        with patch.object(NativePaths, "backend_available", return_value=True), patch.object(c, "refreshRemoteStatus"):
+            self.state.write_text(json.dumps(state))
+            c.poll()
+            self.assertTrue(c.managementReady)
+            self.assertFalse(c.fileReady or c.thumbnails.enabled or c._tracked)
+            listing = self.read()
+            self.assertEqual(listing["api"], "file.path.list")
+            self.send(listing, {"data": {"result": [FILE]}}, deviceId=DEVICE)
+            self.assertEqual(c.files[0]["name"], FILE["name"])
+            with patch.object(c, "command") as command:
+                self.assertFalse(c.beginUpload(PHONE_ROOT))
+                c.openEntry(0)
+                c.editFile(0)
+                c.downloadFiles([0])
+                command.assert_not_called()
+            with self.assertRaises(ValueError):
+                c.transfer_queue.add("下载", [FILE["path"]])
+            self.assertFalse(c.transfer_queue.jobs)
+            self.assertTrue(c.fileAction("new", [], "测试", c.fileRevision))
+            op = self.read()
+            self.assertEqual(op["api"], "file.operate")
+            self.send(op, {"code": 200}, deviceId=DEVICE)
+            self.send(self.read(), {"data": {"result": [FILE]}}, deviceId=DEVICE)
+            state.update(file_ready=True, transfer_api=1, thumbnail_api=1)
+            self.state.write_text(json.dumps(state))
+            c.poll()
+            self.assertTrue(c.managementReady and c.fileReady and c.thumbnails.enabled and c._tracked)
+            self.assertEqual(c.files[0]["name"], FILE["name"])
+            self.assertTrue(c.beginUpload(PHONE_ROOT))
+            state.update(selection=9, management_ready=False, file_ready=False)
+            self.state.write_text(json.dumps(state))
+            self.assertFalse(c.request_files())
+            c.poll()
+            self.assertFalse(c.files or c.fileReady or c.managementReady)
+
     def test_mutation_is_bound_to_snapshot_device_and_session(self):
         c = self.c
         self.assertTrue(c.fileAction("rename", [0], "note.txt", 0))

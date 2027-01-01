@@ -79,6 +79,8 @@ class NativeController(QObject):
     hasPaired = value_property("hasPaired", bool, connectionChanged)
     running = value_property("running", bool, connectionChanged)
     fileReady = value_property("fileReady", bool, connectionChanged)
+    managementReady = Property(bool, lambda self: self.fileReady or self.data["managementReady"],
+                               notify=connectionChanged)
     deviceName = value_property("deviceName", str, connectionChanged)
     devices = value_property("devices", "QVariantList", connectionChanged)
     downloadsPath = Property(str, lambda self: str(self.paths.downloads), constant=True)
@@ -172,7 +174,8 @@ class NativeController(QObject):
         account_session = self.account_store.load_session()
         account = self.account_store.public_state(account_session)
         self.data = dict(multiDevice=False, connecting=False, usbChoices=[], connectionHint="", onlineCount=0,
-                         transport="", devices=[], connected=False, hasPaired=False, running=False, fileReady=False, deviceName="手机",
+                         transport="", devices=[], connected=False, hasPaired=False, running=False, fileReady=False,
+                         managementReady=False, deviceName="手机",
                          peer="", computerName=socket.gethostname(), networkName=(interface.ssid or interface.name) if interface else "未连接网络",
                          qrUrl="", status="正在启动连接服务", files=[], recentFiles=[], recentHint="暂无文件",
                          transfers=[], activeTransfers=0, remotePath=PHONE_ROOT, loading=False,
@@ -305,7 +308,7 @@ class NativeController(QObject):
         self.transfer_queue.interrupt()
         self._clear_files()
         self.update(self.connectionChanged, **self._device_list(False, ""), running=False,
-                    connected=False, fileReady=False, qrUrl="", status=f"连接服务已停止（{code}）")
+                    connected=False, fileReady=False, managementReady=False, qrUrl="", status=f"连接服务已停止（{code}）")
         self.oshare.abort()
         if self.restart_pending:
             QTimer.singleShot(0, self.start)
@@ -376,6 +379,7 @@ class NativeController(QObject):
                   if connected and isinstance(p, dict) and p.get("device_id")}
         file_ready = (connected and bool(capability.get("file_ready"))
                       and str(capability.get("device_id") or device_id).casefold() == device_id)
+        management_ready = file_ready or bool(multi and connected and device_id and state.get("management_ready") is True)
         self._tracked = file_ready and capability.get("transfer_api") == 1
         self.thumbnails.enabled = file_ready and capability.get("thumbnail_api") == 1
         self._ready_peers = {key for key, p in online.items() if p.get("file_ready") and p.get("transfer_api") == 1}
@@ -383,7 +387,8 @@ class NativeController(QObject):
             self._ready_peers.add(device_id)
         selection = state.get("selection") if multi else None
         switched = self.connected and (self._active_device != device_id or self._selection != selection)
-        if switched or self.connected and (not connected or self.fileReady and not file_ready):
+        if switched or self.connected and (not connected or self.managementReady and not management_ready
+                                           or self.fileReady and not file_ready):
             self._clear_files()
         self._active_device = device_id
         self._selection = selection
@@ -395,6 +400,7 @@ class NativeController(QObject):
         except OSError:
             pass
         self.update(self.connectionChanged, running=running, connected=connected, fileReady=file_ready,
+                    managementReady=management_ready,
                     **self._device_list(connected, device_id, online), peer=state.get("peer", ""), qrUrl=qr,
                     multiDevice=multi, onlineCount=len(online) or int(connected), transport=state.get("transport", ""),
                     status="已连接" if connected else "等待手机连接" if running else "连接服务未运行")
@@ -467,21 +473,23 @@ class NativeController(QObject):
 
     @Slot()
     def maybe_list_files(self):
-        if self.data["fileReady"] and not self.initial_listing_requested and self.oshare.state() == QLocalSocket.LocalSocketState.ConnectedState:
+        if self.managementReady and not self.initial_listing_requested and self.oshare.state() == QLocalSocket.LocalSocketState.ConnectedState:
             self.initial_listing_requested = self.request_files(1)
 
-    def active_file_device(self):
+    def active_file_device(self, *, management=False):
         state = self.paths.read_json("oplus-connectd-state.json", {})
         device = str(state.get("device_id") or "")
-        if (not self.fileReady or not state.get("connected") or device.casefold() != self._active_device
-                or self.multiDevice and (not device or not state.get("file_ready")
+        available = self.managementReady if management else self.fileReady
+        allowed = state.get("file_ready") or management and state.get("management_ready") is True
+        if (not available or not state.get("connected") or device.casefold() != self._active_device
+                or self.multiDevice and (not device or not allowed
                                          or state.get("selection") != self._selection)):
             raise ValueError("设备已切换，请重新选择文件")
         return device
 
     def _listing_device(self):
         # Old single-device backends could omit the identity entirely.
-        return self.active_file_device() if self._active_device or self.multiDevice else ""
+        return self.active_file_device(management=True) if self._active_device or self.multiDevice else ""
 
     def write_file_request(self, request):
         if self.oshare.state() != QLocalSocket.LocalSocketState.ConnectedState:
@@ -510,7 +518,7 @@ class NativeController(QObject):
         self.workspace.leave_search()
 
     def request_files(self, page=1):
-        if not self.data["fileReady"]:
+        if not self.managementReady:
             self.toast.emit("请先连接手机并授予文件访问权限")
             return False
         if self.oshare.state() != QLocalSocket.LocalSocketState.ConnectedState:
@@ -630,7 +638,7 @@ class NativeController(QObject):
         self.update(self.filesChanged, fileCategory=category, albumName=album,
                     remotePath=path, files=[], pageNumber=1, hasNextPage=False,
                     loading=False, fileSort=9 if category else 0, fileHint="等待手机文件服务就绪")
-        if self.fileReady and not self.request_files(1):
+        if self.managementReady and not self.request_files(1):
             self.initial_listing_requested = False
 
     @Slot(int)
@@ -671,6 +679,8 @@ class NativeController(QObject):
             self._browse(1, album=item["name"], key=item["bucket"])
         elif item["is_dir"]:
             self.goPath(item["path"])
+        elif not self.fileReady:
+            self.toast.emit("手机文件传输服务尚未就绪，暂时无法预览或下载")
         elif self._tracked and self.preview_kind(item["name"]):
             self.previewFile(index)
         else:
@@ -941,6 +951,9 @@ class NativeController(QObject):
     @Slot(str, result=bool)
     def beginUpload(self, folder):
         self._upload_target = None
+        if not self.fileReady:
+            self.toast.emit("手机文件传输服务尚未就绪")
+            return False
         try:
             self._upload_target = self._listing_device().casefold(), self._selection, folder
             return True
@@ -961,7 +974,7 @@ class NativeController(QObject):
     @Slot("QVariantList", str)
     def uploadTo(self, urls, folder):
         if not self.fileReady:
-            self.toast.emit("请先连接手机并授予文件访问权限")
+            self.toast.emit("手机文件传输服务尚未就绪" if self.managementReady else "请先连接手机并授予文件访问权限")
             return
         try:
             filenames = []
@@ -1093,6 +1106,9 @@ class NativeController(QObject):
 
     @Slot(int)
     def editFile(self, index):
+        if not self.fileReady:
+            self.toast.emit("手机文件传输服务尚未就绪")
+            return
         if not 0 <= index < len(self.data["files"]):
             return
         item = self.data["files"][index]

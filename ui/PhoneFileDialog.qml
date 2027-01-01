@@ -41,7 +41,7 @@ OPanel {
     Connections {
         target: backend
         function onToast(message) { if (popup.visible) popup.error = message }
-        function onConnectionChanged() { if (!backend.fileReady) popup.close() }
+        function onConnectionChanged() { if (!backend.managementReady) popup.close() }
     }
     ColumnLayout {
         anchors.fill: parent
