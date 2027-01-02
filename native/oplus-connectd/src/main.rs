@@ -852,7 +852,7 @@ async fn serve_datatrans(
             let mut pending_oshare_raw: Vec<String> = Vec::new();
             let clip_bridge = clipboard::ClipboardBridge::new();
             let (clip_tx, mut clip_rx) =
-                tokio::sync::mpsc::unbounded_channel::<clipboard::Change>();
+                tokio::sync::mpsc::channel::<clipboard::Change>(1);
             let (notif_out_tx, mut notif_out_rx) =
                 tokio::sync::mpsc::unbounded_channel::<notifications::OutboundNotifMsg>();
             let mut notif_mgr = notifications::NotificationManager::new(peers.clone(), clip_bridge.clone(), notif_out_tx);
@@ -1789,6 +1789,14 @@ async fn serve_datatrans(
                                         let _ = stream.write_all(&frame).await;
                                         info!("  <- TX Encrypted pcAbility update ({}B)", frame.len());
                                     }
+                                    if clip_watcher_started {
+                                        let switch = databus::DataBusMsg::clipboard_state(paths::device_id_bytes(),
+                                            peer_id, false, clipboard::enabled(), now_ms + 1);
+                                        if let Ok(enc) = cipher.encrypt_frame(&switch.encode()) {
+                                            let frame = oaf::frame_tl_data(oaf::session_id::DATABUS_8, &enc);
+                                            if stream.write_all(&frame).await.is_err() { break; }
+                                        }
+                                    }
                                 } else {
                                     warn!("DataBus not ready yet — cannot push pcAbility");
                                 }
@@ -1822,9 +1830,8 @@ async fn serve_datatrans(
                             }
                         }
                     }
-                    Some((epoch, generation, new_clip)) = clip_rx.recv() => {
-                        if clipboard::local_generation() != Some(generation) || !clipboard::enabled() { continue; }
-                        if connection.is_none() || peers.selected(&oshare_router.peer_device_id) != Some(epoch) { continue; }
+                    Some((permit, new_clip)) = clip_rx.recv() => {
+                        if connection.is_none() || clip_bridge.permit().await != Some(permit) { continue; }
                         if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
                             let now_ms = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -1833,7 +1840,7 @@ async fn serve_datatrans(
                             let (clip_msg, summary) = match new_clip {
                                 clipboard::ClipboardItem::Rich(text,html) => (
                                     databus::DataBusMsg::build_clipboard_content(paths::device_id_bytes(), peer_id, &text,
-                                        clipboard::rich_enabled().then_some(html.as_str()), now_ms),
+                                        permit.rich.then_some(html.as_str()), now_ms),
                                     format!("formatted text ({} bytes)",text.len())
                                 ),
                                 clipboard::ClipboardItem::Text(text) => {
@@ -1859,6 +1866,7 @@ async fn serve_datatrans(
                                     format!("image ({}B, {}x{})", png_bytes.len(), width, height),
                                 ),
                             };
+                            if clip_bridge.permit().await != Some(permit) { continue; }
                             if let Ok(enc) = cipher.encrypt_frame(&clip_msg.encode()) {
                                 let frame = oaf::frame_tl_data(oaf::session_id::DATABUS_8, &enc);
                                 info!("Clipboard -> Phone {summary}");
@@ -2329,6 +2337,7 @@ async fn serve_datatrans(
                                                                                 }
                                                                             } else if msg.msg_type == databus::DataBusMsg::MSG_TYPE_DBS
                                                                                 && msg.payload_text().contains("\"msg_topic_sync\"")
+                                                                                && connection.is_some() && Some(msg.local_src) == peer_dev_id
                                                                                 && !clip_watcher_started
                                                                             {
                                                                                 let pc_id = paths::device_id_bytes();
@@ -2427,7 +2436,7 @@ async fn serve_datatrans(
                                                                                 }
                                                                                 clip_watcher_started = true;
                                                                                 clip_bridge.spawn_watcher(clip_tx.clone(), peers.clone(), oshare_router.peer_device_id.clone());
-                                                                                info!("  Wayland clipboard watcher started (bidirectional sync active)");
+                                                                                info!("  Clipboard watcher started, subject to lock state and sync preferences");
                                                                             } else if peers.selected(&oshare_router.peer_device_id).is_none() {
                                                                                 // Continue service negotiation on background phones without desktop side effects.
                                                                             } else if let Some(ev) = notifications::parse_notification_event(&payload_str) {
@@ -2532,8 +2541,8 @@ async fn serve_datatrans(
                                                                                         }
                                                                                     }
                                                                                 }
-                                                                            } else if let Some(phone_clip) = databus::extract_phone_clipboard(&payload_str)
-                                                                                .filter(|_| Some(msg.local_src)==peer_dev_id) {
+                                                                            } else if let Some(phone_clip) = databus::received_clipboard(
+                                                                                &msg, peer_dev_id, paths::device_id_bytes(), &payload_str) {
                                                                                 match phone_clip {
                                                                                     databus::PhoneClipboard::Text(t) => clip_bridge.set_text_from_phone(&t).await,
                                                                                     databus::PhoneClipboard::Rich(t,html) => clip_bridge.set_rich_from_phone(&t,&html).await,
@@ -2546,7 +2555,9 @@ async fn serve_datatrans(
                                                                                     let mut queued = false;
                                                                                     if let (Some(req), Some(epoch), Some(generation), Some(sid)) = (
                                                                                         material_flow::request(&payload_str, &owner), peers.selected(&owner),
-                                                                                        (clip_on && oshare_router.init_info.is_some()).then(clipboard::local_generation).flatten(), oshare_router.ctrl_sid
+                                                                                        if clip_on && oshare_router.init_info.is_some() {
+                                                                                            clip_bridge.permit().await
+                                                                                        } else { None }, oshare_router.ctrl_sid
                                                                                     ) {
                                                                                         if let Ok(ticket) = oshare_router.transfers.register(&req, &owner) {
                                                                                             let receipt=new_files.receipt(owner,epoch,generation,peers.clone(),clip_bridge.clone()).await;

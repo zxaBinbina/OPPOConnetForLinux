@@ -418,29 +418,36 @@ impl DataBusMsg {
 
     /// Build a `clipboard_state_first_time` message on `Oplus_MacConnect` matching
     /// `MacSceneManager.insertPcClipboardInfo` (inserts `crossdevice_clipboard_version`,
-    /// `crossdevice_clipboard_source`, and `crossdevice_clipboard_state=1` into `LocalDataSource`).
+    /// `crossdevice_clipboard_source`, and the computer's current clipboard switch into `LocalDataSource`).
     pub fn build_clipboard_state_first_time(
         local_dev_id: [u8; 6],
         peer_dev_id: [u8; 6],
         seq: u64,
     ) -> Self {
+        Self::clipboard_state(local_dev_id, peer_dev_id, true, crate::clipboard::enabled(), seq)
+    }
+
+    pub fn clipboard_state(local_dev_id:[u8;6], peer_dev_id:[u8;6], first:bool, enabled:bool, seq:u64) -> Self {
         let state = serde_json::json!({
             "crossdeviceClipboardVersion": "1200",
             "source": "macos",
-            "state": 1
+            "state": u8::from(enabled)
         })
         .to_string();
-        Self::build_mac_topic_data(local_dev_id, peer_dev_id, "clipboard_state_first_time", &state, seq)
+        let key = if first { "clipboard_state_first_time" } else { "clipboard_state_active" };
+        Self::build_mac_topic_data(local_dev_id, peer_dev_id, key, &state, seq)
     }
 
     /// Global clipboard, notification and MaterialFlow switches in config.json.
     pub fn read_sync_switches() -> (bool, bool, bool) {
         let path = crate::paths::preferences_path();
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return (true, true, true);
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound => return (true,true,true),
+            Err(_) => return (false,false,false),
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return (true, true, true);
+            return (false,false,false);
         };
         Self::sync_switches(&v)
     }
@@ -449,7 +456,7 @@ impl DataBusMsg {
         let settings = &v["castScreenSettingMap"];
         let cfg = settings.get("linux")
             .or_else(|| settings.as_object()?.values().next()).unwrap_or(&serde_json::Value::Null);
-        (cfg["peerClipboardOn"].as_bool().unwrap_or(true),
+        (cfg["peerClipboardOn"].as_bool().unwrap_or_else(||cfg["clipboardSyncAbility"].as_i64()!=Some(0)),
          cfg["peerNoticeOn"].as_bool().unwrap_or(true),
          v["Newfilereminder"].as_bool().unwrap_or(true))
     }
@@ -567,12 +574,28 @@ pub enum PhoneClipboard {
     Image(Vec<u8>),
 }
 
-/// Extract supported clipboard formats from an authenticated phone or tablet.
-pub fn extract_phone_clipboard(dbs_json: &str) -> Option<PhoneClipboard> {
+pub fn received_clipboard(msg:&DataBusMsg, peer:Option<[u8;6]>,local:[u8;6],text:&str) -> Option<PhoneClipboard> {
+    let id = peer?;
+    if msg.local_src != id || msg.original_addr != id ||
+        !matches!(msg.msg_type,DataBusMsg::MSG_TYPE_DBS | DataBusMsg::MSG_TYPE_DBS_BROADCAST)
+        || (msg.msg_type == DataBusMsg::MSG_TYPE_DBS &&
+            (msg.local_des != local || (!msg.des_list.is_empty() && !msg.des_list.contains(&local)))) {
+        return None;
+    }
+    if text.len()>7*1024*1024 || !text.contains("clipboard_data") {return None;}
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    if !root["dbs_msg_from_device"].as_str()?.eq_ignore_ascii_case(&hex::encode_upper(id))
+        || root.get("dbs_msg_to_device").is_some_and(|dest|!dest.as_str().is_some_and(|s|s.is_empty()||s.eq_ignore_ascii_case(&hex::encode_upper(local))))
+        || root["dbs_msg_topic"].get("dbs_topic_tag").is_some_and(|tag|tag!=0)
+        || root["dbs_msg_topic"]["dbs_topic_name"].as_str().is_none() {
+        return None;
+    }
+    clipboard_body(root)
+}
+
+fn clipboard_body(root:serde_json::Value) -> Option<PhoneClipboard> {
     use base64::Engine;
     use crate::clipboard_html::{clean,same,valid_text};
-    if dbs_json.len()>7*1024*1024 || !dbs_json.contains("clipboard_data") {return None;}
-    let root: serde_json::Value = serde_json::from_str(dbs_json).ok()?;
     if root.pointer("/dbs_msg_topic/dbs_topic_name").and_then(|v|v.as_str())
         .is_some_and(|topic| !matches!(topic,"Oplus_MacConnect"|"Oplus_PcConnect")) {return None;}
     if root.get("dbs_msg_type").and_then(|v| v.as_str()) != Some("msg_normal_topic_data") {
@@ -596,7 +619,11 @@ pub fn extract_phone_clipboard(dbs_json: &str) -> Option<PhoneClipboard> {
     if let Some(b64) = data.pointer("/image/base64").and_then(|v| v.as_str()) {
         let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&cleaned) {
-            if crate::clipboard::valid_image(&bytes) {
+            if crate::clipboard::valid_image(&bytes) && crate::clipboard::parse_png_dimensions(&bytes).is_some_and(|(w,h)| {
+                let image=&data["image"];
+                image.get("type").is_none_or(|v|v=="image/png") && image.get("width").is_none_or(|v|v==w)
+                    && image.get("height").is_none_or(|v|v==h)
+            }) {
                 return Some(PhoneClipboard::Image(bytes));
             }
         }
@@ -706,6 +733,24 @@ pub fn extract_phone_notification(dbs_json: &str) -> Option<PhoneNotification> {
 mod tests {
     use super::*;
 
+    fn extract_phone_clipboard(text:&str) -> Option<PhoneClipboard> {
+        clipboard_body(serde_json::from_str(text).ok()?)
+    }
+
+    #[test]
+    fn clipboard_is_bound_to_the_authenticated_sender_destination_and_topic() {
+        let (phone,pc)=([2;6],[1;6]);
+        let mut msg=DataBusMsg::build_clipboard_text(phone,pc,"hello",44);
+        let text=msg.payload_text().replace("macos","phone");
+        assert_eq!(received_clipboard(&msg,Some(phone),pc,&text),Some(PhoneClipboard::Text("hello".into())));
+        assert!(received_clipboard(&msg,None,pc,&text).is_none());
+        assert!(received_clipboard(&msg,Some(phone),[3;6],&text).is_none());
+        assert!(received_clipboard(&msg,Some(phone),pc,&text.replace("020202020202","020202020203")).is_none());
+        assert!(received_clipboard(&msg,Some(phone),pc,&text.replace("Oplus_MacConnect","unrelated")).is_none());
+        msg.original_addr=[3;6];
+        assert!(received_clipboard(&msg,Some(phone),pc,&text).is_none());
+    }
+
     #[test]
     fn notification_topics_have_complementary_phone_and_pc_roles() {
         let publisher = "Oplus_HeySynergy_PcConnect_SyncNotification_Publisher";
@@ -723,6 +768,22 @@ mod tests {
         assert!(!names("sub").contains(&subscriber));
         assert!(names("pub").contains(&"Oplus_MacConnect"));
         assert!(names("sub").contains(&"Oplus_MacConnect"));
+    }
+
+    #[test]
+    fn clipboard_switch_updates_have_their_own_encoding_and_distinct_topic_key() {
+        for first in [true,false] {
+            for enabled in [true,false] {
+                let data=DataBusMsg::clipboard_state([1;6],[2;6],first,enabled,3);
+                let frame:serde_json::Value=serde_json::from_str(&data.payload_text()).unwrap();
+                let inner:serde_json::Value=serde_json::from_str(frame["dbs_msg_payload"].as_str().unwrap()).unwrap();
+                assert_eq!(inner["key"], if first {"clipboard_state_first_time"} else {"clipboard_state_active"});
+                let body:serde_json::Value=serde_json::from_str(inner["value"].as_str().unwrap()).unwrap();
+                assert_eq!(body["state"],u8::from(enabled));
+                assert_eq!(body["source"],"macos");
+                assert_eq!(body["crossdeviceClipboardVersion"],"1200");
+            }
+        }
     }
 
     #[test]
@@ -845,7 +906,7 @@ mod tests {
         );
 
         // Image clipboard roundtrip
-        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+        let png = &crate::clipboard::tiny_png();
         let img_msg = DataBusMsg::build_clipboard_image(pc, phone, png, 1, 1, 43);
         let phone_img_json = img_msg.payload_text().replace("macos", "phone");
         assert_eq!(

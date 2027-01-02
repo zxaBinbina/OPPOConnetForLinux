@@ -172,6 +172,7 @@ class NativeController(QObject):
     notifications = value_property("notifications", "QVariantList", notificationsChanged)
     clipboardOn = value_property("clipboardOn", bool, preferencesChanged)
     richClipboard = value_property("richClipboard", bool, preferencesChanged)
+    imageClipboard = value_property("imageClipboard", bool, preferencesChanged)
     notificationsOn = value_property("notificationsOn", bool, preferencesChanged)
     fileReminders = value_property("fileReminders", bool, preferencesChanged)
     hideDetails = value_property("hideDetails", bool, preferencesChanged)
@@ -261,7 +262,7 @@ class NativeController(QObject):
                          remoteEnabled=False, remoteBusy=False, remoteReady=False, remoteActive=False,
                          remoteStatus="disabled", remoteMessage="", remoteDeviceCode="", remotePassword="",
                          remoteAllowPassword=True, remoteLockAfterEnd=True, remotePeer="", remoteHistory=[],
-                         notifications=[], clipboardOn=True, richClipboard=False, notificationsOn=True,
+                         notifications=[], clipboardOn=True, richClipboard=False, imageClipboard=False, notificationsOn=True,
                          fileReminders=True, appRelay=False, hideDetails=False, autoConnect=True,
                          autoConnectHint="自动发现并连接同账号设备", logs="")
         self._remote_bridge = RemoteBridge(paths, attach=attach, parent=self)
@@ -275,6 +276,7 @@ class NativeController(QObject):
             preferences = config.get("castScreenSettingMap", {}).get("linux", {})
             self.data.update(clipboardOn=preferences.get("peerClipboardOn", True), notificationsOn=preferences.get("peerNoticeOn", True),
                              richClipboard=preferences.get("richClipboard") is True,
+                             imageClipboard=preferences.get("imageClipboard") is True,
                              appRelay=config.get("AppRelay") is True,
                              fileReminders=config.get("Newfilereminder") is not False,
                              hideDetails=preferences.get("isHideNotifications", False), autoConnect=config.get("Automaticdeviceconnection", True))
@@ -1566,6 +1568,7 @@ class NativeController(QObject):
     def save_preferences(self):
         self.paths.save_preferences(clipboard=self.data["clipboardOn"], notifications=self.data["notificationsOn"],
                                     rich_clipboard=self.data["richClipboard"], app_relay=self.appRelay,
+                                    image_clipboard=self.imageClipboard,
                                     file_reminders=self.data["fileReminders"],
                                     hide_details=self.data["hideDetails"], auto_connect=self.data["autoConnect"])
 
@@ -1579,6 +1582,12 @@ class NativeController(QObject):
     def setRichClipboard(self, enabled):
         if self.clipboardOn or not enabled:
             self.update(self.preferencesChanged, richClipboard=enabled)
+            self.save_preferences()
+
+    @Slot(bool)
+    def setImageClipboard(self, enabled):
+        if self.clipboardOn or not enabled:
+            self.update(self.preferencesChanged, imageClipboard=enabled)
             self.save_preferences()
 
     @Slot(bool)

@@ -38,7 +38,11 @@ Item {
         RowLayout {
             Layout.fillWidth: true; visible: pane.page === "clipboard"
             OText {
-                text: backend.clipboardOn ? "复制后即可在设备上粘贴" : "剪贴板同步已关闭，仅复制到本机"
+                text: !backend.clipboardOn ? "剪贴板同步已关闭，仅复制到本机"
+                    : backend.devices[0]?.switches?.clipboard === false ? "设备未开启同步，请在内容同步中请求开启"
+                    : backend.richClipboard && backend.devices[0]?.switches?.html === false
+                    ? "当前设备仅支持同步纯文字" : "电脑解锁时与当前设备同步复制的文字"
+                wrapMode: Text.Wrap
                 Layout.fillWidth: true; color: Theme.muted
             }
             OText { text: "保留文字格式" }

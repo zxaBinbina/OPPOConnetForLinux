@@ -256,7 +256,7 @@ OPanel {
             Group {
                 visible: panel.tab === "connect"
                 Setting {
-                    label: "剪贴板同步"; info: "剪贴板复制的文字将在电脑和手机、电脑和平板间自动同步"
+                    label: "剪贴板同步"; info: "电脑解锁时与当前设备同步复制的文字。无法确认解锁状态时会暂停同步。"
                     OSwitch {
                         objectName: "clipboardSwitch"; checked: backend.clipboardOn
                         Accessible.name: "剪贴板同步"
@@ -270,6 +270,16 @@ OPanel {
                         objectName: "richClipboardSwitch"; checked: backend.richClipboard
                         Accessible.name: "保留文字格式"
                         onToggled: backend.setRichClipboard(checked)
+                    }
+                }
+                Setting {
+                    label: "同步 PNG 图片（实验性）"
+                    info: "双向同步不超过 4 MiB 的 PNG。部分设备只支持文字。手机截图提醒单独设置。"
+                    reason: backend.clipboardOn ? "" : "请先开启剪贴板同步"
+                    OSwitch {
+                        objectName: "imageClipboardSwitch"; checked: backend.imageClipboard
+                        Accessible.name: "同步 PNG 图片"
+                        onToggled: backend.setImageClipboard(checked)
                     }
                 }
                 Setting {

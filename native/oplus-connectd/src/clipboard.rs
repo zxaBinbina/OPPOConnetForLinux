@@ -11,7 +11,16 @@ use tokio::sync::{mpsc, Mutex};
 use tokio::time::timeout;
 use tracing::{info, warn};
 
+#[path = "clipboard_session.rs"]
+mod session;
+pub(crate) use session::Permit;
+
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(test)]
+pub(crate) fn tiny_png() -> Vec<u8> {
+    hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63484c4a0600024e0127c0619e190000000049454e44ae426082").unwrap()
+}
 
 pub enum ClipboardItem {
     Text(String),
@@ -64,6 +73,7 @@ impl Seen {
 #[derive(Clone, Default)]
 pub struct ClipboardBridge {
     seen: Arc<Mutex<Seen>>,
+    session: Arc<std::sync::OnceLock<session::Session>>,
 }
 
 fn is_wayland() -> bool {
@@ -90,12 +100,13 @@ pub fn local_generation() -> Option<SystemTime> {
     local_guard()?.metadata().ok()?.modified().ok()
 }
 
-pub type Change = (u64, SystemTime, ClipboardItem);
+pub type Change = (Permit, ClipboardItem);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Preferences {
     enabled: bool,
     rich: bool,
+    images: bool,
 }
 
 fn prefs(settings: &serde_json::Value) -> Preferences {
@@ -110,6 +121,7 @@ fn prefs(settings: &serde_json::Value) -> Preferences {
     Preferences {
         enabled,
         rich: enabled && cfg["richClipboard"].as_bool() == Some(true),
+        images: enabled && cfg["imageClipboard"].as_bool() == Some(true),
     }
 }
 
@@ -117,6 +129,7 @@ fn preferences() -> Preferences {
     let off = Preferences {
         enabled: false,
         rich: false,
+        images: false,
     };
     match std::fs::read(crate::paths::preferences_path()) {
         Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -129,9 +142,6 @@ fn preferences() -> Preferences {
 
 pub fn enabled() -> bool {
     preferences().enabled
-}
-pub fn rich_enabled() -> bool {
-    preferences().rich
 }
 
 async fn read(command: &mut Command, limit: usize) -> Option<Vec<u8>> {
@@ -218,6 +228,10 @@ impl ClipboardBridge {
         Self::default()
     }
 
+    pub async fn permit(&self) -> Option<Permit> {
+        self.session.get()?.permit().await
+    }
+
     pub async fn copy_code(&self, code: &str) -> bool {
         let Some(_guard) = local_guard() else {
             return false;
@@ -239,15 +253,20 @@ impl ClipboardBridge {
     }
 
     async fn put_text(&self, text: &str, html: Option<&str>) {
+        if !valid_text(text) {
+            return;
+        }
         let Some(_guard) = local_guard() else {
             return;
         };
-        let settings = preferences();
-        if !settings.enabled || !valid_text(text) {
+        let Some(permit) = self.permit().await else {
+            return;
+        };
+        let mut seen = self.seen.lock().await;
+        if self.permit().await != Some(permit) {
             return;
         }
-        let mut seen = self.seen.lock().await;
-        let html = html.filter(|_| settings.rich && is_wayland());
+        let html = html.filter(|_| permit.rich && is_wayland());
         if seen.last == Some(digest(text, html)) {
             return;
         }
@@ -259,7 +278,10 @@ impl ClipboardBridge {
         } else {
             false
         };
-        if !formatted && !write_clipboard_bytes(None, text.as_bytes(), false).await {
+        if !formatted
+            && (self.permit().await != Some(permit)
+                || !write_clipboard_bytes(None, text.as_bytes(), false).await)
+        {
             warn!("Unable to set local clipboard text");
             return;
         }
@@ -281,14 +303,16 @@ impl ClipboardBridge {
     }
 
     pub async fn set_image_from_phone(&self, png: &[u8]) {
-        self.set_image_if_current(png, None).await;
+        if let Some(permit) = self.permit().await.filter(|v| v.images) {
+            self.set_image_if_current(png, None, permit).await;
+        }
     }
 
     pub async fn revision(&self) -> u64 {
         self.seen.lock().await.revision
     }
 
-    pub async fn set_image_if_current(&self, png: &[u8], revision: Option<u64>) {
+    pub async fn set_image_if_current(&self, png: &[u8], revision: Option<u64>, permit: Permit) {
         let Some(_guard) = local_guard() else {
             return;
         };
@@ -297,7 +321,10 @@ impl ClipboardBridge {
         }
         let hash = Sha256::digest(png).into();
         let mut seen = self.seen.lock().await;
-        if seen.last == Some(hash) || revision.is_some_and(|v| v != seen.revision) {
+        if seen.last == Some(hash)
+            || revision.is_some_and(|v| v != seen.revision)
+            || self.permit().await != Some(permit)
+        {
             return;
         }
         if !write_clipboard_bytes(Some("image/png"), png, false).await {
@@ -312,11 +339,22 @@ impl ClipboardBridge {
 
     pub fn spawn_watcher(
         &self,
-        tx: mpsc::UnboundedSender<Change>,
+        tx: mpsc::Sender<Change>,
         peers: crate::SharedPeers,
         device: String,
     ) {
-        let state = self.seen.clone();
+        if self
+            .session
+            .set(session::Session::new(peers, device))
+            .is_err()
+        {
+            return;
+        }
+        self.watch(tx);
+    }
+
+    fn watch(&self, tx: mpsc::Sender<Change>) {
+        let bridge = self.clone();
         tokio::spawn(async move {
             let mut previous = None;
             let mut tick = tokio::time::interval(Duration::from_millis(700));
@@ -326,35 +364,23 @@ impl ClipboardBridge {
                 if tx.is_closed() {
                     break;
                 }
-                let settings = preferences();
-                let Some(epoch) = peers.selected(&device).filter(|_| settings.enabled) else {
+                let Some(stamp) = bridge.permit().await else {
                     previous = None;
                     continue;
                 };
-                let Some(generation) = local_generation() else {
-                    previous = None;
+                let revision = bridge.seen.lock().await.revision;
+                let Some(item) = read_current(stamp.rich, stamp.images).await else {
                     continue;
                 };
-                let revision = state.lock().await.revision;
-                let Some(item) = read_current(settings.rich).await else {
-                    continue;
-                };
-                let mut seen = state.lock().await;
-                if revision != seen.revision
-                    || peers.selected(&device) != Some(epoch)
-                    || settings != preferences()
-                    || local_generation() != Some(generation)
-                {
+                let mut seen = bridge.seen.lock().await;
+                if revision != seen.revision || bridge.permit().await != Some(stamp) {
                     continue;
                 }
-                let stamp = (epoch, generation, settings.rich);
                 let seed = previous != Some(stamp);
                 previous = Some(stamp);
-                if !seen.record(item.fingerprint()) || seed {
-                    continue;
-                }
-                if tx.send((epoch, generation, item)).is_err() {
-                    break;
+                let hash = item.fingerprint();
+                if seed || (seen.last != Some(hash) && tx.try_send((stamp, item)).is_ok()) {
+                    seen.record(hash);
                 }
             }
         });
@@ -376,17 +402,47 @@ fn sensitive(types: &str) -> bool {
 }
 
 pub fn valid_image(png: &[u8]) -> bool {
-    png.len() <= MAX_CLIPBOARD_IMAGE_BYTES
-        && parse_png_dimensions(png)
-            .is_some_and(|(w, h)| w != 0 && h != 0 && w as u64 * h as u64 <= 24_000_000)
+    if png.len() > MAX_CLIPBOARD_IMAGE_BYTES
+        || !parse_png_dimensions(png)
+            .is_some_and(|(w, h)| w > 0 && h > 0 && w as u64 * h as u64 <= 24_000_000)
+    {
+        return false;
+    }
+    let mut data = &png[8..];
+    let mut pixels = false;
+    for index in 0..4096 {
+        if data.len() < 12 {
+            return false;
+        }
+        let len = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+        if len > data.len() - 12 {
+            return false;
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&data[4..8 + len]);
+        if crc.sum().to_be_bytes() != data[8 + len..12 + len] {
+            return false;
+        }
+        match &data[4..8] {
+            b"IHDR" if index != 0 || len != 13 => return false,
+            b"IDAT" if len > 0 => pixels = true,
+            b"IEND" => return pixels && len == 0 && data.len() == 12,
+            _ => {}
+        }
+        data = &data[12 + len..];
+    }
+    false
 }
 
-async fn read_current(rich: bool) -> Option<ClipboardItem> {
+async fn read_current(rich: bool, images: bool) -> Option<ClipboardItem> {
     let types = list_types().await?;
     if sensitive(&types) {
         return None;
     }
     let item = if is_image_only_clipboard(&types) {
+        if !images {
+            return None;
+        }
         let png = read_mime("image/png", MAX_CLIPBOARD_IMAGE_BYTES).await?;
         if !valid_image(&png) {
             return None;
@@ -444,7 +500,7 @@ fn is_image_only_clipboard(types: &str) -> bool {
 
 /// Extract (width, height) from a PNG IHDR chunk (bytes 16..24).
 pub fn parse_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
-    if png.len() < 24 || &png[0..8] != b"\x89PNG\r\n\x1a\n" {
+    if png.len() < 24 || &png[0..16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" {
         return None;
     }
     let w = u32::from_be_bytes(png[16..20].try_into().ok()?);
@@ -505,15 +561,19 @@ async fn read_text() -> Option<String> {
 }
 
 pub async fn notify_desktop(summary: &str, body: &str) {
-    let _ = Command::new("notify-send")
-        .arg("-a")
-        .arg("O+ Connect")
-        .arg(summary)
-        .arg(body)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
+    let _ = timeout(
+        Duration::from_secs(2),
+        Command::new("notify-send")
+            .kill_on_drop(true)
+            .arg("-a")
+            .arg("O+ Connect")
+            .arg(summary)
+            .arg(body)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -533,10 +593,27 @@ mod tests {
         assert!(!sensitive("text/plain\ntext/html\nUTF8_STRING\n"));
         let mut state = json!({"castScreenSettingMap":{"linux":{"peerClipboardOn":true}}});
         assert!(!prefs(&state).rich);
+        assert!(!prefs(&state).images);
+        state["castScreenSettingMap"]["linux"]["imageClipboard"] = json!(true);
+        assert!(prefs(&state).images);
         state["castScreenSettingMap"]["linux"]["richClipboard"] = json!(true);
         assert!(prefs(&state).rich);
         state["castScreenSettingMap"]["linux"]["peerClipboardOn"] = json!(false);
-        assert!(!prefs(&state).enabled && !prefs(&state).rich);
+        assert!(!prefs(&state).enabled && !prefs(&state).rich && !prefs(&state).images);
+    }
+
+    #[test]
+    fn png_clipboard_requires_complete_chunks_and_valid_checksums() {
+        let mut image = tiny_png();
+        assert!(valid_image(&image));
+        for i in 0..image.len() {
+            assert!(!valid_image(&image[..i]));
+        }
+        image.push(0);
+        assert!(!valid_image(&image));
+        image.pop();
+        image[45] ^= 1;
+        assert!(!valid_image(&image));
     }
 
     #[test]
@@ -572,13 +649,76 @@ mod tests {
             rich.to_string()
         ));
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let ClipboardItem::Rich(t, h) = read_current(true).await.expect("Wayland read") else {
+        let ClipboardItem::Rich(t, h) = read_current(true, false).await.expect("Wayland read")
+        else {
             panic!("HTML missing");
         };
         assert_eq!((t.as_str(), h.as_str()), (plain, rich));
-        assert!(matches!(read_current(false).await,Some(ClipboardItem::Text(s)) if s==plain));
+        assert!(matches!(read_current(false,false).await,Some(ClipboardItem::Text(s)) if s==plain));
+        let png = tiny_png();
+        assert!(write_clipboard_bytes(Some("image/png"), &png, false).await);
+        assert!(read_current(false, false).await.is_none());
+        assert!(matches!(read_current(false,true).await,
+            Some(ClipboardItem::Image{png_bytes,width:1,height:1}) if png_bytes==png));
         assert!(write_clipboard_bytes(None, b"synthetic", true).await);
         assert!(sensitive(&list_types().await.unwrap()));
-        assert!(read_current(true).await.is_none());
+        assert!(read_current(true, true).await.is_none());
+
+        use std::sync::atomic::Ordering;
+        let (_daemon, _server, bus, lock) = crate::test_desktop::isolated()
+            .await
+            .expect("fixture session bus");
+        let dir = crate::paths::runtime_file("peers");
+        let peers = crate::peers::Peers::new(dir);
+        let id = "02AABBCCDDEE";
+        let _phone = peers
+            .register(id, "192.0.2.12".parse().unwrap(), false)
+            .unwrap();
+        let bridge = ClipboardBridge::new();
+        assert!(bridge
+            .session
+            .set(session::Session::with_test_bus(peers, id.into(), bus))
+            .is_ok());
+        let (tx, mut rx) = mpsc::channel(1);
+        assert!(write_clipboard_bytes(None, b"baseline", false).await);
+        bridge.watch(tx);
+        async fn await_seed(bridge: &ClipboardBridge, before: u64) {
+            timeout(Duration::from_secs(5), async {
+                while bridge.revision().await == before {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("clipboard seed");
+        }
+        await_seed(&bridge, 0).await;
+        assert!(rx.try_recv().is_err());
+        assert!(write_clipboard_bytes(None, b"first change", false).await);
+        let (permit, first) = timeout(Duration::from_secs(4), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first,ClipboardItem::Text(t) if t=="first change"));
+        let revision = bridge.revision().await;
+        lock.store(true, Ordering::SeqCst);
+        assert!(bridge.permit().await.is_none());
+        assert!(write_clipboard_bytes(None, b"private while locked", false).await);
+        bridge.set_text_from_phone("blocked mobile write").await;
+        assert_eq!(read_text().await.as_deref(), Some("private while locked"));
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        lock.store(false, Ordering::SeqCst);
+        await_seed(&bridge, revision).await;
+        assert_ne!(bridge.permit().await, Some(permit));
+        assert!(rx.try_recv().is_err());
+        bridge.set_text_from_phone("mobile write").await;
+        assert_eq!(read_text().await.as_deref(), Some("mobile write"));
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(rx.try_recv().is_err());
+        assert!(write_clipboard_bytes(None, b"after unlock", false).await);
+        let (_, last) = timeout(Duration::from_secs(4), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(last,ClipboardItem::Text(t) if t=="after unlock"));
     }
 }

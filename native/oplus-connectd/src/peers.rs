@@ -169,6 +169,13 @@ impl Peers {
         })
     }
 
+    pub fn clipboard_scope(&self, id: &str) -> Option<(u64, bool)> {
+        let state = self.lock();
+        let phone = state.devices.first().filter(|p| p["device_id"] == id)?;
+        let settings = &phone["phone_switches"];
+        (settings["clipboard"] != false).then_some((state.epoch, settings["html"] != false))
+    }
+
     pub fn select(&self, id: &str) -> bool {
         let id = id.to_ascii_uppercase();
         let mut state = self.lock();

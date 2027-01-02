@@ -260,7 +260,7 @@ impl Inbox {
         &self,
         device: String,
         epoch: u64,
-        generation: std::time::SystemTime,
+        generation: clipboard::Permit,
         peers: SharedPeers,
         bridge: clipboard::ClipboardBridge,
     ) -> Receipt {
@@ -287,7 +287,7 @@ impl Drop for Inbox {
 pub struct Receipt {
     device: String,
     epoch: u64,
-    generation: std::time::SystemTime,
+    generation: clipboard::Permit,
     peers: SharedPeers,
     bridge: clipboard::ClipboardBridge,
     revision: u64,
@@ -389,11 +389,10 @@ pub async fn on_receipt(ticket: transfers::Ticket, check: Receipt) {
     let current = || {
         check.peers.selected(&check.device) == Some(check.epoch)
             && check.newest.load(std::sync::atomic::Ordering::SeqCst) == check.sequence
-            && clipboard::local_generation() == Some(check.generation)
             && check.root == paths::download_dir()
             && crate::databus::DataBusMsg::read_sync_switches().2
     };
-    if !current() {
+    if !current() || check.bridge.permit().await != Some(check.generation) {
         return;
     }
     if let Ok(Ok(png)) =
@@ -402,7 +401,7 @@ pub async fn on_receipt(ticket: transfers::Ticket, check: Receipt) {
         if current() {
             check
                 .bridge
-                .set_image_if_current(&png, Some(check.revision))
+                .set_image_if_current(&png, Some(check.revision), check.generation)
                 .await;
         }
     }
