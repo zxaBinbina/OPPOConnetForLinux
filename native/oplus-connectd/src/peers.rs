@@ -16,6 +16,7 @@ struct State {
     // Foreground first. Keep connection order for deterministic failover.
     devices: Vec<Value>,
     epoch: u64,
+    topics: crate::databus_events::Topics,
 }
 
 pub struct Peers {
@@ -38,6 +39,7 @@ impl Drop for Connection {
             .first()
             .is_some_and(|p| p["device_id"] == self.id);
         state.devices.retain(|p| p["device_id"] != self.id);
+        state.topics.remove(&self.id);
         self.peers.publish(&mut state, was_selected);
     }
 }
@@ -79,11 +81,7 @@ impl Peers {
                 &json!({"cast_active":false,"expand_active":false}),
             );
             self.write("oplus-connectd-files.json", &json!({}));
-            if let Some(cache) = crate::DATABUS_REPLAY_CACHE.get() {
-                if let Ok(mut cache) = cache.lock() {
-                    cache.clear();
-                }
-            }
+            state.topics.select(state.devices.first().and_then(|p|p["device_id"].as_str()), state.epoch);
         }
         let first = state.devices.first();
         self.any.store(first.is_some(), Ordering::SeqCst);
@@ -176,9 +174,19 @@ impl Peers {
         true
     }
 
+    pub fn subscribe_topics(&self) -> crate::databus_events::Subscription {
+        self.lock().topics.subscribe()
+    }
+
+    pub fn live_topic(&self, id: &str, kind: u8, text: &str) {
+        self.lock().topics.live(id, kind, text);
+    }
+
     pub fn cast_apps(&self, id: &str, update: crate::cast_apps::Update) {
         let mut state = self.lock();
-        let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) else { return };
+        let Some(index) = state.devices.iter().position(|p| p["device_id"] == id) else { return };
+        state.topics.apps(id, &update);
+        let entry = &mut state.devices[index];
         let (key, value) = match update {
             crate::cast_apps::Update::Port(port) => ("cast_app_port", json!(port)),
             crate::cast_apps::Update::Recent(names) => ("recent_apps", json!(names)),
@@ -194,9 +202,11 @@ impl Peers {
             return;
         }
         let mut state = self.lock();
-        let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) else {
+        let Some(index) = state.devices.iter().position(|p| p["device_id"] == id) else {
             return;
         };
+        state.topics.status(id, &update);
+        let entry = &mut state.devices[index];
         let mut changed = false;
         if let Some((level, charging)) = update.battery {
             let battery = json!({"level":level, "charging":charging});
@@ -205,7 +215,16 @@ impl Peers {
                 changed = true;
             }
         }
-        if let Some(switches) = update.switches {
+        if let Some(mut switches) = update.switches {
+            // Android may report a single switch without resending the
+            // capabilities from the initial status message.
+            if let Some(previous) = entry["phone_switches"].as_object() {
+                for (key, value) in previous {
+                    if switches.get(key).is_none() {
+                        switches[key] = value.clone();
+                    }
+                }
+            }
             if entry["phone_switches"] != switches {
                 entry["phone_switches"] = switches;
                 changed = true;

@@ -44,6 +44,7 @@ mod usb;
 mod clipboard;
 mod clipboard_html;
 mod databus;
+mod databus_events;
 mod notifications;
 mod oaf;
 mod oshare;
@@ -68,10 +69,6 @@ type SharedPeers = Arc<peers::Peers>;
 type SharedStore = Arc<RwLock<store::PairedDeviceStore>>;
 
 static OSHARE_RX_TX: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>> =
-    std::sync::OnceLock::new();
-static DATABUS_RX_TX: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>> =
-    std::sync::OnceLock::new();
-static DATABUS_REPLAY_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
     std::sync::OnceLock::new();
 
 #[derive(Parser, Debug)]
@@ -2239,7 +2236,7 @@ async fn serve_datatrans(
                                                                                         peers.selected(&oshare_router.peer_device_id));
                                                                                 }
                                                                             }
-                                                                            if Some(msg.local_src) == peer_dev_id {
+                                                                            if connection.is_some() && Some(msg.local_src) == peer_dev_id {
                                                                                 let id = &oshare_router.peer_device_id;
                                                                                 if let Some(on) = key_mouse::screen(&payload_str,id) {
                                                                                     phone_display.update(Some(on), None);
@@ -2253,76 +2250,11 @@ async fn serve_datatrans(
                                                                                     peers.status(id,update);
                                                                                 }
                                                                             }
-                                                                            cast_apps::receive(&peers, &oshare_router.peer_device_id, &payload_str,
-                                                                                oshare_router.usb.as_deref()).await;
-                                                                            if let Some(tx) = DATABUS_RX_TX.get().filter(|_| !drag && !notifications::private_topic(&payload_str)
-                                                                                && peers.selected(&oshare_router.peer_device_id).is_some()) {
-                                                                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload_str) {
-                                                                                    let topic = v
-                                                                                        .get("dbs_msg_topic")
-                                                                                        .and_then(|t| t.get("dbs_topic_name"))
-                                                                                        .and_then(|s| s.as_str())
-                                                                                        .unwrap_or("");
-                                                                                    let inner = v
-                                                                                        .get("dbs_msg_payload")
-                                                                                        .and_then(|s| s.as_str())
-                                                                                        .unwrap_or("");
-                                                                                    if !topic.is_empty() && !inner.is_empty() {
-                                                                                        let ev = serde_json::json!({
-                                                                                            "topic_name": topic,
-                                                                                            "topic_message": inner,
-                                                                                        })
-                                                                                        .to_string();
-                                                                                        if inner.contains("all_recent_app")
-                                                                                            || inner.contains("batteryInfo")
-                                                                                            || inner.contains("switchStatus")
-                                                                                            || inner.contains("http_msg")
-                                                                                        {
-                                                                                            if let Some(cache) = DATABUS_REPLAY_CACHE.get() {
-                                                                                                if let Ok(mut guard) = cache.lock() {
-                                                                                                    if guard.len() > 24 {
-                                                                                                        guard.remove(0);
-                                                                                                    }
-                                                                                                    guard.push(ev.clone());
-                                                                                                }
-                                                                                            }
-                                                                                        }
-                                                                                        let _ = tx.send(ev);
-                                                                                    } else if msg.msg_type == databus::DataBusMsg::MSG_TYPE_DATASYNC
-                                                                                        && Some(msg.local_src) == peer_dev_id
-                                                                                        && v.get("data_sync_msg_module").and_then(|m| m.as_i64()) == Some(15001) {
-                                                                                        if let Some(ds_str) = v.get("data_sync_msg_payload").and_then(|s| s.as_str()) {
-                                                                                            if let Ok(ds_val) = serde_json::from_str::<serde_json::Value>(ds_str) {
-                                                                                                if let Some(bat) = ds_val.get("batteryInfo") {
-                                                                                                    let level = bat.get("batteryLevel").and_then(|x| x.as_i64()).unwrap_or(0);
-                                                                                                    let charging = bat.get("batteryCharging").and_then(|x| x.as_i64()).unwrap_or(0);
-                                                                                                    let val_str = serde_json::json!({
-                                                                                                        "type_from": 100,
-                                                                                                        "batteryLevel": level,
-                                                                                                        "batteryCharging": charging,
-                                                                                                    }).to_string();
-                                                                                                    let inner_bat = serde_json::json!({
-                                                                                                        "key": "batteryInfo",
-                                                                                                        "value": val_str,
-                                                                                                    }).to_string();
-                                                                                                    let ev = serde_json::json!({
-                                                                                                        "topic_name": "Oplus_MacConnect",
-                                                                                                        "topic_message": inner_bat,
-                                                                                                    }).to_string();
-                                                                                                    if let Some(cache) = DATABUS_REPLAY_CACHE.get() {
-                                                                                                        if let Ok(mut guard) = cache.lock() {
-                                                                                                            if guard.len() > 24 {
-                                                                                                                guard.remove(0);
-                                                                                                            }
-                                                                                                            guard.push(ev.clone());
-                                                                                                        }
-                                                                                                    }
-                                                                                                    let _ = tx.send(ev);
-                                                                                                }
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                }
+                                                                            if connection.is_some() && Some(msg.local_src) == peer_dev_id && !drag
+                                                                                && matches!(msg.msg_type, databus::DataBusMsg::MSG_TYPE_DBS | databus::DataBusMsg::MSG_TYPE_DBS_BROADCAST) {
+                                                                                let id = &oshare_router.peer_device_id;
+                                                                                peers.live_topic(id, msg.msg_type, &payload_str);
+                                                                                cast_apps::receive(&peers, id, &payload_str, oshare_router.usb.as_deref()).await;
                                                                             }
                                                                             if msg.msg_type == databus::DataBusMsg::MSG_TYPE_HELLO {
                                                                                 let pc_id = paths::device_id_bytes();
@@ -3551,12 +3483,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let (databus_rx_tx, _) = tokio::sync::broadcast::channel::<String>(256);
-    let _ = DATABUS_RX_TX.set(databus_rx_tx.clone());
-    let _ = DATABUS_REPLAY_CACHE.set(std::sync::Mutex::new(Vec::new()));
     let connect_coord = discovery::ConnectCoordinator::new();
     {
         let databus_rx_srv = databus_rx_tx.clone();
         let disc_srv = discovery_reg.clone();
+        let bus_peers = peers.clone();
         tokio::spawn(async move {
             let sock_path = paths::runtime_file("oplus-connectd-databus.sock");
             let _ = std::fs::remove_file(&sock_path);
@@ -3564,30 +3495,11 @@ async fn main() -> anyhow::Result<()> {
                 Ok(listener) => {
                     info!("DataBus JSON bridge listening on {sock_path:?}");
                     loop {
-                        if let Ok((mut stream, _)) = listener.accept().await {
-                            let mut rx = databus_rx_srv.subscribe();
-                            let cached: Vec<String> = DATABUS_REPLAY_CACHE
-                                .get()
-                                .and_then(|m| m.lock().ok())
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
-                            let disc_snapshot = disc_srv.read().await.snapshot_found_events();
-                            tokio::spawn(async move {
-                                for json_line in cached.into_iter().chain(disc_snapshot.into_iter()) {
-                                    let mut out = json_line.replace('\n', "");
-                                    out.push('\n');
-                                    if stream.write_all(out.as_bytes()).await.is_err() {
-                                        return;
-                                    }
-                                }
-                                while let Ok(json_line) = rx.recv().await {
-                                    let mut out = json_line.replace('\n', "");
-                                    out.push('\n');
-                                    if stream.write_all(out.as_bytes()).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            });
+                        if let Ok((stream, _)) = listener.accept().await {
+                            let rx = databus_rx_srv.subscribe();
+                            let subscription = bus_peers.subscribe_topics();
+                            let discovery = disc_srv.read().await.snapshot_found_events();
+                            tokio::spawn(databus_events::serve(stream, bus_peers.clone(), subscription, discovery, rx));
                         }
                     }
                 }

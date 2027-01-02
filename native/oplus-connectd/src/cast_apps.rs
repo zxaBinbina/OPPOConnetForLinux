@@ -168,18 +168,8 @@ fn parse(id: &str, text: &str) -> Option<Update> {
         return None;
     }
     let outer: Value = serde_json::from_str(text).ok()?;
-    if outer["dbs_msg_topic"]["dbs_topic_name"] != "Oplus_MacConnect" {
-        return None;
-    }
-    let inner: Value = serde_json::from_str(outer["dbs_msg_payload"].as_str()?).ok()?;
-    let body = match &inner["value"] {
-        Value::String(s) => serde_json::from_str::<Value>(s).ok()?,
-        other => other.clone(),
-    };
-    if !body["deviceId"].as_str()?.eq_ignore_ascii_case(id) {
-        return None;
-    }
-    match inner["key"].as_str()? {
+    let (key, body) = crate::device_status::topic(id, &outer)?;
+    match key.as_str() {
         // The address always comes from the authenticated transport. Never
         // connect to a host, URL, or path embedded in an app advertisement.
         "http_msg" => {

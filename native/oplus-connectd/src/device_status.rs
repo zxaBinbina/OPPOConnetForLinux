@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 pub(crate) struct Update {
     pub battery: Option<(u8, bool)>,
     pub switches: Option<Value>,
+    pub wire_switches: Option<serde_json::Map<String, Value>>,
     pub screen: Option<bool>,
     pub locked: Option<bool>,
 }
@@ -41,11 +42,12 @@ fn battery(body: &Value) -> Option<(u8, bool)> {
     (level <= 100).then_some((level as u8, toggle(&body["batteryCharging"])?))
 }
 
-fn capabilities(body: &Value) -> Option<Value> {
+fn capabilities(body: &Value, update: &mut Update) {
     if body["source"] != "phone" {
-        return None;
+        return;
     }
     let mut result = json!({});
+    let mut fields = serde_json::Map::new();
     // The phone reports 1 for enabled. The PC's outbound Notice_*
     // configuration uses a different encoding and must not be echoed back.
     for (field, key) in [
@@ -56,6 +58,7 @@ fn capabilities(body: &Value) -> Option<Value> {
     ] {
         if let Some(on) = toggle(&body[field]) {
             result[key] = json!(on);
+            fields.insert(field.into(), body[field].clone());
         }
     }
     for (field, key) in [
@@ -65,19 +68,28 @@ fn capabilities(body: &Value) -> Option<Value> {
     ] {
         if let Some(version) = number(&body[field]) {
             result[key] = json!(version >= 1000);
+            fields.insert(field.into(), body[field].clone());
         }
     }
     if let Some(version) = number(&body["crossdeviceClipboardVersion"]) {
         result["html"] = json!(version >= 1200);
+        fields.insert(
+            "crossdeviceClipboardVersion".into(),
+            body["crossdeviceClipboardVersion"].clone(),
+        );
     }
     if let Some(mode @ (0 | 1000 | 2000 | 3000)) = number(&body["ScreenShareAbility"]) {
+        fields.insert(
+            "ScreenShareAbility".into(),
+            body["ScreenShareAbility"].clone(),
+        );
         result["keyboard"] = json!(matches!(mode, 1000 | 2000));
         result["expand"] = json!(matches!(mode, 1000 | 3000));
     }
-    result
-        .as_object()
-        .is_some_and(|m| !m.is_empty())
-        .then_some(result)
+    if !fields.is_empty() {
+        update.switches = Some(result);
+        update.wire_switches = Some(fields);
+    }
 }
 
 /// Ordinary phone-originated requests must name this connection as sender.
@@ -169,7 +181,7 @@ pub(crate) fn parse(kind: u8, id: &str, text: &str) -> Option<Update> {
             let (key, body) = topic(id, &serde_json::from_str(text).ok()?)?;
             match key.as_str() {
                 "batteryInfo" if body["type_from"] == 100 => update.battery = battery(&body),
-                "switchStatus" => update.switches = capabilities(&body),
+                "switchStatus" => capabilities(&body, &mut update),
                 _ => return None,
             }
         }
