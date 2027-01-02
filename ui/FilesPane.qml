@@ -223,7 +223,7 @@ Item {
         active: pane.extendedSearch && !pane.notesSearch
         sourceComponent: SearchResults {
             local: pane.scope === "local"
-            onRun: pane.searchIn(pane.scope, query.text)
+            onRun: pane.refine()
         }
     }
 

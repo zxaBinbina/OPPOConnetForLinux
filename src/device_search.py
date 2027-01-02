@@ -14,6 +14,7 @@ from PySide6.QtGui import QDesktopServices
 
 from native_backend import validate_line
 from phone_files import storage_path
+from search_files import change, choose_application, current_path, stamp
 from search_filters import cutoff, matches, normalized, phone_indices, sort_key
 
 
@@ -76,7 +77,7 @@ def _scan(folder, entries, queue, terms, stop, kind, since, counts):
             row = dict(name=entry.name, path=str(folder / entry.name), is_dir=is_dir,
                        mtime=metadata.st_mtime, size=metadata.st_size,
                        kind="本地文件夹" if is_dir else "本地文件",
-                       detail=str(folder), key=(metadata.st_dev, metadata.st_ino))
+                       detail=str(folder), key=stamp(metadata))
             if matches(row, kind, since):
                 counts["matched"] += 1
                 yield row
@@ -219,6 +220,7 @@ class PhoneAnswer:
 class SearchController(QObject):
     changed = Signal()
     _finished = Signal(object, object, str)
+    _chooserFailed = Signal(str)
 
     def __init__(self, owner):
         super().__init__(owner)
@@ -233,6 +235,7 @@ class SearchController(QObject):
         self._timeout.setSingleShot(True)
         self._timeout.timeout.connect(self._expired)
         self._finished.connect(self._done)
+        self._chooserFailed.connect(self.ui.toast.emit)
 
     folder = Property(str, lambda self: str(self._root or "常用文件夹"), notify=changed)
     hint = Property(str, lambda self: self._phone.status if self._phone else self._hint, notify=changed)
@@ -304,6 +307,9 @@ class SearchController(QObject):
         if job is not self._job:
             return
         self._job = None
+        for row in rows:
+            row["sizeLabel"] = "" if row["is_dir"] else self.ui.format_size(row["size"])
+            row["modified"] = time.strftime("%Y/%m/%d %H:%M", time.localtime(row["mtime"]))
         self._results = rows
         self._hint = hint
         self._revision += 1
@@ -342,6 +348,31 @@ class SearchController(QObject):
             self._phone.fail("手机 AI 搜索未能在 30 秒内回复，请稍后重试")
             self.changed.emit()
 
+    @Slot(int, int, str, str, QUrl, result=str)
+    def changeLocal(self, revision, index, action, name, directory):
+        if self._phone or revision != self._revision or not 0 <= index < len(self._results):
+            return "搜索结果已更新，请重新选择"
+        try:
+            change(self._results[index], action, name, directory)
+        except (ValueError, OSError) as exc:
+            return str(exc)
+        self.clear()
+        self.ui.toast.emit({"trash": "已移到回收站", "rename": "已重命名", "move": "已移动"}[action])
+        return ""
+
+    def _choose_application(self, row):
+        try:
+            choose_application(row)
+            return
+        except ImportError:
+            error = "打开方式需要安装 PyGObject"
+        except (ValueError, OSError) as exc:
+            error = str(exc)
+        try:
+            self._chooserFailed.emit(error)
+        except RuntimeError:
+            pass
+
     @Slot(int, int, str)
     def act(self, revision, index, action):
         if revision != self._revision or not 0 <= index < len(self._results):
@@ -366,12 +397,15 @@ class SearchController(QObject):
                     self.ui.goPath(str(PurePosixPath(row["path"]).parent))
                     self.ui.navigate.emit("files")
                 return
-            path = Path(row["path"])
-            info = path.lstat()
-            if (info.st_dev, info.st_ino) != row["key"] or path.is_symlink():
-                raise ValueError("文件已改变，请重新搜索")
+            path = current_path(row)
             if action == "send":
                 self.ui.uploadTo([QUrl.fromLocalFile(str(path))], "")
+            elif action == "copy":
+                if not self.ui.desktopFiles.copy_local(path):
+                    raise ValueError("未能复制到剪贴板")
+            elif action == "choose" or (action == "open" and not row["is_dir"] and not self.ui.canOpenFile(path.name)):
+                threading.Thread(target=self._choose_application, args=(row,), name="desktop-open-with",
+                                 daemon=True).start()
             elif action in ("locate", "open"):
                 target = path.parent if action == "locate" else path
                 if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):

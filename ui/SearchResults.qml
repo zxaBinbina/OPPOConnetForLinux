@@ -10,6 +10,10 @@ ColumnLayout {
     signal run()
     readonly property var search: backend.search
     spacing: 10
+    LocalSearchDialog {
+        id: localDialog
+        onRefresh: pane.run()
+    }
     DownloadVerification {
         id: verification
         onExternalConfirmed: (revision, index) => pane.search.act(revision, index, "verified")
@@ -93,7 +97,7 @@ ColumnLayout {
                     OText { Layout.fillWidth: true; text: row.entry.name }
                     OText {
                         Layout.fillWidth: true; font.pixelSize: 12; color: Theme.muted; elide: Text.ElideMiddle
-                        text: row.entry.kind + "   " + row.entry.detail
+                        text: (pane.local ? row.entry.modified : row.entry.kind) + "   " + row.entry.detail
                     }
                 }
                 OButton { visible: !!row.entry.path; quiet: true; text: "所在目录"; onClicked: row.act("locate") }
@@ -101,6 +105,29 @@ ColumnLayout {
                     visible: pane.local; quiet: true
                     text: "发送"; reason: !backend.uploadReady ? "手机文件传输尚未就绪" : ""
                     onClicked: row.act("send")
+                }
+                OButton {
+                    visible: pane.local
+                    objectName: "localMore-" + row.modelData.idx
+                    artwork: "more_menu_header.svg"; hint: "更多操作"; quiet: true
+                    onClicked: localActions.open()
+                    OMenu {
+                        id: localActions
+                        x: parent.width - width
+                        y: parent.height + 4
+                        entries: [
+                            {key:"choose", label:"打开方式", reason:row.entry.is_dir ? "请选择文件" : ""},
+                            {key:"copy", label:"复制"},
+                            {key:"rename", label:"重命名"},
+                            {key:"move", label:"移动到…"},
+                            {key:"details", label:"详细信息"},
+                            {key:"trash", label:"移到回收站", danger:true}
+                        ]
+                        onPicked: key => {
+                            if (key === "choose" || key === "copy") row.act(key)
+                            else localDialog.prepare(key, row.modelData)
+                        }
+                    }
                 }
                 OButton {
                     objectName: "searchResult-" + row.modelData.idx

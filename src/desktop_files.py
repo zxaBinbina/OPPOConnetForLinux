@@ -78,6 +78,9 @@ class DesktopFiles(QObject):
             self.changed.emit()
         return True
 
+    def copy_local(self, path):
+        return self._send(None, [path], "copy")
+
     @Slot(QObject, str, str)
     def saved(self, window, ident, action):
         queue = self.ui.transfer_queue

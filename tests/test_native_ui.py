@@ -1770,6 +1770,51 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("resetFilters")
             self.assertEqual(self.item("fileGrid").property("count"), 2)
 
+        def test_search_local_actions_recheck_selection_and_preserve_existing_files(self):
+            self.win.resize(880, 620)
+            folder = self.paths.downloads
+            folder.mkdir()
+            original = folder / "旅行计划.PDF"
+            original.write_bytes(b"sample")
+            occupied = folder / "已存在.txt"
+            occupied.write_text("保留")
+            self.ctrl.search.choose(QUrl.fromLocalFile(str(folder)))
+            self.click("openSearch")
+            self.item("sideQuery").setProperty("text", "旅行")
+            self.click("side-local")
+            self.wait_search()
+            self.click("localMore-0")
+            self.click("menu-details", wait=170)
+            self.assertIn("6 B", self.item("localInfo").property("text"))
+            self.screenshot("local-details")
+            self.click("localApply", wait=180)
+            self.click("localMore-0")
+            with patch.object(self.ctrl.desktopFiles, "copy_local", return_value=True) as export:
+                self.click("menu-copy")
+                export.assert_called_once_with(original)
+            self.click("localMore-0")
+            self.click("menu-rename", wait=160)
+            self.item("localRename").setProperty("text", occupied.name)
+            self.click("localApply")
+            self.assertIn("同名", self.item("localError").property("text"))
+            self.assertEqual(occupied.read_text(), "保留")
+            self.screenshot("local-conflict")
+            self.item("localRename").setProperty("text", "旅行安排.pdf")
+            self.click("localApply", wait=180)
+            self.wait_search()
+            renamed = folder / "旅行安排.pdf"
+            self.assertEqual(renamed.read_bytes(), b"sample")
+            self.assertFalse(original.exists())
+            self.assertEqual(self.ctrl.search.results[0]["name"], renamed.name)
+            self.click("localMore-0")
+            self.click("menu-trash", wait=180)
+            self.assertTrue(renamed.exists())
+            renamed.write_text("有修改")
+            self.click("localApply")
+            self.assertIn("已改变", self.item("localError").property("text"))
+            self.assertEqual(renamed.read_text(), "有修改")
+            self.escape()
+
         def test_search_offline_folder_and_ordered_phone_answer(self):
             self.win.resize(880, 620)
             folder = self.paths.downloads
