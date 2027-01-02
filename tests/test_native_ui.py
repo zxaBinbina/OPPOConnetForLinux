@@ -1988,6 +1988,51 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.ctrl._clear_files()
             self.assertFalse(self.ctrl.search.answer)
 
+        def test_destination_picker_confirms_copy_and_preserves_the_original_directory(self):
+            self.device()
+            self.click("card-files")
+            self.click("category-0")
+            c = self.ctrl
+            c._active_device, c._selection = "112233445566", 88
+            state = dict(connected=True, selection=88, device_id=c._active_device, multi_device=True,
+                         file_ready=False, management_ready=True)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            c.update(c.connectionChanged, multiDevice=True, managementReady=True, fileReady=False)
+            root = "/storage/emulated/0"
+            c.update(c.filesChanged, files=[dict(name="报告.pdf", path=root+"/报告.pdf", is_dir=False,
+                     typeLabel="PDF", modified="", bucket="", sizeLabel="")])
+            QTest.qWait(100)
+            with patch.object(c, "write_file_request", return_value=True) as write:
+                def answer(path, children):
+                    req = write.call_args.args[0]
+                    self.assertEqual(req["api"], "file.select.path")
+                    self.assertEqual(req["body"]["filePath"], path)
+                    rows = [dict(fileType="files",filePath=path+"/"+name) for name in children]
+                    c.phoneFolders.handle(req["sessionId"], req | dict(result=dict(data=dict(
+                        result=rows, pageNo=1, total=len(rows), currentPath=path))))
+                    QTest.qWait(110)
+                self.click("entry-0", button=Qt.RightButton)
+                self.click("menu-copyTo", wait=200)
+                self.assertFalse(self.item("useFolder").isEnabled())
+                answer(root, ["DCIM","Download","Documents","Pictures","Music"])
+                self.screenshot("file-destination")
+                self.click("destination-2")
+                answer(root+"/Documents", [])
+                self.assertTrue(self.item("useFolder").isEnabled())
+                self.assertEqual(self.item("folderPath").property("text"), root+"/Documents")
+                self.click("folderUp")
+                answer(root, ["DCIM", "Documents"])
+                self.click("destination-1")
+                answer(root+"/Documents", [])
+                self.click("keepBoth")
+                self.assertFalse(c.fileBusy)
+                self.click("useFolder")
+                self.assertTrue(c.fileBusy)
+                req = write.call_args.args[0]
+                self.assertEqual((req["api"], req["body"]["targetFileInfo"]["data"], req["body"]["conflictPolicy"]),
+                                 ("file.operate", root+"/Documents", 1))
+                self.assertEqual((c.remotePath, c.files[0]["name"]), (root,"报告.pdf"))
+
         def test_file_dynamic_sources_counts_and_detail_follow_phone(self):
             self.device()
             c = self.ctrl

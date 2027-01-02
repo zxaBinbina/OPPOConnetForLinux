@@ -144,6 +144,8 @@ Item {
     function operate(action) {
         if (action === "duplicate" || action === "cut")
             backend.fileAction(action, selected, "", backend.fileRevision)
+        else if (backend.multiDevice && (action === "move" || action === "copy"))
+            destination.prepare(action, selected, pane.entry?.name || "")
         else phoneDialog.prepare(action, selected, pane.entry?.name || "")
     }
     Shortcut { sequence: "Ctrl+Shift+N"; enabled: !pane.folderReason && !phoneDialog.visible; onActivated: pane.operate("new") }
@@ -154,6 +156,7 @@ Item {
     Shortcut { sequence: "F2"; enabled: pane.actionKeys && !!pane.entry && !pane.trash; onActivated: pane.operate("rename") }
     Shortcut { sequence: "Delete"; enabled: pane.actionKeys; onActivated: pane.operate(pane.trash ? "purge" : "delete") }
     PhoneFileDialog { id: phoneDialog }
+    PhoneFolders { id: destination }
     onSearchingChanged: if (!searching) {
         scope = "phone"
         filters.reset()
@@ -725,6 +728,7 @@ Item {
             {key:"copy", label:"打开下载副本", reason:pane.copyReason},
             {key:"copyLocal", label:"复制电脑副本", reason:pane.selectionReason},
             {key:"rename", label:"重命名", reason:pane.selectionReason || (!pane.entry ? "请选择单个项目" : "")},
+            ...(backend.multiDevice ? [{key:"copyTo", label:"复制到…", reason:pane.selectionReason}] : []),
             {key:"move", label:"移动到…", reason:pane.selectionReason},
             {key:"delete", label:"删除", danger:true, reason:pane.selectionReason},
             {key:"details", label:"详细信息", reason: !pane.entry ? "请选择单个项目" : ""}
@@ -734,6 +738,7 @@ Item {
             if (key === "download") pane.saveSelection()
             if (key === "edit") pane.editSelection()
             if (key === "copy") backend.openCopy(pane.selected[0])
+            if (key === "copyTo") pane.operate("copy")
             if (key === "copyLocal") pane.exportCopies("copy")
             if (key === "details" && pane.entry && pane.metadata.inspect(pane.selected[0], backend.fileRevision)) details.open()
             if (["duplicate","cut","move","rename","delete","restore","purge"].includes(key)) pane.operate(key)

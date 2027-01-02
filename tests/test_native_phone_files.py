@@ -130,6 +130,87 @@ class WorkspaceLoopback(unittest.TestCase):
         self.peer.sendall((wire + "\n").encode())
         self.assertTrue(self.c.oshare.waitForReadyRead(500))
 
+    def folder_picker(self, action="copy"):
+        c = self.c
+        state = dict(device_id=DEVICE, connected=True, selection=8, multi_device=True,
+                     management_ready=True, file_ready=False)
+        self.state.write_text(json.dumps(state))
+        c._selection = 8
+        c.data.update(multiDevice=True, fileReady=False, managementReady=True)
+        picker = c.phoneFolders
+        self.assertTrue(picker.begin(action, [0], c.fileRevision))
+        req = self.read()
+        self.assertEqual(req["api"], "file.select.path")
+        self.assertEqual(req["body"], dict(deviceId=DEVICE, filePath=PHONE_ROOT, pageNo=1, pageSize=50, sortOrder=0))
+        self.assertFalse(c.fileBusy)
+        return picker, req, state
+
+    def test_destination_pagination_filters_nonfolders_and_keeps_main_selection(self):
+        p, req, state = self.folder_picker()
+        def listing(page, rows, total, path=PHONE_ROOT):
+            return dict(code=200, data=dict(currentPath=path, pageNo=page, result=rows, total=total))
+        dirs = [dict(filePath=f"{PHONE_ROOT}/folder{i}", fileType="files") for i in range(50)]
+        self.send(req, listing(1, dirs, 55), deviceId=DEVICE)
+        self.assertEqual((p.page, p.valid, p.hasNext, len(p.folders)), (1, True, True, 50))
+        p.turn(1)
+        req = self.read()
+        self.assertEqual(req["body"]["pageNo"], 2)
+        self.assertFalse(p.submit(PHONE_ROOT, 1, False))
+        rows = [dict(filePath=f"{PHONE_ROOT}/文件", fileType="text"),
+                dict(filePath=f"{PHONE_ROOT}/.hidden", fileType="files"),
+                dict(filePath=f"{PHONE_ROOT}/Android/data", fileType="files"),
+                dict(filePath=f"{PHONE_ROOT}/d/nested", fileType="files"),
+                dict(filePath=f"{PHONE_ROOT}/文档", fileType="files")]
+        self.send(req, listing(2, rows, 55), deviceId=DEVICE)
+        path = PHONE_ROOT + "/文档"
+        self.assertEqual(p.folders, [dict(name="文档", path=path)])
+        self.assertFalse(p.hasNext)
+        p.browse(path)
+        req = self.read()
+        self.send(req, listing(1, [], 0, path), deviceId=DEVICE)
+        self.assertTrue(p.valid and p.canGoUp)
+        self.assertEqual((self.c.files, self.c.fileRevision, self.c.pageNumber), ([FILE], 0, 1))
+        self.assertFalse(p.submit(path, 2, False))
+        self.assertTrue(p.submit(path, 1, False))
+        operation = self.read()
+        self.assertEqual(operation["api"], "file.operate")
+        body = operation["body"]
+        self.assertEqual((body["operateType"], body["conflictPolicy"], body["targetFileInfo"]["data"]), (3, 1, path))
+        self.assertEqual(body["sourceFileInfo"][0]["data"], FILE["path"])
+
+    def test_picker_never_uses_fallback_root_or_earlier_request(self):
+        p, first, state = self.folder_picker("move")
+        unused = dict(data=dict(currentPath=PHONE_ROOT, pageNo=1, result=[], total=0))
+        p.browse(PHONE_ROOT+"/文档")
+        second = self.read()
+        self.send(first, unused, deviceId=DEVICE)
+        self.assertTrue(p.loading)
+        self.send(second, unused, deviceId="other")
+        self.assertTrue(p.loading)
+        self.send(second, unused, deviceId=DEVICE)
+        self.assertFalse(p.valid or p.loading)
+        self.assertIn("其他目录", p.error)
+        self.assertFalse(p.submit(PHONE_ROOT, 1, False))
+        p.browse(PHONE_ROOT)
+        self.read()
+        p.tick(time.monotonic() + 15)
+        self.assertIn("超时", p.error)
+        self.assertFalse(p.submit(PHONE_ROOT+"/Android/obb/data", 1, True))
+        self.assertTrue(p.submit(PHONE_ROOT+"/相册", 3, True))
+        move = self.read()["body"]
+        self.assertEqual((move["operateType"], move["conflictPolicy"]), (4, 3))
+
+    def test_picker_loses_authority_when_owner_or_selection_changes(self):
+        p, req, state = self.folder_picker("move")
+        path = PHONE_ROOT+"/文档"
+        self.state.write_text(json.dumps(state | dict(selection=9)))
+        self.assertFalse(p.submit(path, 1, True))
+        self.state.write_text(json.dumps(state))
+        self.c.update(self.c.filesChanged, files=[FILE | dict(name="changed")])
+        self.assertFalse(p.submit(path, 1, True))
+        self.assertFalse(self.c.fileBusy or p.valid)
+        self.assertEqual(p.folders, [])
+
     def metadata(self):
         state = dict(device_id=DEVICE, connected=True, selection=8, multi_device=True,
                      management_ready=True, file_ready=False)

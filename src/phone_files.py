@@ -45,7 +45,7 @@ def storage_path(raw, *, root_allowed=False):
     return str(path)
 
 
-def file_operation_request(device, action, items, directory=PHONE_ROOT, value=""):
+def file_operation_request(device, action, items, directory=PHONE_ROOT, value="", *, conflict=None):
     if action not in OPERATIONS:
         raise ValueError("未知文件操作")
     if (len(items) > 200 or (action == "new" and items) or (action != "new" and not items)
@@ -88,7 +88,11 @@ def file_operation_request(device, action, items, directory=PHONE_ROOT, value=""
                 raise ValueError("不能复制或移动到自身或子目录")
             if action == "move" and target == PurePosixPath(path).parent:
                 raise ValueError("文件已在该目录中")
-        body.update(targetFileInfo={"data": str(target)}, conflictPolicy=3 if action == "copy" else 1)
+        if conflict is None:
+            conflict = 3 if action == "copy" else 1
+        if type(conflict) is not int or conflict not in (1, 3):
+            raise ValueError("请选择保留两者或跳过同名项目")
+        body.update(targetFileInfo={"data": str(target)}, conflictPolicy=conflict)
     elif action in ("delete", "purge"):
         body["option"] = 2 if action == "delete" else 3
     return management_request(device, "file.operate", body)
@@ -177,7 +181,7 @@ class FileWorkspace:
             raise ValueError("文件列表已更新，请重新选择")
         return [ui.files[i].copy() for i in indices]
 
-    def perform(self, action, indices, value, revision, now):
+    def perform(self, action, indices, value, revision, now, *, conflict=None):
         ui = self.ui
         if revision != ui.fileRevision or not ui.managementReady or not ui._active_device or ui.loading:
             raise ValueError("文件列表或连接已改变，请重新选择")
@@ -210,7 +214,8 @@ class FileWorkspace:
             editing.extend(ui.transfer_queue.pending_writes(ui._active_device))
             if any(PurePosixPath(name).is_relative_to(i["path"]) for name in editing for i in items):
                 raise ValueError("请先停止编辑监听，并等待相关回写结束或取消传输")
-        req = file_operation_request(ui.active_file_device(management=True), action, items, ui.remotePath, value)
+        req = file_operation_request(ui.active_file_device(management=True), action, items, ui.remotePath, value,
+                                     conflict=conflict)
         if not ui.write_file_request(req):
             raise ValueError("手机文件通道不可用，请重新连接")
         self.pending = (req["sessionId"], action, now + 60)
