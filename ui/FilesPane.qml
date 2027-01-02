@@ -525,7 +525,7 @@ Item {
                     id: image
                     objectName: "file-icon-" + cell.modelData
                     property string thumbnail: ""
-                    readonly property string requestKey: backend.fileRevision + "/" + cell.modelData
+                    readonly property string requestKey: backend.fileRevision + "/" + cell.modelData + "/" + backend.fileReady
                     function loadThumbnail() {
                         thumbnail = cell.file.path ? backend.fileThumbnail(cell.modelData, backend.fileRevision) : ""
                     }

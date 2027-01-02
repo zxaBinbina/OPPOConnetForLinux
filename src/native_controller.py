@@ -22,7 +22,7 @@ from native_backend import (
     edit_upload_command,
     file_command,
     file_list_request,
-    normalize_file_response,
+    listing_position, normalize_file_response,
     send_control,
 )
 from oppo_account import (
@@ -729,12 +729,14 @@ class NativeController(QObject):
             path, page = request
             try:
                 items = normalize_file_response(message, path, recycle_bin=self.fileCategory == 1001)
+                page, has_next = listing_position(message, page, len(items))
+                self.thumbnails.listed(items, path, page)
                 if self.fileSort == 0:
                     items.sort(key=lambda item: (not item["is_dir"], item["name"].casefold()))
                 self.describe_files(items)
                 if not items and page > 1 and self.request_files(page - 1):
                     continue
-                self.update(self.filesChanged, files=items, remotePath=path, pageNumber=page, hasNextPage=len(items) >= 200,
+                self.update(self.filesChanged, files=items, remotePath=path, pageNumber=page, hasNextPage=has_next,
                             loading=False, fileHint=f"共 {len(items)} 项")
             except ValueError as error:
                 self.update(self.filesChanged, loading=False, fileHint=str(error))

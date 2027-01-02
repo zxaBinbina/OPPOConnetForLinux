@@ -285,9 +285,10 @@ def send_control(paths: NativePaths, command: str) -> None:
 
 FILE_CATEGORIES = {2048, 1, 4, 2, 3, 32, 16, 512, 513, 64, 1004, 1005, 256, 1001, 2050}
 FILE_SOURCES = {512: "com.tencent.mm", 513: "com.tencent.mobileqq"}
+FILE_PAGE_SIZE = 200
 
 
-def file_list_request(device_id: str, path: str, page: int = 1, page_size: int = 200,
+def file_list_request(device_id: str, path: str, page: int = 1, page_size: int = FILE_PAGE_SIZE,
                       *, category: int = 0, bucket: str = "", sort_order: int = 0) -> dict:
     validate_line(path)
     if not path.startswith("/") or ".." in PurePosixPath(path).parts or page < 1 or page_size < 1:
@@ -315,7 +316,7 @@ def file_list_request(device_id: str, path: str, page: int = 1, page_size: int =
             "sessionId": f"linux-{uuid.uuid4().hex}"}
 
 
-def normalize_file_response(message: dict, path: str, *, recycle_bin: bool = False) -> list[dict]:
+def file_response_rows(message: dict) -> list[dict]:
     status = message.get("statusCode", message.get("status", 0))
     if str(status) not in ("0", "200"):
         raise ValueError(f"手机文件接口返回 {status}：{message.get('message', message.get('msg', '请求失败'))}")
@@ -327,6 +328,25 @@ def normalize_file_response(message: dict, path: str, *, recycle_bin: bool = Fal
         data = data.get("result", data.get("list", []))
     if not isinstance(data, list):
         raise ValueError("手机返回了无法识别的文件列表。")
+    return data
+
+
+def listing_position(message, requested, count):
+    """ColorOS may clamp a page request to the last existing page."""
+    result = message.get("result")
+    data = result.get("data") if isinstance(result, dict) else None
+    if isinstance(data, dict):
+        actual, total = data.get("pageNo"), data.get("total")
+        if type(actual) is int and 1 <= actual <= requested:
+            requested = actual
+        start = (requested - 1) * FILE_PAGE_SIZE
+        if type(total) is int and start + count <= total < 2**31:
+            return requested, start + count < total and count >= FILE_PAGE_SIZE
+    return requested, count >= FILE_PAGE_SIZE
+
+
+def normalize_file_response(message: dict, path: str, *, recycle_bin: bool = False) -> list[dict]:
+    data = file_response_rows(message)
     normalized = []
     for item in data:
         if not isinstance(item, dict):

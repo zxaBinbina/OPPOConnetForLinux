@@ -10,15 +10,27 @@ from unittest.mock import patch
 from PySide6.QtCore import QCoreApplication
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from native_backend import NativePaths, PHONE_ROOT, file_list_request, normalize_file_response
+from native_backend import NativePaths, PHONE_ROOT, file_list_request, listing_position, normalize_file_response
 from native_controller import NativeController
 from phone_files import file_operation_request, operation_succeeded, storage_path
+from phone_thumbnails import embedded_image
 
 FILE = dict(name="报告.txt", path=PHONE_ROOT + "/报告.txt", is_dir=False, recycleId=27)
 DEVICE = "112233445566"
 
 
 class FileOperations(unittest.TestCase):
+    def test_last_page_is_not_repeated_for_exact_multiples_and_clamped_requests(self):
+        for page, total, requested, count, expected in (
+                (2, 400, 3, 200, (2, False)), (2, 401, 2, 200, (2, True)),
+                (0, -1, 1, 200, (1, True)), (True, 220, 2, 20, (2, False))):
+            data = {"pageNo": page, "total": total}
+            self.assertEqual(listing_position({"result": {"data": data}}, requested, count), expected)
+
+    def test_inline_thumbnail_rejects_invalid_arrays_and_external_urls(self):
+        for data in ([-129], [256], [0] * 98305, [True], [0.0], ["0"], "https://example.org/", "PHN2Zy8+"):
+            self.assertFalse(embedded_image(data))
+
     def test_recycle_ids_are_specific_to_the_trash_and_preserve_explicit_ids(self):
         path = PHONE_ROOT + "/.FileManagerRecycler/123_报告_副本.txt_temp"
         item = dict(filePath=path, fileName="报告_副本", fileId=422, fileType="txt")
@@ -117,6 +129,76 @@ class WorkspaceLoopback(unittest.TestCase):
         wire = json.dumps(dict(sessionId=req["sessionId"], api=req["api"], result=result, **extra))
         self.peer.sendall((wire + "\n").encode())
         self.assertTrue(self.c.oshare.waitForReadyRead(500))
+
+    def inline_listing(self):
+        c = self.c
+        state = dict(device_id=DEVICE, connected=True, selection=8, multi_device=True,
+                     management_ready=True, file_ready=False)
+        self.state.write_text(json.dumps(state))
+        c._selection = 8
+        c.data.update(multiDevice=True, fileReady=False, managementReady=True)
+        self.assertTrue(c.request_files(2))
+        req = self.read()
+        self.assertFalse(req["body"]["needThumbnail"])
+        rows = [{"fileName": f"{idx}.jpg", "filePath": PHONE_ROOT + f"/{idx}.jpg", "fileSize": 20,
+                 "lastModifyDate": "2026/11/01 18:00:23"} for idx in range(17, 0, -1)]
+        self.send(req, {"data": {"result": rows, "pageNo": 2, "total": 217}}, deviceId=DEVICE)
+        self.assertEqual(c.pageNumber, 2)
+        self.assertFalse(c.hasNextPage or c.thumbnails.enabled)
+        return rows, state
+
+    def test_embedded_preview_batches_follow_raw_order_and_recheck_item_identity(self):
+        from PySide6.QtGui import QImage
+        rows, state = self.inline_listing()
+        received = []
+        c = self.c
+        c.thumbnailReady.connect(lambda *a: received.append(a))
+        path = c.paths.config / "img.png"
+        img = QImage(68, 68, QImage.Format_RGB32)
+        img.fill(0xff4477ee)
+        self.assertTrue(img.save(str(path)))
+        data = [b if b < 128 else b - 256 for b in path.read_bytes()]
+        self.assertTrue(embedded_image(data).startswith("data:image/png;base64,"))
+        idx = [r["name"] for r in c.files].index("17.jpg")
+        self.assertNotEqual(idx, 0)
+        rev = c.fileRevision
+        self.assertFalse(c.fileThumbnail(idx, rev))
+        self.assertFalse(c.fileThumbnail(idx, rev))
+        req = self.read()
+        self.assertTrue(req["body"]["needThumbnail"])
+        self.assertEqual((req["api"], req["body"]["pageNo"], req["body"]["pageSize"]),
+                         ("file.path.list", 26, 8))
+        c.fileThumbnail(0, rev)
+        payload = {"data": {"result": [dict(rows[0], thumbnailData=data),
+                                       dict(rows[1], fileSize=9999, thumbnailData=data),
+                                       dict(rows[-1], thumbnailData=data)]}}
+        self.send(req, payload, deviceId="other")
+        self.assertFalse(received)
+        self.send(req, payload, deviceId=DEVICE)
+        self.assertEqual(received, [(idx, rev, embedded_image(data))])
+        self.assertEqual(c.fileThumbnail(idx, rev), embedded_image(data))
+        self.assertTrue(all("thumbnailData" not in row for row in c.files))
+        req2 = self.read()
+        self.assertEqual(req2["body"]["pageNo"], 28)
+        self.state.write_text(json.dumps(state | {"selection": 9}))
+        self.send(req2, {"data": {"result": [dict(rows[-1], thumbnailData=data)]}}, deviceId=DEVICE)
+        self.assertEqual(len(received), 1)
+        self.assertFalse(c.loading)
+
+    def test_inline_batch_errors_do_not_change_the_main_listing(self):
+        c = self.c
+        self.inline_listing()
+        original = list(c.files)
+        revision = c.fileRevision
+        for name in ("17.jpg", "9.jpg", "1.jpg"):
+            c.fileThumbnail([row["name"] for row in original].index(name), revision)
+        self.send(self.read(), {"code": 403}, deviceId=DEVICE)
+        self.send(self.read(), {"data": {"result": [{}] * 10}}, deviceId=DEVICE)
+        self.assertFalse(c.thumbnails.inline.pending)
+        self.assertEqual((c.files, c.fileRevision), (original, revision))
+        self.assertFalse(c.thumbnails.cache)
+        c._clear_files()
+        self.assertFalse(c.thumbnails.inline.queue)
 
     def test_management_without_transfers_then_late_initialization(self):
         c = self.c
