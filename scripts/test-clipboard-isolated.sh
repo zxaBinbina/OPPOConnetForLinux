@@ -31,6 +31,7 @@ export XDG_CONFIG_HOME="$fixture/config" XDG_DATA_HOME="$fixture/data" XDG_STATE
 export OPPO_CONFIG_DIR="$fixture/config" OPPO_RUNTIME_DIR="$fixture/run" OPPO_DOWNLOAD_DIR="$fixture/downloads"
 mkdir -m 700 "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$OPPO_DOWNLOAD_DIR"
 export OPPO_TEST_PRIVATE_WAYLAND=yes OPPO_TEST_CLIP_BINARY="$binary" LIBGL_ALWAYS_SOFTWARE=1
+export OPPO_TEST_FILE_OFFERS="$PWD/scripts/test-clipboard-files.py"
 export PULSE_SERVER=unix:/dev/null PIPEWIRE_REMOTE=oppo-invalid-test-remote
 cat >"$fixture/verify" <<'SCRIPT'
 #!/usr/bin/env bash
@@ -40,6 +41,7 @@ test -S "$XDG_RUNTIME_DIR/test-wayland"
 "$OPPO_TEST_CLIP_BINARY" --ignored --exact clipboard::tests::wayland_rich_clipboard_fixture \
     --nocapture | tee "$HOME/result"
 grep -q 'test result: ok. 1 passed' "$HOME/result"
+python3 -B "$OPPO_TEST_FILE_OFFERS"
 touch "$HOME/passed"
 SCRIPT
 chmod 700 "$fixture/verify"

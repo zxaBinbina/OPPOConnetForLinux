@@ -23,11 +23,11 @@ pub struct Request {
     pub folder: bool,
     #[serde(default)]
     pub verify_adb: bool,
-    #[serde(default)]
+    #[serde(default, alias = "source_guard")]
     pub edit_guard: Option<EditGuard>,
 }
 
-/// Local-only identity of the copy compared in the editor. It never goes
+/// Local-only identity of an edited copy or reviewed desktop item. It never goes
 /// into a phone request, the status JSON or the persistent history.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,12 +38,19 @@ pub struct EditGuard {
     ctime: (i64, i64),
     mtime: (i64, i64),
     size: u64,
+    #[serde(default)]
+    upload_folder: Option<bool>,
 }
 
 impl EditGuard {
     fn matches(self, st: &std::fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
-        st.is_file() && st.nlink() == 1
+        let correct_type = match self.upload_folder {
+            Some(true) => st.is_dir(),
+            Some(false) => st.is_file(),
+            None => st.is_file() && st.nlink() == 1,
+        };
+        correct_type
             && (st.dev(), st.ino(), st.len()) == (self.dev, self.ino, self.size)
             && (st.ctime(), st.ctime_nsec()) == self.ctime
             && (st.mtime(), st.mtime_nsec()) == self.mtime
@@ -98,9 +105,14 @@ impl Request {
                 && !p.components().any(|c| c == Component::ParentDir)
         };
         ensure!(valid_path(&self.path), "invalid path");
-        if self.edit_guard.is_some() {
-            ensure!(matches!(self.op.as_str(), "put_edit" | "push_edit")
-                    && shared_item(&self.target), "invalid guarded edit");
+        if let Some(guard) = self.edit_guard {
+            if guard.upload_folder.is_some() {
+                ensure!(matches!(self.op.as_str(), "put" | "push")
+                        && shared_item(&format!("{}/item", self.target)), "invalid reviewed upload");
+            } else {
+                ensure!(matches!(self.op.as_str(), "put_edit" | "push_edit")
+                        && shared_item(&self.target), "invalid guarded edit");
+            }
         }
         ensure!(!self.folder || matches!(self.op.as_str(), "get" | "get_album"), "invalid folder request");
         ensure!(!self.verify_adb || self.op == "get", "not a download");
@@ -204,7 +216,7 @@ impl Ticket {
     }
 
     pub fn check_edit_source(&self, st: &std::fs::Metadata) -> Result<()> {
-        ensure!(self.0.edit_guard.is_none_or(|g| g.matches(st)), "edited copy changed");
+        ensure!(self.0.edit_guard.is_none_or(|g| g.matches(st)), "local source changed");
         Ok(())
     }
 

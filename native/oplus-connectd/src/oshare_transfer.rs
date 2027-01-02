@@ -776,6 +776,7 @@ fn prepare_upload(roots: Vec<PathBuf>, sender_name: String, target: &str,
         let base = root.parent().ok_or_else(|| anyhow!("cannot send a filesystem root"))?;
         if let Some(t) = &ticket { t.check()?; }
         let meta = fs::symlink_metadata(&root)?;
+        if let Some(t) = &ticket { t.check_edit_source(&meta)?; }
         let stamp = folder_stream::Stamp::from(&meta);
         let entries = if meta.is_dir() {
             // Both wire formats use the same bounded, no-follow walk. Older

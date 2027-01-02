@@ -7,6 +7,7 @@ import time
 from native_backend import ALBUM_DOWNLOAD as ALBUM, album_directory, save_private_json, valid_download_directory, validate_line
 from phone_files import storage_path
 from desktop_files import file_stamp
+from phone_paste import binding
 
 STATES = {
     "queued": "排队中", "waiting": "等待设备", "running": "正在传输", "confirming": "等待手机确认",
@@ -37,6 +38,8 @@ class TransferQueue:
         self.path = owner.paths.config / "transfer-history.json"
         self.jobs = []
         self.activity = {}
+        # Reviewed clipboard sources and foreground epochs are single-use.
+        self._reviewed = {}
         self.failure_reported = False
         try:
             raw = json.loads(self.path.read_text())
@@ -62,6 +65,7 @@ class TransferQueue:
                 and (job["action"] in ACTIONS or job["action"] == CAST_DROP) and job["state"] in STATES
                 and type(job.get("folder", False)) is bool
                 and type(job.get("guarded", False)) is bool and (not job.get("guarded") or job["action"] == "回写")
+                and type(job.get("pasted", False)) is bool and (not job.get("pasted") or job["action"] == "导入")
                 and (job["action"] != ALBUM or job.get("folder") and album_directory(job["target"]) == job["path"])
                 and ("directory" not in job or valid_download_directory(job["directory"]))
                 and len(job["id"]) == 19 and job["id"].isascii() and job["id"].isdigit()
@@ -70,6 +74,9 @@ class TransferQueue:
                 and Path(job["name"]).name == job["name"])
 
     def publish(self, save=True):
+        if self._reviewed:
+            pending = {j["id"] for j in self.jobs if j["state"] == "queued"}
+            self._reviewed = {ident: binding for ident, binding in self._reviewed.items() if ident in pending}
         # Keep active work even if a large multi-selection fills the history.
         final = [job for job in self.jobs if job["state"] not in ACTIVE | {"queued"}]
         if len(final) > 200:
@@ -88,7 +95,8 @@ class TransferQueue:
                              label=job["label"], state=state, status=text, is_dir=job.get("folder", False),
                              progress=min(1., size / total) if total else -1.,
                              cancel=state in {"queued", "running", "waiting", "confirming"},
-                             retry=state in RETRYABLE and job["action"] != CAST_DROP and not job.get("guarded"),
+                             retry=state in RETRYABLE and job["action"] != CAST_DROP
+                                   and not job.get("guarded") and not job.get("pasted"),
                              saved=bool(job.get("saved")),
                              exportable=state == "done" and bool(job.get("savedStamp"))))
         self.ui.update(self.ui.transfersChanged, transfers=rows,
@@ -106,9 +114,12 @@ class TransferQueue:
         save_private_json(self.path, self.jobs)
 
     def add(self, action, paths, target="", *, device=None, folders=(), verify_adb=False, on_queued=None,
-            buckets=None, edit_guard=None):
+            buckets=None, edit_guard=None, reviewed=None):
         if not paths:
             return False
+        if reviewed is not None and (action != "导入" or not target or set(paths) != set(reviewed)
+                                     or len(paths) != len(reviewed)):
+            raise ValueError("粘贴清单已改变，请重新选择")
         guarded = edit_guard is not None
         if guarded and (action != "回写" or len(paths) != 1 or not on_queued):
             raise ValueError("需要重新核对手机版本")
@@ -179,7 +190,13 @@ class TransferQueue:
                     jobs[-1]["photoCount"] = rows[name].get("photoCount", -1)
             if guarded:
                 jobs[-1]["guarded"] = True
+            if reviewed is not None:
+                if binding(Path(name), self.ui._selection) != reviewed[name]:
+                    raise ValueError("文件已变化，请重新粘贴")
+                jobs[-1].update(pasted=True, folder=reviewed[name]["upload_folder"])
         if jobs:
+            if reviewed is not None:
+                self._reviewed.update((j["id"], reviewed[j["path"]]) for j in jobs)
             self.jobs[0:0] = reversed(jobs)
             if on_queued:
                 # Report the IDs before tick can synchronously fail a command.
@@ -265,6 +282,13 @@ class TransferQueue:
         for j in reversed(self.jobs):
             if j["state"] != "queued":
                 continue
+            source = self._reviewed.get(j["id"])
+            if j.get("pasted") and (not source or source["selection"] != self.ui._selection
+                                    or j["device"] != self.ui._active_device):
+                j["state"] = "interrupted"
+                self.ui.transfer_finished(j)
+                dirty = True
+                continue
             if j.get("guarded") and (not edit or j["id"] != edit[0] or j["device"] in busy
                                      or not self.ui.peer_upload_ready(j["device"])):
                 j["state"] = "interrupted"
@@ -284,6 +308,18 @@ class TransferQueue:
                     continue
                 operation = PUSH[j["action"]]
             req = dict(id=j["id"], device=j["device"], op=operation, path=j["path"], target=j["target"])
+            if source:
+                try:
+                    if (self.ui.active_file_device(upload=True).casefold() != j["device"]
+                            or binding(Path(j["path"]), self.ui._selection) != source):
+                        raise ValueError()
+                except (ValueError, OSError, RuntimeError):
+                    j["state"] = "interrupted"
+                    self.ui.transfer_finished(j)
+                    self.ui.toast.emit("设备或电脑文件已变化，请重新粘贴")
+                    dirty = True
+                    continue
+                req["source_guard"] = source
             if j.get("guarded") and edit[1]:
                 req["edit_guard"] = edit[1]
             if j["id"] == verify_id:
@@ -369,6 +405,8 @@ class TransferQueue:
                 self.activity[ident] = time.monotonic()
             self.publish()
         if action in ("retry", "verify") and j["state"] in RETRYABLE and j["action"] != CAST_DROP:
+            if j.get("pasted"):
+                raise ValueError("请在文件管理中重新粘贴并确认")
             if j.get("guarded"):
                 raise ValueError("请在文件管理中重新核对手机版本")
             if j["action"] == ALBUM:

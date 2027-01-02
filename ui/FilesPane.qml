@@ -54,7 +54,7 @@ Item {
     readonly property var categories: metadata.menu
     readonly property bool observing: visible && !searching && !!Window.window && Window.window.visible
         && Window.window.visibility !== Window.Minimized
-    readonly property bool deferUpdates: selected.length > 0 || editingPath || phoneDialog.visible ||
+    readonly property bool deferUpdates: selected.length > 0 || editingPath || phoneDialog.visible || pasteReview.visible ||
         destination.visible || editReview.visible || albumReview.visible || view.dragging || !view.atYBeginning
     function updateWatch() { if (backend) backend.fileWatch.view(observing, deferUpdates) }
     onObservingChanged: updateWatch()
@@ -185,10 +185,26 @@ Item {
     Shortcut { sequence: "Ctrl+C"; enabled: pane.actionKeys && !pane.trash; onActivated: pane.operate("duplicate") }
     Shortcut { sequence: "Ctrl+Shift+C"; enabled: view.activeFocus && !pane.exportReason && !pane.trash && !phoneDialog.visible; onActivated: pane.exportCopies("copy") }
     Shortcut { sequence: "Ctrl+X"; enabled: pane.actionKeys && !pane.trash; onActivated: pane.operate("cut") }
-    Shortcut { sequence: "Ctrl+V"; enabled: view.activeFocus && !pane.folderReason && !phoneDialog.visible && !!backend.clipboardLabel; onActivated: pane.operate("paste") }
+    readonly property string pasteReason: folderReason || uploadReason
+    function pasteFiles() {
+        if (backend.clipboardLabel) operate("paste")
+        else backend.phonePaste.prepare()
+    }
+    Shortcut {
+        sequence: "Ctrl+V"
+        enabled: view.activeFocus && !pane.folderReason && !phoneDialog.visible && !pasteReview.visible
+        onActivated: pane.pasteFiles()
+    }
+    Shortcut {
+        sequence: "Ctrl+Shift+V"
+        enabled: view.activeFocus && !pane.pasteReason && !phoneDialog.visible && !pasteReview.visible
+        onActivated: backend.phonePaste.prepare()
+    }
     Shortcut { sequence: "F2"; enabled: pane.actionKeys && !!pane.entry && !pane.trash; onActivated: pane.operate("rename") }
     Shortcut { sequence: "Delete"; enabled: pane.actionKeys; onActivated: pane.operate(pane.trash ? "purge" : "delete") }
     PhoneFileDialog { id: phoneDialog }
+    PhonePasteReview { id: pasteReview }
+    onVisibleChanged: if (!visible && backend) backend.phonePaste.clear()
     AlbumFolderReview { id: albumReview }
     EditReview { id: editReview }
     PhoneFolders { id: destination }
@@ -199,6 +215,7 @@ Item {
         backend.endSearch()
     }
     Component.onDestruction: if (backend) {
+        backend.phonePaste.clear()
         backend.fileWatch.view(false, false)
         backend.fileMetadata.setActive(false)
         if (searching) {
@@ -453,8 +470,9 @@ Item {
                 OMenu {
                     id: importMenu
                     y: parent.height + 4; x: parent.width - width
-                    entries: [{key:"file", label:"导入电脑文件"}, {key:"folder", label:"导入电脑文件夹"}]
-                    onPicked: key => pane.chooseUpload(key === "folder")
+                    entries: [{key:"file", label:"导入电脑文件"}, {key:"folder", label:"导入电脑文件夹"},
+                              {key:"pasteLocal", label:"粘贴电脑文件", reason:pane.pasteReason}]
+                    onPicked: key => key === "pasteLocal" ? backend.phonePaste.prepare() : pane.chooseUpload(key === "folder")
                 }
             }
             OButton {
@@ -567,6 +585,7 @@ Item {
                 onTapped: (event, button) => {
                     const p = event.position
                     if (view.indexAt(p.x + view.contentX, p.y + view.contentY) !== -1) return
+                    view.forceActiveFocus()
                     pane.clearSelection()
                     if (button === Qt.RightButton && !pane.offline) {
                         const point = view.mapToItem(pane, p.x, p.y)
@@ -764,13 +783,15 @@ Item {
             {key:"refresh", label:"刷新"}, {key:"all", label:"全选", reason: pane.results.length ? "" : "暂无可选文件"},
             {key:"import", label:"导入电脑文件", reason:pane.trash ? "请先退出最近删除" : pane.uploadReason},
             {key:"folder", label:"导入电脑文件夹", reason:pane.trash ? "请先退出最近删除" : pane.uploadReason},
-            {key:"paste", label:"粘贴", reason:pane.folderReason || (backend.clipboardLabel ? "" : "请先复制或剪切手机文件")},
+            {key:"paste", label:"粘贴手机文件", reason:pane.folderReason || (backend.clipboardLabel ? "" : "请先复制或剪切手机文件")},
+            {key:"pasteLocal", label:"粘贴电脑文件", reason:pane.pasteReason},
             {key:"new", label:"新建文件夹", reason:pane.folderReason}
         ]
         onPicked: key => {
             if (key === "refresh") backend.refreshFiles()
             if (key === "all") pane.selected = pane.results.slice()
             if (key === "import" || key === "folder") pane.chooseUpload(key === "folder")
+            if (key === "pasteLocal") backend.phonePaste.prepare()
             if (key === "new" || key === "paste") pane.operate(key)
         }
     }

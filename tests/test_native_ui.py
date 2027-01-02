@@ -2591,6 +2591,61 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("menu-0")
             self.assertEqual((c.fileSort,c.fileReverse),(0,False))
 
+        def test_phone_paste_in_empty_folder_review_shortcuts_and_menu(self):
+            from PySide6.QtCore import QMimeData, QObject, Signal
+
+            class Clipboard(QObject):
+                dataChanged = Signal()
+                data = QMimeData()
+
+                def mimeData(self):
+                    return self.data
+
+            self.device()
+            self.click("card-files")
+            self.click("category-0")
+            c = self.ctrl
+            c._active_device, c._ready_peers, c._selection, c._tracked = "aa", {"aa"}, 5, True
+            destination = "/storage/emulated/0/Documents"
+            state = dict(connected=True, device_id="AA", selection=5, multi_device=True,
+                         file_ready=True, transfer_api=1, paste_guard_api=1)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            c.update(c.connectionChanged, multiDevice=True, managementReady=True)
+            c.update(c.filesChanged, files=[], remotePath=destination)
+            self.paths.downloads.mkdir(exist_ok=True)
+            file = self.paths.downloads / "出行计划 #1.pdf"
+            file.write_bytes(b"1234")
+            folder = self.paths.downloads / "湖边照片"
+            folder.mkdir()
+            clipboard = Clipboard()
+            clipboard.data.setUrls([QUrl.fromLocalFile(str(p)) for p in (file, folder)])
+            read = self.enterContext(patch("phone_paste.QGuiApplication.clipboard", return_value=clipboard))
+            QTest.qWait(80)
+            self.click("fileGrid")
+            read.assert_not_called()
+            QTest.keyClick(self.win, Qt.Key_V, Qt.ControlModifier)
+            QTest.qWait(180)
+            self.assertEqual(self.item("pasteDestination").property("text"), destination)
+            self.screenshot("phone-paste")
+            clipboard.dataChanged.emit()
+            QTest.qWait(80)
+            self.assertFalse(c.phonePaste.active)
+            self.click("import")
+            self.click("menu-pasteLocal", wait=180)
+            self.assertTrue(c.phonePaste.active)
+            self.escape()
+            self.assertFalse(c.phonePaste.active)
+            self.assertFalse(c.transfer_queue.jobs)
+            c.update(c.fileActionsChanged, clipboardLabel="复制 1 项")
+            self.click("fileGrid")
+            QTest.keyClick(self.win, Qt.Key_V, Qt.ControlModifier | Qt.ShiftModifier)
+            QTest.qWait(180)
+            self.click("sendPhonePaste")
+            self.assertFalse(c.phonePaste.active)
+            self.assertEqual([job["path"] for job in reversed(c.transfer_queue.jobs)], [str(file), str(folder)])
+            self.assertEqual(c.clipboardLabel, "复制 1 项")
+            self.assertEqual(json.loads(self.command.call_args.args[0][9:])["target"], destination)
+
         def test_file_categories_selection_menus_and_search(self):
             self.win.resize(880, 620)
             self.device()

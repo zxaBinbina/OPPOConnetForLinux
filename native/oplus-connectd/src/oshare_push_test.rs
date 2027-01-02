@@ -125,6 +125,79 @@ fn bind_editor_copy(q: &mut Request, selection: u64) -> Result<()> {
 }
 
 #[tokio::test]
+async fn paste_folder_matches_the_reviewed_directory_and_epoch() {
+    isolated_transfer(
+        "oshare::push::tests::paste_folder_matches_the_reviewed_directory_and_epoch".into(),
+        async {
+            use std::os::unix::fs::MetadataExt;
+            let mut r = setup()?;
+            let folder = crate::paths::runtime_file("照片");
+            fs::create_dir_all(folder.join("空"))?;
+            fs::write(folder.join("image.jpg"), b"test")?;
+            let st = fs::symlink_metadata(&folder)?;
+            let raw = json!({
+                "op": "push", "id": "2000000000000000001", "device": DEVICE, "path": folder,
+                "target": "/storage/emulated/0",
+                "source_guard": {
+                    "selection":7, "dev":st.dev(), "ino":st.ino(), "size":st.len(),
+                    "ctime":[st.ctime(),st.ctime_nsec()], "mtime":[st.mtime(),st.mtime_nsec()],
+                    "upload_folder":true
+                }
+            });
+            let q: Request = serde_json::from_value(raw)?;
+            let (ticket, _) = authorize(&mut r, &q).await?;
+            assert!(ticket.accepts_selection(Some(7)));
+            assert_eq!(r.transfers.stale_edits(Some(8)), vec![ticket.id()]);
+            ticket.check_edit_source(&st)?;
+            fs::rename(&folder, crate::paths::runtime_file("old"))?;
+            fs::create_dir(&folder)?;
+            assert!(ticket.check_edit_source(&fs::symlink_metadata(folder)?).is_err());
+            r.fail_transfer(&ticket).await;
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn reviewed_clipboard_file_cannot_be_replaced_during_permission_check() {
+    isolated_transfer(
+        "oshare::push::tests::reviewed_clipboard_file_cannot_be_replaced_during_permission_check".into(),
+        async {
+            use std::os::unix::fs::MetadataExt;
+            let mut r = setup()?;
+            let mut q = request("push", 1, "paste", "/storage/emulated/0/Documents");
+            fs::write(&q.path, b"approved")?;
+            let st = fs::symlink_metadata(&q.path)?;
+            let binding = json!({
+                "selection":8, "dev":st.dev(), "ino":st.ino(), "size":st.len(),
+                "ctime":[st.ctime(),st.ctime_nsec()], "mtime":[st.mtime(),st.mtime_nsec()],
+                "upload_folder":false
+            });
+            q.edit_guard = Some(serde_json::from_value(binding)?);
+            assert!(Request { op:"put".into(), ..q.clone() }.validate(DEVICE).is_ok());
+            for op in ["push_edit", "put_edit", "get"] {
+                assert!(Request { op: op.into(), ..q.clone() }.validate(DEVICE).is_err());
+            }
+            let (t, ask) = begin(&mut r, &q).await?;
+            assert!(t.accepts_selection(Some(8)));
+            assert!(!t.accepts_selection(Some(9)));
+            t.check_edit_source(&st)?;
+            let replacement = crate::paths::runtime_file("other");
+            fs::write(&replacement, b"replaced")?;
+            fs::rename(&replacement, &q.path)?;
+            let cross = next(&mut r, &ask, 3)?;
+            let cap = next(&mut r, &cross, 1)?;
+            assert!(receive(&mut r, &reply(&cap, json!({}))).is_empty());
+            let (ticket, prepared) = r.preparing.join_next().await.unwrap()?;
+            assert!(prepared.is_err());
+            r.fail_transfer(&ticket).await;
+            Ok(())
+        },
+    ).await;
+}
+
+#[tokio::test]
 async fn guarded_edit_rechecks_the_same_copy_after_async_permission_reply() {
     isolated_transfer(
         "oshare::push::tests::guarded_edit_rechecks_the_same_copy_after_async_permission_reply".into(),

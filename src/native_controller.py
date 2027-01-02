@@ -66,6 +66,7 @@ from phone_watch import FileWatch
 from edit_checks import EditChecks, source_time
 from file_views import FileViews, Listing, ORDERS
 from notice_privacy import NoticePrivacy
+from phone_paste import PhonePaste
 from desktop_files import DesktopFiles
 
 
@@ -161,6 +162,7 @@ class NativeController(QObject):
     recentFiles = value_property("recentFiles", "QVariantList", recentChanged)
     recentRevision = value_property("recentRevision", int, recentChanged)
     desktopFiles = Property(QObject, lambda self: self._desktop_files, constant=True)
+    phonePaste = Property(QObject, lambda self: self._phone_paste, constant=True)
     handoff = Property(QObject, lambda self: self._handoff, constant=True)
     appRelay = value_property("appRelay", bool, preferencesChanged)
     incomingFiles = Property(QObject, lambda self: self._incoming_files, constant=True)
@@ -319,6 +321,7 @@ class NativeController(QObject):
         self._incoming_files = IncomingFiles(self)
         self._handoff = PhoneHandoff(self)
         self._desktop_files = DesktopFiles(self)
+        self._phone_paste = PhonePaste(self)
         self._search = SearchController(self)
         self._search_history = SearchHistory(self)
         self._search_history.accountChanged.connect(self._search.clear)
@@ -524,6 +527,7 @@ class NativeController(QObject):
         self._file_watch.reset()
         self._cast_export.clear()
         self._desktop_files.release()
+        self._phone_paste.clear()
         self._search.disconnect_device()
         self._drag_target = None
         self._upload_target = None
@@ -697,6 +701,8 @@ class NativeController(QObject):
 
     def active_file_device(self, *, management=False, verified_download=False, verified_folder=False, upload=False, album=False):
         state = self.paths.read_json("oplus-connectd-state.json", {})
+        if not isinstance(state, dict):
+            raise ValueError("设备状态不可用，请重新连接")
         device = str(state.get("device_id") or "")
         available = self.managementReady if management else self.fileReady
         allowed = state.get("file_ready") or management and state.get("management_ready") is True
@@ -2016,6 +2022,7 @@ class NativeController(QObject):
         self._phone_video.stop()
         self._search.clear()
         self._note_search.shutdown()
+        self._phone_paste.clear()
         self._desktop_files.release()
         self._cast.clear()
         self._key_mouse.stop()

@@ -8,7 +8,7 @@ import socket
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QMimeData, QObject, QUrl, Signal
 from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -17,6 +17,18 @@ from native_controller import NativeController
 from transfer_queue import TransferQueue
 from phone_thumbnails import safe_image
 from quick_client import enqueue_selections, send_files
+
+
+class FileClipboard(QObject):
+    dataChanged = Signal()
+
+    def __init__(self, *paths):
+        super().__init__()
+        self.mime = QMimeData()
+        self.mime.setUrls([QUrl.fromLocalFile(str(p)) for p in paths])
+
+    def mimeData(self):
+        return self.mime
 
 
 class QueueTests(unittest.TestCase):
@@ -48,6 +60,130 @@ class QueueTests(unittest.TestCase):
         message = {"id": ident, "device": "AA", "state": state, "bytes": size, "total": 30, **more}
         (self.paths.runtime / f"transfer-{ident}.json").write_text(json.dumps(message))
         self.queue.tick()
+
+    def paste_clipboard(self, *files):
+        self.c._selection = 5
+        self.c.data.update(multiDevice=True, managementReady=True, remotePath=PHONE_ROOT + "/Documents")
+        self.state.write_text(json.dumps(dict(connected=True, device_id="AA", selection=5, multi_device=True,
+                                              file_ready=True, transfer_api=1, paste_guard_api=1)))
+        clipboard = FileClipboard(*files)
+        self.enterContext(patch("phone_paste.QGuiApplication.clipboard", return_value=clipboard))
+        return self.c.phonePaste, clipboard
+
+    def test_paste_gnome_cut_keeps_empty_folder_and_local_file_after_success(self):
+        folder = self.paths.downloads / "新文件夹"
+        folder.mkdir()
+        source = self.paths.downloads / "文件 #.txt"
+        source.touch()
+        paste, clipboard = self.paste_clipboard()
+        clipboard.mime.setData("x-special/gnome-copied-files", b"cut\r\n" + b"\r\n".join(
+            bytes(QUrl.fromLocalFile(str(p)).toEncoded()) for p in (folder, source)))
+        paste.prepare()
+        self.assertEqual([item["name"] for item in paste.entries], [folder.name, source.name])
+        self.assertEqual(paste.target, self.c.remotePath)
+        self.command.assert_not_called()
+        paste.send()
+        paste.send()
+        self.assertFalse(paste.active)
+        second, first = self.queue.jobs
+        for j, file in ((first, folder), (second, source)):
+            request = json.loads(self.command.call_args.args[0].removeprefix("transfer "))
+            self.assertEqual(request["target"], self.c.remotePath)
+            self.assertEqual(request["path"], str(file))
+            guard = request["source_guard"]
+            self.assertEqual((guard["ino"], guard["selection"], guard["upload_folder"]),
+                             (file.stat().st_ino, 5, file.is_dir()))
+            self.status(j, "done")
+            self.assertTrue(file.exists())
+        self.assertFalse(self.queue._reviewed)
+        self.assertNotIn("source_guard", self.queue.path.read_text())
+        self.assertNotIn("ino", self.queue.path.read_text())
+
+    def test_paste_invalidates_clipboard_review_before_submission(self):
+        file = self.paths.downloads / "a"
+        file.touch()
+        paste, clipboard = self.paste_clipboard(file)
+        for invalidate in (clipboard.dataChanged.emit,
+                           lambda: self.c.update(self.c.filesChanged, fileRevision=self.c.fileRevision + 1),
+                           lambda: self.c.update(self.c.filesChanged, remotePath=PHONE_ROOT),
+                           lambda: self.c.update(self.c.fileActionsChanged, fileBusy=True)):
+            self.c.data.update(fileBusy=False, remotePath=PHONE_ROOT + "/Documents")
+            paste.prepare()
+            self.assertTrue(paste.active)
+            invalidate()
+            self.assertFalse(paste.active)
+            paste.send()
+        self.c.data["fileBusy"] = False
+        paste.prepare()
+        with patch("phone_paste.time.monotonic", return_value=paste._expires):
+            paste.send()
+        paste.prepare()
+        file.unlink()
+        file.touch()
+        paste.send()
+        paste.prepare()
+        file.unlink()
+        paste.send()
+        file.touch()
+        paste.prepare()
+        clipboard.mime.setUrls([QUrl("https://example.invalid/file")])
+        paste.send()
+        self.assertFalse(paste.active)
+        self.command.assert_not_called()
+        self.assertFalse(self.queue.jobs)
+
+    def test_paste_rejects_link_private_source_duplicates_and_non_local_urls(self):
+        source = self.paths.downloads / "test"
+        source.touch()
+        link = source.with_suffix(".ln")
+        link.symlink_to(source)
+        paste, clipboard = self.paste_clipboard()
+        url = QUrl.fromLocalFile(str(source))
+        for urls in ([url, url], [url, QUrl.fromLocalFile(str(source.parent))], [url] * 201,
+                     [url, QUrl.fromLocalFile(str(link))], [QUrl("file://host/root/a")],
+                     [QUrl("https://example.invalid/")], [QUrl.fromLocalFile(str(self.paths.runtime))],
+                     [QUrl.fromLocalFile(str(self.paths.config.parent))], [QUrl("file:///")]):
+            clipboard.mime.setUrls(urls)
+            paste.prepare()
+            self.assertFalse(paste.active)
+        clipboard.mime.setUrls([url])
+        clipboard.mime.setData("x-kde-passwordManagerHint", b"secret")
+        paste.prepare()
+        self.assertFalse(paste.active)
+        clipboard.mime.removeFormat("x-kde-passwordManagerHint")
+        state = json.loads(self.state.read_text())
+        for wrong in (None, [], state | {"paste_guard_api": True}, state | {"multi_device": False},
+                      state | {"selection": 6}, state | {"device_id": "B"}):
+            self.state.write_text(json.dumps(wrong))
+            paste.prepare()
+            self.assertFalse(paste.active)
+        self.command.assert_not_called()
+
+    def test_paste_rechecks_queued_files_and_does_not_replay_on_restart(self):
+        a, b = [self.paths.downloads / n for n in ("a", "b")]
+        a.touch()
+        b.touch()
+        paste, _ = self.paste_clipboard(a, b)
+        paste.prepare()
+        paste.send()
+        second, first = self.queue.jobs
+        self.assertEqual(second["state"], "queued")
+        reloaded = TransferQueue(self.c)
+        reloaded.tick()
+        with self.assertRaisesRegex(ValueError, "重新粘贴"):
+            reloaded.act(second["id"], "retry")
+        b.write_text("new")
+        self.status(first, "done")
+        self.assertEqual(second["state"], "interrupted")
+        self.assertFalse(self.c.transfers[0]["retry"])
+        self.assertFalse(self.queue._reviewed)
+        self.command.assert_called_once()
+        paste.prepare()
+        paste.send()
+        self.c._selection = 6
+        self.queue.tick()
+        self.assertEqual(self.queue.jobs[0]["state"], "interrupted")
+        self.assertEqual(self.command.call_count, 2)
 
     def albums(self):
         from native_backend import normalize_file_response
