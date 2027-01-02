@@ -821,6 +821,7 @@ class NativeController(QObject):
                 continue
             if (self.thumbnails.handle(session, message) or self.workspace.handle(session, message)
                     or self._file_metadata.handle(session, message) or self._cast_export.handle(session, message)
+                    or self._key_mouse.drop.details(session, message)
                     or self._phone_folders.handle(session, message) or self._edit_checks.handle(session, message)
                     or self._album_folders.handle(session, message)):
                 continue

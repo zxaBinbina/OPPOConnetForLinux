@@ -230,7 +230,13 @@ impl Inbox {
         let Some(g) = self.gesture.as_mut() else {
             return;
         };
-        if g.stale() || g.review.is_some() || g.began.elapsed() < Duration::from_millis(150) {
+        if g.stale() || g.review.is_some() {
+            return;
+        }
+        if g.began.elapsed() < Duration::from_millis(150) {
+            // A short click is over. Its queued file notice must not be
+            // combined with delayed events from another drag.
+            self.gesture = None;
             return;
         }
         if left_window {

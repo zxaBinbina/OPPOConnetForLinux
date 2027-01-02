@@ -85,6 +85,11 @@ async fn only_a_released_outward_gesture_and_current_manifest_allow_review() {
         selection: peers.selected(ID).unwrap(),
     };
     let mut inbox = Inbox::default();
+    for boundary in [false, true] {
+        inbox.press(ID, &peers, Some(view.clone()));
+        inbox.release(boundary);
+        assert!(!inbox.active(), "short releases must end the gesture");
+    }
     let read = || -> Value {
         serde_json::from_slice(&std::fs::read(dir.join(SNAPSHOT)).unwrap()).unwrap()
     };

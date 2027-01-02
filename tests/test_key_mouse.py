@@ -34,6 +34,7 @@ class Keyboard(unittest.TestCase):
         self.ui.paths = NativePaths(*(root / k for k in ("config", "run", "dl", "bin", "log")))
         self.ui.paths.prepare()
         self.ui.command = MagicMock(return_value=True)
+        self.ui.write_file_request = MagicMock(return_value=True)
         self.state = dict(device_id="AA", connected=True, multi_device=True, key_mouse_api=1, selection=1,
                           transport="lan", peer="192.0.2.2")
         self.write(**self.state)
@@ -76,6 +77,16 @@ class Keyboard(unittest.TestCase):
 
     def actions(self):
         return [json.loads(raw) for raw in self.peer.recv(4096).splitlines()]
+
+    def verify(self, files, **changes):
+        request = self.ui.write_file_request.call_args.args[0]
+        self.assertEqual(request["api"], "file.info.search")
+        self.assertEqual(request["body"]["list"], [f["uri"] for f in files])
+        rows = [dict(filePath=f["uri"], fileName=f["name"], fileType="unknown",
+                     folderItem=0, fileSize=f["size"], lastModifyDate="2027/01/01 18:30:00") for f in files]
+        rows[0].update(changes)
+        reply = dict(deviceId="AA", api="file.info.search", result=dict(result=json.dumps(rows)))
+        return self.link.drop.details(request["sessionId"], reply)
 
     def test_only_supported_sessions_start_and_route_cannot_change(self):
         for values in (dict(multi_device=False), dict(connected=False), dict(selection=True),
@@ -213,6 +224,8 @@ class Keyboard(unittest.TestCase):
         self.link.drop.verifyAndAccept()
         self.assertEqual(self.actions()[0]["decision"], "accept")
         self.event("drop_accepted", task="P3")
+        self.ui.transfer_queue.add.assert_not_called()
+        self.assertTrue(self.verify(files[:1]))
         self.ui.active_file_device.assert_called_with(verified_download=True)
         self.ui.transfer_queue.add.assert_called_once()
         self.assertTrue(self.ui.transfer_queue.add.call_args.kwargs["verify_adb"])
@@ -234,6 +247,35 @@ class Keyboard(unittest.TestCase):
         self.assertEqual(self.actions()[0]["decision"], "cancel")
         self.ui.transfer_queue.add.assert_called_once()
 
+    def test_drag_rechecks_the_manifest_before_a_download_and_retires_old_queries(self):
+        self.ui.fileReady = self.ui._tracked = True
+        self.ui.active_file_device = MagicMock(return_value="aa")
+        self.ui.format_size = str
+        self.ui.transfer_queue = MagicMock()
+        self.connect()
+        name = "report.v2.txt"
+        files = [dict(uri="/storage/emulated/0/" + name, name=name, size=8)]
+        for i, change in enumerate((dict(fileSize=7), dict(fileType="files"), dict(folderItem=False),
+                                    dict(fileName="other"), dict(fileFormat="pdf"), dict(fileType=""),
+                                    dict(isDir=False, isFolder=True), dict(lastModifyDate=""), "timeout", "cancel")):
+            task = f"P{i}"
+            self.event("drop_offer", task=task, files=files)
+            self.link.drop.accept()
+            self.assertEqual(self.actions()[0]["decision"], "accept")
+            self.event("drop_accepted", task=task)
+            request = self.ui.write_file_request.call_args.args[0]
+            self.assertFalse(self.link.drop.details("previous", {}))
+            self.assertTrue(self.link.drop.details(request["sessionId"], dict(request, deviceId="other")))
+            if change == "timeout":
+                self.link.drop._timeout()
+            elif change == "cancel":
+                self.link.drop.cancel()
+            else:
+                self.assertTrue(self.verify(files, **change))
+            self.assertEqual(self.actions()[0]["decision"], "cancel" if change == "cancel" else "failed")
+            self.assertFalse(self.verify(files))
+            self.ui.transfer_queue.add.assert_not_called()
+
     def test_drag_replies_track_all_queue_ids_and_propagate_cancel(self):
         self.ui.fileReady = self.ui._tracked = True
         self.ui.active_file_device = MagicMock(return_value="aa")
@@ -246,6 +288,8 @@ class Keyboard(unittest.TestCase):
         self.link.drop.accept()
         self.assertEqual(self.actions()[0]["decision"], "accept")
         self.event("drop_accepted", task="P4")
+        self.ui.transfer_queue.add.assert_not_called()
+        self.assertTrue(self.verify(files))
         self.ui.transfer_queue.add.assert_called_once()
         self.assertFalse(self.ui.transfer_queue.add.call_args.kwargs["verify_adb"])
         self.link.drop.completed(dict(id="1", state="cancelled"))

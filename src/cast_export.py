@@ -1,5 +1,4 @@
 """Review phone files dragged out of a single authenticated LAN mirror."""
-import json
 from pathlib import PurePosixPath
 import re
 import time
@@ -9,34 +8,17 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 from cast_controller import valid_window
 from key_mouse_drop import checked_files
 from native_backend import verified_version
-from phone_files import management_request, require_success
-from phone_metadata import read_details
+from phone_files import management_request
+from phone_metadata import verify_files
 
 SNAPSHOT = "oplus-connectd-cast-export.json"
-
-
-def verify_files(message, expected):
-    rows = require_success(message).get("result")
-    if isinstance(rows, str) and len(rows) <= 128 * 1024:
-        rows = json.loads(rows)
-    if not isinstance(rows, list) or len(rows) != len(expected):
-        raise ValueError()
-    unseen = dict(expected)
-    for row in rows:
-        if not isinstance(row, dict) or row.get("isDir") or row.get("folderItem", 0) != 0:
-            raise ValueError()
-        path = row.get("filePath")
-        if not isinstance(path, str) or path not in unseen:
-            raise ValueError()
-        data = read_details({"result": {"result": [row]}}, path, False)
-        if data["size"] != unseen.pop(path):
-            raise ValueError()
 
 
 def current(ui, state, screen, item):
     if not (isinstance(state, dict) and isinstance(screen, dict) and isinstance(item, dict)
             and state.get("connected") is True and state.get("multi_device") is True
-            and state.get("transport") == "lan" and state.get("cast_export_api") == 1
+            and state.get("transport") == "lan" and type(state.get("cast_export_api")) is int
+            and state["cast_export_api"] == 1 and type(state.get("file_ready")) is bool
             and isinstance(screen.get("windows"), list) and len(screen["windows"]) == 1):
         return
     win = screen["windows"][0]
@@ -63,7 +45,8 @@ def current(ui, state, screen, item):
     verify = not state.get("file_ready")
     if not ui.connected or not ui.managementReady or (
             verify and (not ui.verifiedDownloadReady or not verified_version(state) or len(files) != 1)
-            or not verify and (not ui.fileReady or not ui._tracked or state.get("transfer_api") != 1)):
+            or not verify and (not ui.fileReady or not ui._tracked or type(state.get("transfer_api")) is not int
+                               or state.get("transfer_api") != 1)):
         return
     return (token, device, epoch, win["instance"], verify, ui.paths.downloads), files
 

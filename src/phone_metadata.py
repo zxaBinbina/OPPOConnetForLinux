@@ -86,6 +86,37 @@ def read_details(message, path, folder):
     return result
 
 
+def verify_files(message, expected):
+    """Match the exact drag manifest against a fresh OShare file.info.search."""
+    rows = require_success(message).get("result")
+    if isinstance(rows, str) and len(rows) <= 128 * 1024:
+        rows = json.loads(rows)
+    if not expected or not isinstance(rows, list) or len(rows) != len(expected):
+        raise ValueError()
+    unseen = dict(expected)
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError()
+        count, kind = row.get("folderItem", 0), row.get("fileType")
+        if (type(count) is not int or count != 0 or not isinstance(kind, str) or not kind.strip()
+                or kind.strip() != kind or any(row.get(k, False) is not False for k in ("isDir", "isFolder", "folder"))):
+            raise ValueError()
+        path = row.get("filePath")
+        if not isinstance(path, str) or path not in unseen:
+            raise ValueError()
+        # OShare WebFileBean can split fileName from fileFormat, whereas
+        # older documents expose the full basename or omit both fields.
+        name = PurePosixPath(path).name
+        stem, dot, suffix = name.rpartition(".")
+        extension = row.get("fileFormat", suffix if dot else "")
+        if (not isinstance(extension, str) or extension.casefold() != (suffix if dot else "").casefold()
+                or row.get("fileName", name) not in (name, stem if dot else name)):
+            raise ValueError()
+        data = read_details({"result": {"result": [row]}}, path, False)
+        if data["size"] != unseen.pop(path):
+            raise ValueError()
+
+
 class FileMetadata(QObject):
     menuChanged = Signal()
     detailChanged = Signal()

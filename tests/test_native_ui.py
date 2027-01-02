@@ -1141,7 +1141,18 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                          file_ready=True, transfer_api=1, transport="lan", peer="192.0.2.1")
             self.ctrl._ready_peers.add("aa")
             self.ctrl._tracked = True
-            self.ctrl.data.update(fileReady=True, multiDevice=True)
+            self.ctrl.data.update(fileReady=True, managementReady=True, multiDevice=True)
+            check = self.enterContext(patch.object(self.ctrl, "write_file_request", return_value=True))
+            def confirm_details():
+                request = check.call_args.args[0]
+                self.assertEqual(request["api"], "file.info.search")
+                row = dict(filePath=files[0]["uri"], fileSize=201, fileType="txt", fileName="样本",
+                           fileFormat="txt", folderItem=0, lastModifyDate="2027/01/01 18:30:00")
+                message = dict(request, result=dict(result=[row]))
+                self.ctrl.buffer.extend((json.dumps(message)+"\n").encode())
+                with patch.object(self.ctrl, "oshare") as wire:
+                    wire.readAll.return_value = b""
+                    self.ctrl.read_oshare()
             (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
             link = self.ctrl.keyMouse
             link.sync(state)
@@ -1195,6 +1206,8 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.assertFalse(self.ctrl.transfer_queue.jobs)
                 phone.sendall(b'{"event":"drop_accepted","task":"P45"}\n')
                 QTest.qWait(100)
+                self.assertFalse(self.ctrl.transfer_queue.jobs)
+                confirm_details()
                 job, = self.ctrl.transfer_queue.jobs
                 self.assertEqual((job["path"], job["device"], job["state"]), (files[0]["uri"], "aa", "waiting"))
                 report = dict(id=job["id"], device="AA", state="done", bytes=201, total=201, saved="样本.txt")
@@ -1218,6 +1231,8 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.assertEqual(len(self.ctrl.transfer_queue.jobs), 1)
                 phone.sendall(b'{"event":"drop_accepted","task":"P46"}\n')
                 QTest.qWait(140)
+                self.assertEqual(len(self.ctrl.transfer_queue.jobs), 1)
+                confirm_details()
                 request = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
                 self.assertTrue(request["verify_adb"])
                 self.assertEqual(request["path"], files[0]["uri"])

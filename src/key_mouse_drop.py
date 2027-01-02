@@ -9,7 +9,8 @@ import re
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 
 from native_backend import verified_version
-from phone_files import storage_path
+from phone_files import management_request, storage_path
+from phone_metadata import verify_files
 
 
 def checked_files(files):
@@ -38,13 +39,13 @@ class PhoneDrop(QObject):
         self.link, self.ui = link, link.ui
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
-        self.timer.timeout.connect(self.cancel)
+        self.timer.timeout.connect(self._timeout)
         self._task = self._phase = ""
         self._files = {}
         self._jobs = set()
         self._result = ""
         self._verify = False
-        self._folder = None
+        self._folder = self._check = None
 
     @Property("QVariantList", notify=changed)
     def files(self):
@@ -60,7 +61,7 @@ class PhoneDrop(QObject):
         self.timer.stop()
         self._task = self._phase = self._result = ""
         self._verify = False
-        self._folder = None
+        self._folder = self._check = None
         self._files.clear()
         self._jobs.clear()
         self.changed.emit()
@@ -123,17 +124,54 @@ class PhoneDrop(QObject):
             if not self._current():
                 self.cancel()
                 return
-            self._phase, self._result = "queue", "saved"
             try:
-                self.ui.transfer_queue.add("下载", list(self._files), device=self.link._owner[0],
-                                           verify_adb=self._verify, on_queued=self._jobs.update)
-                if self._jobs:
-                    self.ui.toast.emit("已加入下载队列，可在传输记录中查看")
-                elif self._phase == "queue":
-                    self._end("failed")
-            except (OSError, ValueError) as error:
+                device = self.ui.active_file_device(management=True)
+                request = management_request(device, "file.info.search", {"list": list(self._files)})
+                if self.ui.write_file_request(request):
+                    self._check = request["sessionId"]
+                    self._phase = "checking"
+                    self.timer.start(12000)
+                    return
+            except (ValueError, OSError):
+                pass
+            self._end("failed")
+            self.ui.toast.emit("无法核对手机文件，请重新拖出")
+
+    def _timeout(self):
+        if self._phase == "checking":
+            self._end("failed")
+            self.ui.toast.emit("核对手机文件超时，未开始下载")
+        else:
+            self.cancel()
+
+    def details(self, session, message):
+        if not self._check or self._check != session or self._phase != "checking":
+            return False
+        if (message.get("api") != "file.info.search"
+                or str(message.get("deviceId") or "").casefold() != self.link._owner[0]):
+            return True
+        self.timer.stop()
+        self._check = None
+        try:
+            if not self._current():
+                raise ValueError()
+            verify_files(message, self._files)
+        except (ValueError, TypeError, OverflowError, RecursionError, OSError):
+            self._end("failed")
+            self.ui.toast.emit("手机文件或设备已变化，未开始下载")
+            return True
+        self._phase, self._result = "queue", "saved"
+        try:
+            self.ui.transfer_queue.add("下载", list(self._files), device=self.link._owner[0],
+                                       verify_adb=self._verify, on_queued=self._jobs.update)
+            if self._jobs:
+                self.ui.toast.emit("已加入下载队列，可在传输记录中查看")
+            elif self._phase == "queue":
                 self._end("failed")
-                self.ui.toast.emit(str(error))
+        except (OSError, ValueError) as error:
+            self._end("failed")
+            self.ui.toast.emit(str(error))
+        return True
 
     @Slot()
     def accept(self):
@@ -156,7 +194,7 @@ class PhoneDrop(QObject):
 
     @Slot()
     def cancel(self):
-        if self._phase in ("offer", "confirming"):
+        if self._phase in ("offer", "confirming", "checking"):
             self._end("cancel")
 
     def _end(self, result):
