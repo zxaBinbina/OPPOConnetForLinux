@@ -5,6 +5,7 @@ gateway credentials or files. A QR scan is not evidence of an authenticated peer
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import ctypes
 from dataclasses import dataclass, field
@@ -176,26 +177,55 @@ def control(raw, pc):
     return ("bound" if cmd in BIND else "unbound"), phone
 
 
-def listen(address, token, stop, report):
-    """No redirects, ambient proxies or diagnostics containing authorization headers."""
+def _direct_connection(url, **options):
     try:
-        from websockets.sync.client import connect
+        from websockets.asyncio.client import connect
     except ImportError:
         import sys
         sys.path.insert(0, str(PROJECT_ROOT / "work/remote-python"))
-        from websockets.sync.client import connect
+        from websockets.asyncio.client import connect
+
+    # The asyncio client normally follows HTTP redirects. The bearer must
+    # only be transmitted to the original endpoint, including on a 307.
+    class Direct(connect):
+        def process_redirect(self, exc):
+            return exc
+
+    return Direct(url, **options)
+
+
+def listen(address, token, stop, report):
+    """One worker event loop owns TLS reads, writes and the opening handshake."""
     if stop.is_set():
         return
+    asyncio.run(_listen_until_stopped(address, token, stop, report))
+
+
+async def _listen_until_stopped(address, token, stop, report):
+    # Closing the panel or changing account can happen during the handshake.
+    if stop.is_set():
+        return
+    task = asyncio.create_task(_listen(address, token, stop, report))
+    try:
+        while not stop.is_set():
+            done, _ = await asyncio.wait({task}, timeout=0.2)
+            if done:
+                return await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def _listen(address, token, stop, report):
     log = logging.Logger("pair", level=logging.CRITICAL + 1)
     log.disabled = True
-    with connect(address.uplink, additional_headers={"Authorization": "Bearer " + token},
-                 compression=None, proxy=None, open_timeout=10, close_timeout=2, max_size=MAX_FRAME,
-                 max_queue=8, ping_interval=20, ping_timeout=15, logger=log) as ws:
+    async with _direct_connection(
+            address.uplink, additional_headers={"Authorization": "Bearer " + token},
+            compression=None, proxy=None, open_timeout=10, close_timeout=2, max_size=MAX_FRAME,
+            max_queue=8, ping_interval=20, ping_timeout=15, logger=log) as ws:
         while not stop.is_set():
-            try:
-                raw = ws.recv(timeout=0.4)
-            except TimeoutError:
-                continue
+            raw = await ws.recv()
             if stop.is_set():
                 return
             event = control(raw, address.pc)

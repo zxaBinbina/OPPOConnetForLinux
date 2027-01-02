@@ -33,6 +33,58 @@ def synthetic():
 
 
 class Wire(unittest.TestCase):
+    def test_uplink_never_follows_redirects_or_replays_the_header(self):
+        import asyncio
+        from assistant_pair import _direct_connection
+        from websockets.sync.server import serve
+        from websockets.exceptions import InvalidStatus
+        seen = []
+
+        def redirect(connection, request):
+            seen.append(request.path)
+            response = connection.respond(307, "redirect")
+            response.headers["Location"] = "/other"
+            return response
+
+        async def run(port):
+            async with _direct_connection(f"ws://127.0.0.1:{port}/first", proxy=None,
+                                          additional_headers={"Authorization": "Bearer synthetic"},
+                                          open_timeout=3, close_timeout=1):
+                self.fail("redirect must be rejected")
+
+        with serve(lambda _: None, "127.0.0.1", 0, process_request=redirect) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with self.assertRaises(InvalidStatus):
+                    asyncio.run(run(server.socket.getsockname()[1]))
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+        self.assertEqual(seen, ["/first"])
+
+    def test_stop_cancels_an_inflight_pairing_handshake(self):
+        import asyncio
+        stop, ended = threading.Event(), threading.Event()
+        agent = identity(PC, synthetic())
+
+        class Connecting:
+            async def __aenter__(self):
+                stop.set()
+                try:
+                    await asyncio.wait_for(asyncio.Event().wait(), 2)
+                finally:
+                    ended.set()
+
+            async def __aexit__(self, *args):
+                pass
+
+        with patch("assistant_pair._direct_connection", return_value=Connecting()) as conn:
+            listen(agent, synthetic()["token"], stop, self.fail)
+            self.assertTrue(ended.is_set())
+            listen(agent, synthetic()["token"], stop, self.fail)
+            conn.assert_called_once()
+
     def test_local_identity_fields_match_url_search_params(self):
         agent = identity(PC, synthetic())
         self.assertEqual(agent.pc, "a2150000abcd15e2b0d3")
@@ -72,7 +124,7 @@ class Wire(unittest.TestCase):
             self.assertIsNone(control(raw, pc))
 
     def test_only_control_frames_reach_pairing_over_tls(self):
-        from websockets.sync.client import connect
+        from assistant_pair import _direct_connection as connect
         from websockets.sync.server import serve
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         key = root / "key.pem"
@@ -114,7 +166,7 @@ class Wire(unittest.TestCase):
                                ssl=ssl.create_default_context(cafile=str(cert)), **kw)
 
             try:
-                with patch("websockets.sync.client.connect", side_effect=local_connect):
+                with patch("assistant_pair._direct_connection", side_effect=local_connect):
                     listen(agent, token, stop, report)
             finally:
                 server.shutdown()
