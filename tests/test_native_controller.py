@@ -59,6 +59,92 @@ class StartupReconnectTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.listener.accept()
 
+    def _video(self):
+        c = self.controller
+        c.timer.stop()
+        c._active_device, c._selection = "aa", 81
+        c.data.update(connected=True, managementReady=True, multiDevice=True, fileReady=False)
+        state = dict(device_id="AA", connected=True, multi_device=True, selection=81,
+                     management_ready=True, file_ready=False, video_preview_api=1)
+        file = self.paths.runtime / "oplus-connectd-state.json"
+        file.write_text(json.dumps(state))
+        video = c.phoneVideo
+        video.sync(state)
+        item = dict(path=PHONE_ROOT + "/DCIM/试拍.MP4", name="试拍.MP4", size=12345678, is_dir=False, recycleId=23)
+        c.update(c.filesChanged, files=[item])
+        return c, video, item, state, file
+
+    def _open_video(self, c):
+        c.openEntry(0)
+        with self.listener.accept()[0] as conn:
+            raw = conn.recv(4096).decode()
+        self.assertTrue(raw.startswith("peer aa video_preview "), raw)
+        req = json.loads(raw.split(" ", 3)[-1])
+        self.assertEqual((req["path"], req["selection"], req["size"]), (c.files[0]["path"],81,12345678))
+        client = self.enterContext(socket.socket(socket.AF_UNIX))
+        client.settimeout(.3)
+        client.connect(str(self.paths.runtime / ("video-" + req["key"] + ".sock")))
+        return client
+
+    def test_streaming_requires_current_permission_and_never_enters_download_queue(self):
+        from PySide6.QtTest import QTest
+        c, video, item, state, file = self._video()
+        self.assertTrue(video.playable(0, c.fileRevision))
+        self.assertFalse(video.playable(0, c.fileRevision - 1))
+        for change in (dict(size=10), dict(name="假名.mp4"), dict(path="/etc/试拍.MP4"),
+                       dict(path=PHONE_ROOT + "/Android/data/试拍.MP4"), dict(size=0), dict(is_dir=True)):
+            self.assertFalse(video.eligible(item | change))
+        dismissed = []
+        video.dismissed.connect(lambda: dismissed.append(True))
+        stream = self._open_video(c)
+        endpoint = "/"+ "a"*32 + "/clip.mp4"
+        reply = (json.dumps(dict(path=endpoint, port=55555)) + "\n").encode()
+        stream.sendall(reply[:8])
+        QTest.qWait(15)
+        self.assertFalse(video.url)
+        stream.sendall(reply[8:])
+        QTest.qWait(30)
+        self.assertEqual(video.url, "http://127.0.0.1:55555" + endpoint)
+        self.assertFalse(video.timeout.isActive())
+        self.assertFalse(video.download())
+        video.sync(state | dict(selection=82))
+        self.assertTrue(dismissed)
+        self.assertFalse(video.url)
+        self.assertFalse(stream.recv(50))
+        self.assertFalse(c.transfer_queue.jobs)
+        video.sync(state)
+        file.write_text(json.dumps(state | dict(management_ready=False)))
+        self.assertFalse(video.start(item))
+        with self.assertRaises(TimeoutError):
+            self.listener.accept()
+
+    def test_no_foreign_url_and_retry_or_close_only_current_view(self):
+        from PySide6.QtTest import QTest
+        c, video, _, state, _ = self._video()
+        for invalid in ({"port":4444, "path":"//somewhere/clip.mp4"}, {"port":80,"path":"/"+"0"*32+"/clip.avi"},
+                        {"port":50000,"path":"/"+"c"*32+"/clip.mp4","host":"foreign"}, None):
+            stream = self._open_video(c)
+            stream.sendall((json.dumps(invalid)+"\n").encode())
+            QTest.qWait(35)
+            self.assertTrue(video.error)
+            self.assertFalse(video.url)
+            self.assertFalse(stream.recv(30))
+        stream = self._open_video(c)
+        QTest.qWait(30)
+        stream.close()
+        QTest.qWait(30)
+        self.assertTrue(video.error)
+        with patch.object(c, "command", return_value=True) as command:
+            video.retry()
+            self.assertTrue(video.timeout.isActive())
+            command.assert_called_once()
+            video.timeout.timeout.emit()
+            self.assertIn("超时", video.error)
+            self.assertFalse(list(self.paths.runtime.glob("video-*.sock")))
+        video.stop()
+        video.sync(state | dict(video_preview_api=True))
+        self.assertFalse(video.available)
+
     def test_drop_rechecks_identity_and_rejects_nonlocal_urls(self):
         c = self.controller
         c.data.update(connected=True, fileReady=True)

@@ -70,7 +70,8 @@ OPanel {
                     }
                     OButton {
                         objectName: "newFilePreview-" + row.index; text: "预览"; quiet: true
-                        visible: row.ready && backend.fileReady && row.modelData.preview
+                        visible: row.ready && row.modelData.preview &&
+                            (backend.fileReady || (row.modelData.video && backend.phoneVideo.available))
                         onClicked: if (panel.inbox.act(row.modelData.id, "preview")) panel.close()
                     }
                     OButton {

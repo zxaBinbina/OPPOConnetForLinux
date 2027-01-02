@@ -639,6 +639,8 @@ Item {
     readonly property string editReason: !entry || entry.is_dir ? "请选择单个文件"
         : !backend.canOpenFile(entry.name || "") ? "请下载后在接收目录查看此类型的文件" : transferReason
     readonly property bool verifyDownload: backend.verifiedDownloadReady && !backend.fileReady
+    readonly property bool streamVideo: !!entry && !trash && backend.phoneVideo.available &&
+        backend.phoneVideo.playable(selected[0], backend.fileRevision)
     readonly property string downloadLabel: verifyDownload ? "验证并下载" : "保存至电脑"
     readonly property string downloadReason: selected.some(i => pane.directory[i]?.bucket) ? "请进入相册选择要下载的文件"
         : !verifyDownload ? transferReason : actionReason || (!entry ? "请只选择一项"
@@ -672,7 +674,8 @@ Item {
             {key:"purge", label:"彻底删除", danger:true, reason:pane.selectionReason},
             {key:"details", label:"详细信息", reason: !pane.entry ? "请选择单个项目" : ""}
         ] : [
-            {key:"open", label:pane.entry?.is_dir ? "打开" : "预览或下载", reason: !pane.entry ? "请选择单个项目" : pane.entry.is_dir ? "" : pane.transferReason},
+            {key:"open", label:pane.entry?.is_dir ? "打开" : pane.streamVideo ? "直接播放视频" : "预览或下载",
+             reason: !pane.entry ? "请选择单个项目" : pane.entry.is_dir || pane.streamVideo ? "" : pane.transferReason},
             {key:"download", label:pane.downloadLabel, reason:pane.downloadReason},
             {key:"duplicate", label:"复制", reason:pane.selectionReason},
             {key:"cut", label:"剪切", reason:pane.selectionReason},

@@ -73,6 +73,7 @@ class IncomingFiles(QObject):
             thumbnail = safe_image(image.removeprefix("data:image/webp;base64,")) if isinstance(image, str) else ""
             self._expires = min(self._expires, timestamp + (45 if pending else 1800))
             rows[key] = dict(id=key, name=name, path=path, pending=pending, thumbnail=thumbnail,
+                             bytes=size, video=ui.preview_kind(name) == "video" and 1025 <= size <= 1 << 40,
                              preview=bool(ui.preview_kind(name)), size=ui.format_size(size) if size and not pending else "",
                              when=time.strftime("%H:%M", time.localtime(timestamp)))
         if rows != self._rows:
@@ -100,6 +101,9 @@ class IncomingFiles(QObject):
                 ui.goPath(str(PurePosixPath(path).parent))
                 ui.navigate.emit("files")
                 return True
+            video = dict(path=path, name=item["name"], size=item["bytes"])
+            if operation == "preview" and ui.phoneVideo.eligible(video):
+                return ui.phoneVideo.start(video)
             if operation == "verified" and not ui.fileReady and ui.verifiedDownloadReady:
                 action, verified = "下载", True
             elif operation == "preview" and ui._tracked and ui.fileReady and item["preview"]:

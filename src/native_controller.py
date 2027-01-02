@@ -38,6 +38,7 @@ from remote_bridge import RemoteBridge
 from remote_paste import RemotePaste
 from phone_files import FileWorkspace
 from phone_thumbnails import PhoneThumbnails
+from phone_video import PhoneVideo
 from incoming_files import IncomingFiles
 from transfer_queue import TransferQueue
 from device_search import SearchController
@@ -103,6 +104,7 @@ class NativeController(QObject):
     keyMouse = Property(QObject, lambda self: self._key_mouse, constant=True)
     share = Property(QObject, lambda self: self._share, constant=True)
     remotePaste = Property(QObject, lambda self: self._remote_paste, constant=True)
+    phoneVideo = Property(QObject, lambda self: self._phone_video, constant=True)
     multiDevice = value_property("multiDevice", bool, connectionChanged)
     connectionHint = value_property("connectionHint", str, connectionChanged)
     usbChoices = value_property("usbChoices", "QVariantList", connectionChanged)
@@ -280,6 +282,7 @@ class NativeController(QObject):
         self._assistant = Assistant(self, account_session)
         self.connectionAdded.connect(lambda: self._support.record("connected"))
         self.thumbnails = PhoneThumbnails(self)
+        self._phone_video = PhoneVideo(self)
         self._tracked = False
         self._ready_peers = set()
         self.transfer_queue = TransferQueue(self)
@@ -371,6 +374,7 @@ class NativeController(QObject):
 
     def finished(self, code, _status):
         self.transfer_queue.interrupt()
+        self._phone_video.sync({})
         self._incoming_files.reset()
         self._handled_notices.clear()
         self._handoff.sync({})
@@ -484,6 +488,7 @@ class NativeController(QObject):
             self._clear_files()
         self._active_device = device_id
         self._selection = selection
+        self._phone_video.sync(state)
         qr = ""
         qr_file = self.paths.runtime / "oplus-connectd-qr.svg"
         try:
@@ -782,13 +787,15 @@ class NativeController(QObject):
 
     @Slot(int)
     def openEntry(self, index):
-        if not 0 <= index < len(self.data["files"]):
+        if self.fileCategory == 1001 or not 0 <= index < len(self.data["files"]):
             return
         item = self.data["files"][index]
         if item.get("bucket"):
             self._browse(1, album=item["name"], key=item["bucket"])
         elif item["is_dir"]:
             self.goPath(item["path"])
+        elif self._phone_video.eligible(item):
+            self._phone_video.start(item)
         elif not self.fileReady:
             self.toast.emit("手机文件传输服务尚未就绪，暂时无法预览或下载")
         elif self._tracked and self.preview_kind(item["name"]):
@@ -970,9 +977,14 @@ class NativeController(QObject):
 
     @Slot(int)
     def previewFile(self, index):
-        if not self._tracked or not 0 <= index < len(self.files):
+        if self.fileCategory == 1001 or not 0 <= index < len(self.files):
             return
         item = self.files[index]
+        if self._phone_video.eligible(item):
+            self._phone_video.start(item)
+            return
+        if not self._tracked:
+            return
         if item["is_dir"] or not self.preview_kind(item["name"]):
             self.toast.emit("此类型暂不支持内置预览，可保存到电脑后查看")
             return
@@ -1710,6 +1722,7 @@ class NativeController(QObject):
 
     def shutdown(self):
         self.timer.stop()
+        self._phone_video.stop()
         self._search.clear()
         self._note_search.clear()
         self._desktop_files.release()

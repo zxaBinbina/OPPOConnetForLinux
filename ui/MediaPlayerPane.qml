@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls
 import QtMultimedia
+import Oppo.Media 1.0
 import "."
 
 ColumnLayout {
@@ -10,6 +11,8 @@ ColumnLayout {
     property url mediaUrl
     readonly property int duration: player.duration
     readonly property bool hasVideo: player.hasVideo
+    readonly property int position: player.position
+    readonly property bool seekable: player.seekable
     MediaPlayer {
         id: player
         source: view.mediaUrl
@@ -17,9 +20,21 @@ ColumnLayout {
         audioOutput: AudioOutput { id: audio }
         onSourceChanged: if (source.toString()) play()
     }
-    VideoOutput {
-        id: screen
+    Item {
+        id: area
         Layout.fillWidth: true; Layout.fillHeight: true
+        readonly property bool software: GraphicsInfo.api === GraphicsInfo.Software
+        VideoOutput {
+            id: screen
+            anchors.fill: parent
+            visible: !area.software
+        }
+        SoftwareVideo {
+            objectName: "softwarePreview"
+            anchors.fill: parent
+            visible: area.software && player.hasVideo
+            source: visible ? screen.videoSink : null
+        }
         OText {
             anchors.centerIn: parent
             visible: player.error !== MediaPlayer.NoError || !player.hasVideo
@@ -30,6 +45,7 @@ ColumnLayout {
     RowLayout {
         OButton { objectName: "mediaPlay"; text: player.playing ? "暂停" : "播放"; onClicked: player.playing ? player.pause() : player.play() }
         Slider {
+            objectName: "mediaSeek"
             Layout.fillWidth: true; enabled: player.seekable
             value: player.position; from: 0; to: Math.max(1, player.duration)
             onMoved: player.setPosition(value)

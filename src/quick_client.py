@@ -12,7 +12,7 @@ import sys
 from PySide6.QtCore import QRect, QTimer, QUrl
 from PySide6.QtGui import QCursor, QFont, QFontDatabase, QIcon
 from PySide6.QtNetwork import QLocalServer
-from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtQuick import QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWebEngineQuick import QtWebEngineQuick
@@ -21,14 +21,23 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from native_backend import NativePaths, PROJECT_ROOT, command_output, file_command, send_control
 from native_controller import NativeController
 from app_metadata import APP_ID, APP_NAME, APP_NAME_EN, APP_VERSION
+from video_surface import VideoSurface
 
 
 ASSETS = PROJECT_ROOT / "ui/assets"
+qmlRegisterType(VideoSurface, "Oppo.Media", 1, 0, "SoftwareVideo")
 
 
 def load_main_window(engine, controller, keep_in_tray=False, *, autostart=False):
     """Use the same fonts and QML context in the desktop app and offline UI checks."""
     app = QApplication.instance()
+    # FFmpeg honors lower-case http_proxy for network video inputs. The
+    # one-time local preview URL must never be forwarded to an HTTP proxy.
+    if os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY"):
+        for variable in ("no_proxy", "NO_PROXY"):
+            exceptions = os.environ.get(variable, os.environ.get("NO_PROXY", "")).split(",")
+            if "127.0.0.1" not in exceptions:
+                os.environ[variable] = ",".join(filter(None, [*exceptions, "127.0.0.1"]))
     font_name = "Noto Sans CJK SC"
     if (ASSETS / "OPPOSans.ttf").is_file():
         font_id = QFontDatabase.addApplicationFont(str(ASSETS / "OPPOSans.ttf"))

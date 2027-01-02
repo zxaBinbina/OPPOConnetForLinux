@@ -1136,10 +1136,106 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 QTest.qWait(400)
                 self.assertGreater(self.item("mediaPreview").property("duration"), 1000)
                 self.assertEqual(self.item("mediaPreview").property("hasVideo"), kind == "video")
+                if kind == "video":
+                    point = self.center("softwarePreview")
+                    for _ in range(40):
+                        color = self.win.grabWindow().pixelColor(point)
+                        if color.blue() > 90 and max(color.red(), color.green()) < 30:
+                            break
+                        QTest.qWait(40)
+                    self.assertGreater(color.blue(), 90)
+                    self.assertLess(max(color.red(), color.green()), 30)
                 self.click("mediaMute")
                 self.assertEqual(self.item("mediaMute").property("text"), "取消静音")
                 self.escape()
                 QTest.qWait(200)
+
+        @unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg to generate silent local media")
+        def test_phone_video_play_and_seek_without_full_transfer(self):
+            import http.server
+            import socket
+            import threading
+            self.device()
+            path = self.paths.runtime / "sample.mp4"
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=20",
+                            "-t", "15", "-movflags", "faststart", "-g", "10", str(path)], check=True, timeout=12)
+            media, requests = path.read_bytes(), []
+            route = "/" + "3" * 32 + "/clip.mp4"
+
+            class Preview(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    if self.path != route:
+                        return self.send_error(404)
+                    value = self.headers.get("Range", "bytes=0-")
+                    start = int(value.removeprefix("bytes=").split("-")[0])
+                    requests.append((self.path, start, self.headers.get("Origin")))
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{len(media)-1}/{len(media)}")
+                    self.send_header("Content-Length", str(len(media)-start))
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(media[start:])
+                    except OSError:
+                        pass
+
+            server = self.enterContext(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Preview))
+            self.addCleanup(server.shutdown)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            c = self.ctrl
+            state = dict(device_id="AA", connected=True, multi_device=True, selection=11,
+                         management_ready=True, file_ready=False, video_preview_api=1)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            c.update(c.connectionChanged, managementReady=True, fileReady=False, multiDevice=True)
+            c._active_device, c._selection = "aa", 11
+            c.phoneVideo.sync(state)
+            c.update(c.filesChanged, files=[dict(name="录屏.mp4", size=len(media), is_dir=False,
+                                                path="/storage/emulated/0/DCIM/录屏.mp4")])
+            c.openEntry(0)
+            QTest.qWait(170)
+            self.assertIn("读取", self.item("phoneVideoHint").property("text"))
+            c.phoneVideo.timeout.timeout.emit()
+            QTest.qWait(80)
+            self.click("retryPhoneVideo")
+            req = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+            client = self.enterContext(socket.socket(socket.AF_UNIX))
+            client.settimeout(1)
+            client.connect(str(self.paths.runtime / ("video-" + req["key"] + ".sock")))
+            client.sendall((json.dumps(dict(port=server.server_port, path=route))+"\n").encode())
+            QTest.qWait(400)
+            view = self.item("mediaPreview")
+            for _ in range(60):
+                if view.property("hasVideo") and view.property("duration") > 14000: break
+                QTest.qWait(50)
+            self.assertTrue(view.property("hasVideo"))
+            self.assertTrue(view.property("seekable"))
+            self.assertTrue(requests, "player did not read the private route")
+            self.assertEqual(requests[0], (route, 0, None))
+            seek = self.item("mediaSeek")
+            seek.setProperty("value", 10000)
+            seek.moved.emit()
+            QTest.qWait(300)
+            self.assertGreaterEqual(view.property("position"), 9400)
+            # Decoder metadata and a changing playback clock do not prove the
+            # software scene graph actually renders the requested frame.
+            screen = self.item("softwarePreview")
+            point = self.center("softwarePreview")
+            frame = self.win.grabWindow()
+            colors = [frame.pixelColor(x, point.y()) for x in range(
+                point.x() - int(screen.width() / 3), point.x() + int(screen.width() / 3), 8)]
+            self.assertTrue(any(c.red() > 180 and c.green() < 60 for c in colors))
+            self.assertTrue(any(c.green() > 180 and c.red() < 60 for c in colors))
+            self.assertTrue(any(c.blue() > 180 and c.green() < 60 for c in colors))
+            self.screenshot("video-stream")
+            self.escape()
+            QTest.qWait(150)
+            self.assertFalse(c.phoneVideo.url)
+            self.assertFalse(c.transfer_queue.jobs)
+            self.assertFalse(client.recv(64))
 
         def test_management_remains_available_while_transfers_initialize(self):
             self.win.resize(880, 620)

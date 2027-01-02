@@ -8,10 +8,18 @@ OPanel {
     property string kind: ""
     property url source
     property string content
+    readonly property bool streaming: pane.kind === "stream"
+    readonly property var video: backend.phoneVideo
     width: Math.min(850, parent.width - 72)
     height: Math.min(650, parent.height - 64)
+    onAboutToHide: if (streaming) video.stop()
     onClosed: { source = ""; kind = ""; content = "" }
+    Connections {
+        target: pane.video
+        function onDismissed() { if (pane.streaming) pane.close() }
+    }
     function display(type, name, url, text) {
+        if (streaming && type !== "stream") video.stop()
         title = name
         kind = type
         source = url
@@ -57,13 +65,14 @@ OPanel {
             Loader {
                 id: movie
                 anchors.fill: parent
-                active: pane.visible && (pane.kind === "video" || pane.kind === "audio")
+                active: pane.visible && (pane.kind === "video" || pane.kind === "audio"
+                        || (pane.streaming && pane.video.url.length > 0))
                 source: "MediaPlayerPane.qml"
                 Binding {
                     when: movie.status === Loader.Ready
                     target: movie.item
                     property: "mediaUrl"
-                    value: pane.source
+                    value: pane.streaming ? pane.video.url : pane.source
                 }
             }
             OText {
@@ -71,6 +80,34 @@ OPanel {
                 visible: (pane.kind === "image" && picture.status === Image.Error) ||
                          (movie.active && movie.status === Loader.Error)
                 text: "无法预览，请在接收目录中打开文件"
+            }
+            Column {
+                visible: pane.streaming && !pane.video.url
+                anchors.centerIn: parent; width: parent.width - 24; spacing: 16
+                BusyIndicator { anchors.horizontalCenter: parent.horizontalCenter; running: parent.visible && !pane.video.error }
+                OText {
+                    objectName: "phoneVideoHint"
+                    width: parent.width; wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter
+                    text: pane.video.error || "正在从手机读取视频…"
+                    color: Theme.muted
+                }
+                OButton {
+                    objectName: "retryPhoneVideo"
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    visible: !!pane.video.error; text: "重试播放"; onClicked: pane.video.retry()
+                }
+            }
+        }
+        RowLayout {
+            visible: pane.streaming; Layout.fillWidth: true
+            OText {
+                Layout.fillWidth: true; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.Wrap
+                text: "正在预览手机上的视频，关闭后不会在电脑上保留副本。"
+            }
+            OButton {
+                objectName: "downloadPhoneVideo"
+                text: "下载后预览"; visible: backend.fileReady
+                onClicked: if (pane.video.download()) pane.close()
             }
         }
         RowLayout {
