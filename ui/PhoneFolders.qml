@@ -7,6 +7,7 @@ OPanel {
     id: panel
     readonly property var picker: backend.phoneFolders
     property bool moving: false
+    property bool album: false
     property bool manual: false
     property int conflict: 3
     property string selection: ""
@@ -20,7 +21,8 @@ OPanel {
         function onInvalidated() { panel.close() }
     }
     function prepare(operation, indices, name) {
-        moving = operation === "move"
+        album = operation.startsWith("album_")
+        moving = operation === "move" || operation === "album_move"
         conflict = moving ? 1 : 3
         manual = false
         selection = indices.length === 1 ? name : "所选 " + indices.length + " 项"
@@ -39,7 +41,7 @@ OPanel {
         anchors.leftMargin: 24; anchors.rightMargin: 24; anchors.bottomMargin: 18
         spacing: 10
         OText {
-            text: backend.deviceName + "  ·  " + panel.selection
+            text: backend.deviceName + "  ·  " + panel.selection + (panel.album ? "（整个所在文件夹）" : "")
             Layout.fillWidth: true; elide: Text.ElideMiddle; color: Theme.muted
         }
         RowLayout {
@@ -146,7 +148,7 @@ OPanel {
             Item { Layout.fillWidth: true }
             OButton { text: "取消"; onClicked: panel.close() }
             OButton {
-                objectName: "useFolder"; primary: true; text: panel.moving ? "移动到此处" : "复制到此处"
+                objectName: "useFolder"; primary: true; text: panel.album ? "下一步" : panel.moving ? "移动到此处" : "复制到此处"
                 reason: (panel.manual ? pathField.text.trim().length > 0 : panel.picker.valid) ? "" : "请选择目标目录"
                 onClicked: if (panel.picker.submit(panel.manual ? pathField.text : panel.picker.path,
                                                 panel.conflict, panel.manual)) panel.close()

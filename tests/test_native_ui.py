@@ -1628,6 +1628,61 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertFalse(self.item("download").isEnabled())
             self.assertNotIn("验证", self.item("download").property("text"))
 
+        def test_album_directory_review_is_explicit_and_cannot_be_reused_after_cancellation(self):
+            from native_backend import normalize_file_response, PHONE_ROOT
+            self.device()
+            c = self.ctrl
+            c._active_device, c._selection = "aa", 4
+            c.update(c.connectionChanged,managementReady=True,multiDevice=True)
+            state = dict(device_id="AA",connected=True,file_ready=True,selection=4,multi_device=True)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            self.click("card-files")
+            self.click("category-1")
+            top = PHONE_ROOT+"/Pictures/"
+            source = [dict(bucketName=name,count=53,key="Pictures/"+key+"/",coverPath=top+key+"/photo.png")
+                      for name,key in [("冬日旅行","冬日旅行"),("截图","Screenshots")]]
+            rows = normalize_file_response({"result":{"data":source}},PHONE_ROOT)
+            c.describe_files(rows)
+            c.update(c.filesChanged, files=rows,loading=False,fileHint="共 2 项")
+            QTest.qWait(100)
+            self.click("entry-1")
+            self.assertFalse(self.item("deleteSelection").isEnabled())
+            self.click("entry-0")
+            sender = self.enterContext(patch.object(c,"write_file_request",return_value=True))
+            def respond():
+                request = sender.call_args.args[0]
+                self.assertEqual(request["api"], "file.info.search")
+                self.assertEqual(request["body"]["list"],[top+"冬日旅行"])
+                v = dict(filePath=top+"冬日旅行",fileType="files",folderItem=64,fileSize=4096,
+                         lastModifyDate="2027/01/01 18:03:45")
+                c.albumFolders.handle(request["sessionId"],dict(api=request["api"],statusCode=200,deviceId="aa",
+                                                          result={"result":[v]}))
+                QTest.qWait(160)
+            self.click("deleteSelection", wait=190)
+            respond()
+            self.assertFalse(self.item("submitAlbumFolder").isEnabled())
+            self.assertIn("隐藏文件",self.item("albumFolderScope").property("text"))
+            self.click("albumFolderConsent")
+            self.assertTrue(self.item("submitAlbumFolder").isEnabled())
+            self.screenshot("album-directory")
+            self.click("submitAlbumFolder")
+            self.escape()
+            respond()
+            self.assertFalse(c.fileBusy or c.albumFolders.ready)
+            self.assertEqual(sender.call_count,2)
+            self.click("entry-0",button=Qt.RightButton)
+            self.click("menu-rename",wait=170)
+            respond()
+            self.assertEqual(self.item("albumNewName").property("text"), "冬日旅行")
+            self.item("albumNewName").setProperty("text","旅途")
+            self.click("albumFolderConsent")
+            self.click("submitAlbumFolder")
+            respond()
+            self.assertTrue(c.fileBusy)
+            op = sender.call_args.args[0]
+            self.assertEqual(op["api"], "file.operate")
+            self.assertEqual(op["body"]["targetFileInfo"],dict(displayName="旅途"))
+
         def test_dragging_completed_phone_copies_and_copying_from_history(self):
             from PySide6.QtCore import QPoint
             self.device()

@@ -181,7 +181,7 @@ class FileWorkspace:
             raise ValueError("文件列表已更新，请重新选择")
         return [ui.files[i].copy() for i in indices]
 
-    def perform(self, action, indices, value, revision, now, *, conflict=None):
+    def perform(self, action, indices, value, revision, now, *, conflict=None, album_folders=None):
         ui = self.ui
         if revision != ui.fileRevision or not ui.managementReady or not ui._active_device or ui.loading:
             raise ValueError("文件列表或连接已改变，请重新选择")
@@ -193,6 +193,13 @@ class FileWorkspace:
         if action in ("new", "paste") and (ui.fileCategory or ui.searchWord):
             raise ValueError("请先打开目标目录")
         items = self._selection(indices)
+        if album_folders is not None:
+            # Only the whole-folder review can supply these verified sources.
+            if (action not in ("copy", "move", "rename", "delete") or ui.fileCategory != 1
+                    or not items or not all(i.get("bucket") for i in items) or ui.albumName or ui.searchWord
+                    or [i.get("albumRoot") for i in items] != [f["path"] for f in album_folders]):
+                raise ValueError("相册目录已改变，请重新选择")
+            items = album_folders
         if action in ("duplicate", "cut"):
             if not items or any(i.get("bucket") for i in items):
                 raise ValueError("请先选择要操作的文件")

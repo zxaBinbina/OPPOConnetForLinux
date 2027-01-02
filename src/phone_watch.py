@@ -54,6 +54,7 @@ class FileWatch(QObject):
             return True
         # No event data ever goes into the actual model, transfer or editor.
         ui.editChecks.invalidate(folders)
+        ui.albumFolders.invalidate(folders)
         if not self._active:
             return True
         now = monotonic()

@@ -145,6 +145,142 @@ class WorkspaceLoopback(unittest.TestCase):
         self.assertFalse(c.fileBusy)
         return picker, req, state
 
+    def album_fixture(self):
+        c = self.c
+        state = dict(device_id=DEVICE, connected=True, selection=8, multi_device=True,
+                     management_ready=True,file_ready=False)
+        self.state.write_text(json.dumps(state))
+        c._selection = 8
+        c.data.update(multiDevice=True, fileReady=False, managementReady=True, fileCategory=1)
+        raw = [dict(key=key+"/", bucketName=name, count=3, coverPath=f"{PHONE_ROOT}/{key}/cover.jpg")
+               for key,name in [("DCIM/Camera","相机"),("Pictures/旅行","旅行"),
+                                ("Pictures/Screenshots","截图"),("Pictures/旅行/海边","海边")]]
+        c.data["files"] = normalize_file_response(dict(result=raw), PHONE_ROOT)
+        self.directories = [dict(filePath=row["path"], fileType="files", folderItem=5, fileSize=4096,
+                                 lastModifyDate="2026/12/01 12:12:12") for row in c.files]
+        return c.albumFolders, state
+
+    def album_reply(self, indices, **kwargs):
+        req = self.read()
+        self.assertEqual(req["api"], "file.info.search")
+        self.assertEqual(req["body"]["list"], [self.c.files[i]["albumRoot"] for i in indices])
+        rows = [self.directories[i] for i in indices]
+        rows[-1] = rows[-1] | kwargs
+        self.send(req, dict(result=json.dumps(rows)), statusCode=200, deviceId=DEVICE)
+        return req
+
+    def test_whole_album_delete_is_reviewed_again_and_only_targets_exact_folders(self):
+        a, _ = self.album_fixture()
+        c = self.c
+        self.assertFalse(c.fileAction("delete", [0,1], "", c.fileRevision))
+        self.assertFalse(c.fileAction("duplicate", [0], "", c.fileRevision))
+        self.assertTrue(a.begin("delete", [0,1], c.fileRevision))
+        self.assertTrue(a.loading)
+        self.album_reply([0,1])
+        self.assertTrue(a.ready)
+        self.assertFalse(c.fileBusy)
+        self.assertEqual([r["children"] for r in a.rows], [5,5])
+        a.submit("")
+        a.submit("")
+        req = self.album_reply([0,1])
+        self.assertFalse(a.ready)
+        self.assertTrue(c.fileBusy)
+        op = self.read()
+        self.assertEqual(op["api"], "file.operate")
+        self.assertEqual(op["body"]["operateType"], 5)
+        self.assertEqual(op["body"]["option"], 2)
+        self.assertEqual(op["body"]["sourceFileInfo"], [
+            dict(data=PHONE_ROOT+"/DCIM/Camera"),dict(data=PHONE_ROOT+"/Pictures/旅行")])
+        self.send(req, dict(result=self.directories[:2]), statusCode=200, deviceId=DEVICE)
+        self.send(op, dict(code=200), statusCode=200, deviceId=DEVICE)
+        self.assertEqual(self.read()["api"],"file.category.query")
+
+    def test_album_folder_rename_must_recheck_metadata_and_active_editor(self):
+        a, _ = self.album_fixture()
+        self.assertTrue(a.begin("rename", [0], 0))
+        self.album_reply([0])
+        a.submit("../other")
+        self.assertTrue(a.error)
+        self.assertFalse(a.loading)
+        a.submit("新目录")
+        self.album_reply([0],folderItem=6)
+        self.assertFalse(a.ready or self.c.fileBusy)
+        self.assertIn("改变",a.error)
+        self.assertTrue(a.begin("rename", [0], 0))
+        self.album_reply([0])
+        a.submit("新目录")
+        self.c.pending_edits[PHONE_ROOT+"/DCIM/Camera/doc.txt"] = dict(tracked=True)
+        self.album_reply([0])
+        self.assertIn("监听", a.error)
+        self.assertFalse(self.c.fileBusy)
+        self.c.pending_edits.clear()
+        self.assertTrue(a.begin("rename", [0], 0))
+        self.album_reply([0])
+        a.submit("新目录")
+        self.album_reply([0])
+        req = self.read()
+        self.assertEqual(req["body"]["targetFileInfo"], dict(displayName="新目录"))
+        self.assertEqual(req["body"]["sourceFileInfo"], [dict(data=PHONE_ROOT+"/DCIM/Camera")])
+
+    def test_album_copy_picker_rechecks_folder_after_destination_review(self):
+        a,_ = self.album_fixture()
+        p = self.c.phoneFolders
+        self.assertTrue(p.begin("album_copy", [1], 0))
+        req = self.read()
+        self.assertEqual(req["api"], "file.select.path")
+        self.send(req, dict(code=200, data=dict(currentPath=PHONE_ROOT,pageNo=1,result=[],total=0)),deviceId=DEVICE)
+        self.assertFalse(p.submit(PHONE_ROOT+"/Pictures/旅行/子目录",3,True))
+        self.assertTrue(p.submit(PHONE_ROOT,3,False))
+        self.assertEqual(a.destination, PHONE_ROOT)
+        self.album_reply([1])
+        self.assertFalse(self.c.fileBusy)
+        a.submit("")
+        self.album_reply([1])
+        op = self.read()
+        self.assertEqual(op["body"]["operateType"], 3)
+        self.assertEqual(op["body"]["conflictPolicy"],3)
+        self.assertEqual(op["body"]["sourceFileInfo"],[dict(data=PHONE_ROOT+"/Pictures/旅行",displayName="旅行")])
+
+    def test_unknown_merged_and_overlapping_albums_cannot_be_folder_sources(self):
+        a, _ = self.album_fixture()
+        for indices in ([0,0], [1,3], [2], [-1], [5], [True], [2,1], []):
+            self.assertFalse(a.begin("delete", indices, 0))
+        self.assertFalse(a.begin("rename", [0,1], 0))
+        self.assertFalse(a.begin("purge", [0], 0))
+        self.assertFalse(a.begin("delete", [0], 7))
+        original = self.c.files[0]
+        for change in [dict(cover=""),dict(cover=PHONE_ROOT+"/x.jpg"),dict(bucket="invalid"),
+                       dict(albumRoot=PHONE_ROOT),dict(is_dir=False),dict(path=original["cover"])]:
+            self.c.data["files"][0] = original | change
+            self.assertFalse(a.begin("delete",[0],0))
+        self.assertFalse(self.c.fileBusy)
+
+    def test_album_review_late_replies_changes_and_timeouts_do_not_mutate(self):
+        a, state = self.album_fixture()
+        for failure in ("cancel","invalidate","revision","device","timeout","wrong_path","file"):
+            self.assertTrue(a.begin("delete",[0],self.c.fileRevision))
+            self.album_reply([0])
+            a.submit("")
+            invalid = {}
+            if failure=="cancel":
+                a.reset()
+            elif failure=="invalidate":
+                a.invalidate([PHONE_ROOT+"/DCIM"])
+            elif failure=="revision":
+                self.c.update(self.c.filesChanged, files=list(self.c.files),fileHint="changed")
+            elif failure=="device":
+                self.state.write_text(json.dumps(state | dict(selection=9)))
+            elif failure=="timeout":
+                with patch("album_folders.time.monotonic", return_value=time.monotonic()+15):
+                    a.tick()
+            elif failure=="wrong_path":
+                invalid["filePath"]=PHONE_ROOT+"/unrelated"
+            else:
+                invalid["fileType"]="image"
+            self.album_reply([0], **invalid)
+            self.assertFalse(self.c.fileBusy or a.ready or a.loading, failure)
+            self.state.write_text(json.dumps(state))
+
     def test_destination_pagination_filters_nonfolders_and_keeps_main_selection(self):
         p, req, state = self.folder_picker()
         def listing(page, rows, total, path=PHONE_ROOT):

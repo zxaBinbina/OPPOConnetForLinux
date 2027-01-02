@@ -6,6 +6,7 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from native_backend import PHONE_ROOT
 from phone_files import management_request, require_success, storage_path
+from album_folders import album_items
 
 PAGE = 50
 API = "file.select.path"
@@ -86,11 +87,11 @@ class PhoneFolders(QObject):
         self.close()
         try:
             device = ui.active_file_device(management=True)
-            if (not indices or action not in ("copy", "move") or revision != ui.fileRevision
+            if (not indices or action not in ("copy", "move", "album_copy", "album_move") or revision != ui.fileRevision
                     or ui.fileBusy or ui.loading or ui.fileCategory == 1001 and not ui.searchWord
                     or not ui.multiDevice or type(ui._selection) is not int):
                 raise ValueError("请重新选择手机文件")
-            items = ui.workspace._selection(indices)
+            items = album_items(ui, indices) if action.startswith("album_") else ui.workspace._selection(indices)
             if len(items) > 200 or any(item.get("bucket") for item in items):
                 raise ValueError("请选择不超过 200 项手机文件或文件夹")
             for item in items:
@@ -172,8 +173,12 @@ class PhoneFolders(QObject):
             self.changed.emit()
             return False
         try:
-            self.ui.workspace.perform(self._action, self._indices, value, self._owner[2], time.monotonic(),
-                                      conflict=conflict)
+            if self._action.startswith("album_"):
+                if not self.ui.albumFolders.begin(self._action[6:], self._indices, self._owner[2], value, conflict):
+                    return False
+            else:
+                self.ui.workspace.perform(self._action, self._indices, value, self._owner[2], time.monotonic(),
+                                          conflict=conflict)
         except ValueError as error:
             self._error = str(error)
             self.changed.emit()

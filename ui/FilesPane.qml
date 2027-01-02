@@ -55,7 +55,7 @@ Item {
     readonly property bool observing: visible && !searching && !!Window.window && Window.window.visible
         && Window.window.visibility !== Window.Minimized
     readonly property bool deferUpdates: selected.length > 0 || editingPath || phoneDialog.visible ||
-        destination.visible || editReview.visible || view.dragging || !view.atYBeginning
+        destination.visible || editReview.visible || albumReview.visible || view.dragging || !view.atYBeginning
     function updateWatch() { if (backend) backend.fileWatch.view(observing, deferUpdates) }
     onObservingChanged: updateWatch()
     onDeferUpdatesChanged: updateWatch()
@@ -164,11 +164,18 @@ Item {
     readonly property string selectionReason: actionReason || (!selected.length ? "请先选择文件" :
         selected.some(i => pane.directory[i]?.bucket) ? "请进入相册选择文件" : "")
     readonly property bool albums: selected.some(i => !!pane.directory[i]?.bucket)
+    readonly property string albumReason: !albums ? "" : actionReason || (searching ? "请先退出搜索"
+        : backend.albumFolders.reason(selected, backend.fileRevision))
     readonly property string exportReason: !albums ? selectionReason : actionReason ||
         (selected.every(i => !!pane.directory[i]?.albumRoot) ? "" : "请进入相册选择图片")
     readonly property bool actionKeys: view.activeFocus && !selectionReason && !phoneDialog.visible
     function operate(action) {
-        if (action === "duplicate" || action === "cut")
+        if (albums && ["rename","delete","move","copy"].includes(action)) {
+            if (albumReason) return
+            if (action === "copy" || action === "move")
+                destination.prepare("album_" + action, selected, pane.entry?.name || "")
+            else backend.albumFolders.begin(action, selected, backend.fileRevision, "", 0)
+        } else if (action === "duplicate" || action === "cut")
             backend.fileAction(action, selected, "", backend.fileRevision)
         else if (backend.multiDevice && (action === "move" || action === "copy"))
             destination.prepare(action, selected, pane.entry?.name || "")
@@ -182,6 +189,7 @@ Item {
     Shortcut { sequence: "F2"; enabled: pane.actionKeys && !!pane.entry && !pane.trash; onActivated: pane.operate("rename") }
     Shortcut { sequence: "Delete"; enabled: pane.actionKeys; onActivated: pane.operate(pane.trash ? "purge" : "delete") }
     PhoneFileDialog { id: phoneDialog }
+    AlbumFolderReview { id: albumReview }
     EditReview { id: editReview }
     PhoneFolders { id: destination }
     onSearchingChanged: if (!searching) {
@@ -507,9 +515,15 @@ Item {
             spacing: 6
             OText { text: "已选择 " + pane.selected.length + " 项"; font.pixelSize: 12; Layout.fillWidth: true }
             OButton { visible: !pane.trash; objectName: "download"; text: pane.downloadLabel; quiet: true; textColor: Theme.blue; reason: pane.downloadReason; onClicked: pane.saveSelection() }
-            OButton { visible: !pane.trash; objectName: "editSelection"; text: "编辑并回写"; quiet: true; reason: pane.editReason; onClicked: pane.editSelection() }
+            OButton { visible: !pane.trash && !pane.albums; objectName: "editSelection"; text: "编辑并回写"; quiet: true; reason: pane.editReason; onClicked: pane.editSelection() }
+            OButton { visible: pane.albums; objectName: "moveAlbum"; text: "移动文件夹"; quiet: true; reason: pane.albumReason; onClicked: pane.operate("move") }
             OButton { visible: pane.trash; text: "恢复"; quiet: true; textColor: Theme.blue; reason: pane.selectionReason; onClicked: pane.operate("restore") }
-            OButton { text: pane.trash ? "彻底删除" : "删除"; quiet: true; textColor: Theme.danger; reason: pane.selectionReason; onClicked: pane.operate(pane.trash ? "purge" : "delete") }
+            OButton {
+                objectName: "deleteSelection"
+                text: pane.trash ? "彻底删除" : pane.albums ? "删除文件夹" : "删除"
+                quiet: true; textColor: Theme.danger; reason: pane.albums ? pane.albumReason : pane.selectionReason
+                onClicked: pane.operate(pane.trash ? "purge" : "delete")
+            }
             Tool { artwork: "transfer_record.svg"; hint: "传输记录"; onClicked: transfers.open() }
             Tool { artwork: Theme.icon("close-line"); objectName: "clearSelection"; hint: "取消选择"; onClicked: pane.clearSelection() }
         }
@@ -767,6 +781,15 @@ Item {
             {key:"restore", label:"恢复", reason:pane.selectionReason},
             {key:"purge", label:"彻底删除", danger:true, reason:pane.selectionReason},
             {key:"details", label:"详细信息", reason: !pane.entry ? "请选择单个项目" : ""}
+        ] : pane.albums ? [
+            {key:"open", label:"打开相册", reason: !pane.entry ? "请选择单个相册" : ""},
+            {key:"download", label:pane.downloadLabel, reason:pane.downloadReason},
+            {key:"copyLocal", label:"复制电脑副本", reason:pane.exportReason},
+            {key:"rename", label:"重命名文件夹…", reason:pane.albumReason || (!pane.entry ? "请选择单个相册" : "")},
+            {key:"copyTo", label:"复制文件夹到…", reason:pane.albumReason},
+            {key:"move", label:"移动文件夹到…", reason:pane.albumReason},
+            {key:"delete", label:"删除文件夹…", danger:true, reason:pane.albumReason},
+            {key:"details", label:"详细信息", reason: !pane.entry ? "请选择单个相册" : ""}
         ] : [
             {key:"open", label:pane.entry?.is_dir ? "打开" : pane.streamVideo ? "直接播放视频" : "预览或下载",
              reason: !pane.entry ? "请选择单个项目" : pane.entry.is_dir || pane.streamVideo ? "" : pane.downloadReason},

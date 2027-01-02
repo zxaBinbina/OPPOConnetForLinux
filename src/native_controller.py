@@ -57,6 +57,7 @@ import phone_notifications
 from phone_handoff import PhoneHandoff
 from phone_metadata import FileMetadata
 from phone_folders import PhoneFolders
+from album_folders import AlbumFolders
 from screen_request import CAPABILITY, ScreenRequest, restriction
 from cast_export import CastExport
 from nearby_devices import NearbyDevices
@@ -123,6 +124,7 @@ class NativeController(QObject):
     fileWatch = Property(QObject, lambda self: self._file_watch, constant=True)
     fileMetadata = Property(QObject, lambda self: self._file_metadata, constant=True)
     phoneFolders = Property(QObject, lambda self: self._phone_folders, constant=True)
+    albumFolders = Property(QObject, lambda self: self._album_folders, constant=True)
     remotePaste = Property(QObject, lambda self: self._remote_paste, constant=True)
     phoneVideo = Property(QObject, lambda self: self._phone_video, constant=True)
     multiDevice = value_property("multiDevice", bool, connectionChanged)
@@ -307,6 +309,7 @@ class NativeController(QObject):
         self.file_views = FileViews(self)
         self._file_watch = FileWatch(self)
         self._phone_folders = PhoneFolders(self)
+        self._album_folders = AlbumFolders(self)
         self._incoming_files = IncomingFiles(self)
         self._handoff = PhoneHandoff(self)
         self._desktop_files = DesktopFiles(self)
@@ -369,6 +372,7 @@ class NativeController(QObject):
             if "files" in values:
                 self._file_metadata.closeDetails()
                 self._phone_folders.reset()
+                self._album_folders.reset()
                 self.data["fileRevision"] += 1
             if "recentFiles" in values:
                 self.data["recentRevision"] += 1
@@ -522,6 +526,7 @@ class NativeController(QObject):
         self.workspace.reset()
         self._file_metadata.reset()
         self._phone_folders.reset()
+        self._album_folders.reset()
         self.data["fileRevision"] += 1
         self._recent_timeout.stop()
         self._recent_session = None
@@ -653,6 +658,7 @@ class NativeController(QObject):
         self._file_watch.tick(state)
         self._file_metadata.tick()
         self._phone_folders.tick(time.monotonic())
+        self._album_folders.tick()
         if self.data["loading"] and time.monotonic() > self.request_deadline:
             self.requests.clear()
             self.update(self.filesChanged, loading=False, fileHint="读取超时，请确认手机已允许文件访问后重试")
@@ -808,7 +814,8 @@ class NativeController(QObject):
                 continue
             if (self.thumbnails.handle(session, message) or self.workspace.handle(session, message)
                     or self._file_metadata.handle(session, message) or self._cast_export.handle(session, message)
-                    or self._phone_folders.handle(session, message) or self._edit_checks.handle(session, message)):
+                    or self._phone_folders.handle(session, message) or self._edit_checks.handle(session, message)
+                    or self._album_folders.handle(session, message)):
                 continue
             if session == self._recent_session:
                 if message.get("api", "file.category.query") != "file.category.query":
