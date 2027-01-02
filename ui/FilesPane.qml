@@ -53,7 +53,17 @@ Item {
     readonly property string uploadReason: offline || (!backend.uploadReady ? "手机文件发送服务尚未就绪" : "")
     readonly property var metadata: backend.fileMetadata
     readonly property var categories: metadata.menu
-    Component.onCompleted: metadata.setActive(!extendedSearch)
+    readonly property bool observing: visible && !searching && !!Window.window && Window.window.visible
+        && Window.window.visibility !== Window.Minimized
+    readonly property bool deferUpdates: selected.length > 0 || editingPath || phoneDialog.visible ||
+        destination.visible || view.dragging || !view.atYBeginning
+    function updateWatch() { if (backend) backend.fileWatch.view(observing, deferUpdates) }
+    onObservingChanged: updateWatch()
+    onDeferUpdatesChanged: updateWatch()
+    Component.onCompleted: {
+        metadata.setActive(!extendedSearch)
+        updateWatch()
+    }
     onExtendedSearchChanged: if (metadata) metadata.setActive(!extendedSearch)
     readonly property var results: {
         if (searching && scope === "phone")
@@ -164,6 +174,7 @@ Item {
         backend.endSearch()
     }
     Component.onDestruction: if (backend) {
+        backend.fileWatch.view(false, false)
         backend.fileMetadata.setActive(false)
         if (searching) {
             clearSearch()
@@ -338,6 +349,13 @@ Item {
             }
             Tool {
                 artwork: Theme.icon("refresh"); hint: "刷新"; reason: pane.offline
+                onClicked: backend.refreshFiles()
+            }
+            OButton {
+                objectName: "fileChanged"
+                visible: backend.fileWatch.dirty && pane.deferUpdates
+                text: "有变化，刷新"; quiet: true; textColor: Theme.blue
+                reason: backend.loading || backend.fileBusy ? "请等待当前操作完成" : ""
                 onClicked: backend.refreshFiles()
             }
             Flickable {

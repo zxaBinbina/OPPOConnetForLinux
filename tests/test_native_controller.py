@@ -106,6 +106,64 @@ class StartupReconnectTests(unittest.TestCase):
         self.assertFalse(self.controller.connecting)
         self.assertIn("重新搜索", self.controller.connectionHint)
 
+    def test_file_observer_coalesces_changes_and_preserves_the_page_while_busy(self):
+        from PySide6.QtNetwork import QLocalSocket
+        c = self.controller
+        c.timer.stop()
+        c.data.update(running=True, multiDevice=True, managementReady=True, connected=True, pageNumber=3,
+                      fileCategory=0, remotePath=PHONE_ROOT + "/Download")
+        c._active_device, c._selection = "020304050607", 15
+        watch = c.fileWatch
+        message = dict(api="file.recently.list", deviceId=c._active_device, selection=15,
+                       changedFolders=[c.remotePath])
+        now = [0.]
+        api = {"file_watch_api": 1}
+        with patch.object(c.oshare, "state", return_value=QLocalSocket.ConnectedState), \
+             patch.object(c, "request_files", return_value=True) as refresh, \
+             patch.object(c, "command", return_value=True) as cmd, \
+             patch.object(c.fileMetadata, "refresh") as counts, \
+             patch("phone_watch.monotonic", side_effect=lambda: now[0]):
+            watch.view(True, False)
+            watch.tick({})
+            cmd.assert_not_called()
+            watch.tick(api)
+            first = cmd.call_args.args[0]
+            self.assertRegex(first, r"^file_watch 15 [0-9a-f]{16} on$")
+            for other in (dict(deviceId="other"), dict(selection=16), dict(changedFolders=None)):
+                c.oshare.readAll = lambda: (json.dumps(message | other) + "\n").encode()
+                c.read_oshare()
+            self.assertFalse(watch.dirty)
+            self.assertTrue(watch.handle(message | dict(changedFolders=[PHONE_ROOT])))
+            now[0] += 1
+            watch.tick(api)
+            counts.assert_called_once()
+            refresh.assert_not_called()
+            for i in range(20):
+                now[0] += .1
+                watch.handle(message)
+                watch.tick(api)
+            self.assertTrue(watch.dirty)
+            refresh.assert_not_called()
+            watch.view(True, True)
+            now[0] += 2
+            watch.tick(api)
+            refresh.assert_not_called()
+            self.assertEqual(counts.call_count, 2)
+            watch.view(True, False)
+            c.data["fileBusy"] = True
+            now[0] += 3
+            watch.tick(api)
+            refresh.assert_not_called()
+            c.data["fileBusy"] = False
+            watch.tick(api)
+            refresh.assert_called_once_with(3)
+            self.assertFalse(watch.dirty)
+            self.assertEqual(cmd.call_args.args[0], first)
+            watch.handle(message)
+            watch.view(False, False)
+            self.assertFalse(watch.dirty)
+            self.assertEqual(cmd.call_args.args[0], first[:-2] + "off")
+
     def test_one_startup_attempt_through_real_control_socket(self):
         self.controller.maybe_reconnect()
         self.controller.maybe_reconnect()

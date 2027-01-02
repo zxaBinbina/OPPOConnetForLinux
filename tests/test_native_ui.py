@@ -2132,6 +2132,36 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                                  ("file.operate", root+"/Documents", 1))
                 self.assertEqual((c.remotePath, c.files[0]["name"]), (root,"报告.pdf"))
 
+        def test_file_observer_defers_changes_while_selected_and_stops_with_page(self):
+            from PySide6.QtNetwork import QLocalSocket
+            self.device()
+            c = self.ctrl
+            c._active_device, c._selection = "112233445566", 8
+            c.update(c.connectionChanged, multiDevice=True, managementReady=True)
+            self.click("card-files")
+            c.update(c.filesChanged, files=[dict(name="例子.txt", path="/storage/emulated/0/例子.txt",
+                is_dir=False, typeLabel="TXT", modified="", bucket="", sizeLabel="")])
+            QTest.qWait(90)
+            api = {"file_watch_api": 1}
+            watch = c.fileWatch
+            with patch.object(c.oshare, "state", return_value=QLocalSocket.ConnectedState), \
+                    patch.object(c, "request_files", return_value=True) as refresh:
+                watch.tick(api)
+                self.assertTrue(self.command.call_args.args[0].endswith(" on"))
+                self.click("entry-0")
+                watch.handle(dict(api="file.recently.list", deviceId=c._active_device, selection=8,
+                                  changedFolders=["/storage/emulated/0"]))
+                self.assertTrue(watch.dirty)
+                watch._quiet = 0
+                watch.tick(api)
+                refresh.assert_not_called()
+                self.click("clearSelection")
+                watch._next = 0
+                watch.tick(api)
+                refresh.assert_called_once_with(1)
+                self.click("nav-mirror")
+                self.assertTrue(self.command.call_args.args[0].endswith(" off"))
+
         def test_file_dynamic_sources_counts_and_detail_follow_phone(self):
             self.device()
             c = self.ctrl

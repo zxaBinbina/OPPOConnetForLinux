@@ -717,7 +717,7 @@ impl OShareRouter {
 
                 }
             }
-            "file.path.list" | "file.recently.list" | "file.category.query"
+            "file.path.list" | "file.category.query"
                 if self.foreground && self.management_ready() && self.ctrl_sid == Some(sid) => {
                 let items = val
                     .pointer("/result/data/result")

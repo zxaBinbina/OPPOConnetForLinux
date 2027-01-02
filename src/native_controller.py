@@ -60,6 +60,7 @@ from screen_request import CAPABILITY, ScreenRequest, restriction
 from cast_export import CastExport
 from nearby_devices import NearbyDevices
 from phone_sync import PhoneSync
+from phone_watch import FileWatch
 from desktop_files import DesktopFiles
 
 
@@ -115,6 +116,7 @@ class NativeController(QObject):
     castExport = Property(QObject, lambda self: self._cast_export, constant=True)
     nearby = Property(QObject, lambda self: self._nearby, constant=True)
     phoneSync = Property(QObject, lambda self: self._phone_sync, constant=True)
+    fileWatch = Property(QObject, lambda self: self._file_watch, constant=True)
     fileMetadata = Property(QObject, lambda self: self._file_metadata, constant=True)
     phoneFolders = Property(QObject, lambda self: self._phone_folders, constant=True)
     remotePaste = Property(QObject, lambda self: self._remote_paste, constant=True)
@@ -293,6 +295,7 @@ class NativeController(QObject):
         self._upload_target = None
         self.workspace = FileWorkspace(self)
         self._file_metadata = FileMetadata(self)
+        self._file_watch = FileWatch(self)
         self._phone_folders = PhoneFolders(self)
         self._incoming_files = IncomingFiles(self)
         self._handoff = PhoneHandoff(self)
@@ -493,6 +496,7 @@ class NativeController(QObject):
                     deviceName=devices[0]["name"] if devices else "手机")
 
     def _clear_files(self):
+        self._file_watch.reset()
         self._cast_export.clear()
         self._desktop_files.release()
         self._search.disconnect_device()
@@ -621,6 +625,7 @@ class NativeController(QObject):
         self._incoming_files.sync()
         self._handoff.sync(state)
         self.workspace.check_timeout(time.monotonic())
+        self._file_watch.tick(state)
         self._file_metadata.tick()
         self._phone_folders.tick(time.monotonic())
         if self.data["loading"] and time.monotonic() > self.request_deadline:
@@ -721,6 +726,7 @@ class NativeController(QObject):
             self.requests.clear()
             self.update(self.filesChanged, loading=False, fileHint="无法读取手机文件，请刷新重试")
             return False
+        self._file_watch.refreshed()
         self.initial_listing_requested = True
         self.request_deadline = time.monotonic() + 15
         self.update(self.filesChanged, loading=True, fileHint="正在读取手机文件")
@@ -764,7 +770,7 @@ class NativeController(QObject):
                 continue
             if message.get("deviceId") and self._active_device and str(message["deviceId"]).casefold() != self._active_device:
                 continue
-            if self._search.handle(message):
+            if self._file_watch.handle(message) or self._search.handle(message):
                 continue
             session = message.get("sessionId")
             if not isinstance(session, str):
@@ -1872,6 +1878,7 @@ class NativeController(QObject):
 
     def shutdown(self):
         self.timer.stop()
+        self._file_watch.reset()
         self._nearby.stop()
         self._phone_video.stop()
         self._search.clear()

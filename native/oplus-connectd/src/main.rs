@@ -1,6 +1,7 @@
 mod paths;
 mod peers;
 mod device_status;
+mod file_watch;
 mod sync_request;
 mod screen_request;
 mod desktop_watch;
@@ -844,6 +845,7 @@ async fn serve_datatrans(
             let mut thumbnails = thumbnails::Thumbnails::default();
             let mut phone_video = phone_video::Preview::default();
             let mut new_files = material_flow::Inbox::default();
+            let mut file_watch = file_watch::Watch::default();
             let mut handoffs = handoff::Inbox::default();
             let mut screen_requests = screen_request::Inbox::default();
             let mut sync_requests = sync_request::Requests::default();
@@ -939,6 +941,13 @@ async fn serve_datatrans(
                         }
                         if connection.is_some() {
                             let selected = peers.selected(&oshare_router.peer_device_id);
+                            if let Some(cipher) = app_cipher.as_mut() {
+                                if let Some((sid, msg)) = file_watch.sync(&oshare_router.peer_device_id, selected,
+                                    oshare_router.management_ready(), oshare_router.ctrl_sid, std::time::Instant::now()) {
+                                    let Ok(enc) = cipher.encrypt_frame_compact(&msg) else {return;};
+                                    if stream.write_all(&oaf::frame_tl_data(sid,&enc)).await.is_err() {return;}
+                                }
+                            }
                             if exports.active() {
                                 exports.sync(&oshare_router.peer_device_id, &peers, cast_export::window(&cast_servers, selected));
                             }
@@ -1488,6 +1497,9 @@ async fn serve_datatrans(
                                 notif_mgr.sync(&oshare_router.peer_device_id,
                                     cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game));
                                 notif_mgr.command(verb, arg);
+                            }
+                            "file_watch" => {
+                                file_watch.request(arg, peers.selected(&oshare_router.peer_device_id), std::time::Instant::now());
                             }
                             "root" | "ls" | "recent" => {
                                 if !oshare_router.management_ready() { continue; }
@@ -2618,10 +2630,15 @@ async fn serve_datatrans(
                                                                                 "  -> *** DECRYPTED OSHARE (sid={sid}, t={t}, {}B) ***",
                                                                                 plain.len(),
                                                                             );
-                                                                            if let Some(tx) = OSHARE_RX_TX.get().filter(|_| peers.selected(&oshare_router.peer_device_id).is_some()) {
-                                                                                if let Some(line) = peers::oshare_event(&oshare_router.peer_device_id, &plain) {
-                                                                            let _ = tx.send(line);
-                                                                        }
+                                                                            let owner = &oshare_router.peer_device_id;
+                                                                            let selected = peers.selected(owner);
+                                                                            if let Some(tx) = OSHARE_RX_TX.get().filter(|_| selected.is_some()
+                                                                                && connection.is_some() && oshare_router.ctrl_sid == Some(sid)) {
+                                                                                let event = peers::oshare_event(owner, &plain).or_else(|| {
+                                                                                    if !oshare_router.management_ready() {return None;}
+                                                                                    file_watch.event(owner, selected, sid, &plain, std::time::Instant::now())
+                                                                                });
+                                                                                if let Some(line) = event { let _ = tx.send(line); }
                                                                             }
                                                                             Some(plain)
                                                                         }
