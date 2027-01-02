@@ -184,7 +184,8 @@ class Keyboard(unittest.TestCase):
         self.ui.transfer_queue.add.assert_not_called()
 
     def test_one_off_drop_requires_distinct_consent_for_one_file_and_live_route(self):
-        self.ui._tracked = self.ui.verifiedDownloadReady = True
+        self.ui._tracked = False
+        self.ui.verifiedDownloadReady = True
         self.ui.fileReady = False
         self.ui.active_file_device = MagicMock(return_value="aa")
         self.ui.format_size = str
@@ -221,6 +222,7 @@ class Keyboard(unittest.TestCase):
         self.assertFalse(self.link.drop.needsVerification)
         self.event("drop_offer", task="P4", files=files[:1])
         self.ui.fileReady = True
+        self.ui._tracked = True
         self.link.drop.verifyAndAccept()
         self.assertEqual(self.actions()[0]["decision"], "cancel")
         self.event("drop_offer", task="P5", files=files[:1])

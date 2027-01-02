@@ -1083,11 +1083,11 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.assertEqual(json.loads(phone.recv(4096)), dict(action="drop", task="P45", decision="saved"))
                 QTest.qWait(160)
                 state.update(file_ready=False, management_ready=True, verified_download_api=2)
-                self.ctrl._ready_peers.clear()
-                self.ctrl.update(self.ctrl.connectionChanged, fileReady=False, transport="lan",
-                                 verifiedDownloadReady=True, managementReady=True)
                 (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
-                link.sync(state)
+                with patch.object(NativePaths, "backend_available", return_value=True), patch.object(self.ctrl, "refreshRemoteStatus"):
+                    self.ctrl.poll()
+                self.assertFalse(self.ctrl._tracked)
+                self.assertTrue(self.ctrl.verifiedDownloadReady)
                 phone.sendall((json.dumps(dict(offer, task="P46")) + "\n").encode())
                 QTest.qWait(180)
                 self.assertIn("无线调试", self.item("phoneDropVerification").property("text"))

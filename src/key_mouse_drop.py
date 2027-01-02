@@ -77,8 +77,9 @@ class PhoneDrop(QObject):
             self.cancel()
 
     def _current(self):
-        if (not self.link.ready or not self.ui._tracked or self._folder != self.ui.paths.downloads
-                or self.ui.fileReady != (not self._verify)):
+        capable = ((self.ui.verifiedDownloadReady and not self.ui.fileReady) if self._verify
+                   else (self.ui.fileReady and self.ui._tracked))
+        if not self.link.ready or not capable or self._folder != self.ui.paths.downloads:
             return False
         try:
             return (self.link.current()
