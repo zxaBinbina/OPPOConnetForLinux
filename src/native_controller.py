@@ -445,6 +445,18 @@ class NativeController(QObject):
         for key, item in zip(self._targets, devices):
             if key.casefold() in tablets:
                 item["tablet"] = True
+            if item["connected"] and key.casefold() in online:
+                entry = online[key.casefold()]
+                battery = entry.get("battery")
+                if isinstance(battery, dict):
+                    level = battery.get("level")
+                    if type(level) is int and 0 <= level <= 100 and type(battery.get("charging")) is bool:
+                        item.update(level=level, charging=battery["charging"])
+                settings = entry.get("phone_switches")
+                if isinstance(settings, dict):
+                    item["switches"] = {k: settings[k] for k in (
+                        "notifications", "new", "clipboard", "handoff", "html", "keyboard", "expand", "game", "cast"
+                    ) if type(settings.get(k)) is bool}
         return dict(devices=devices, hasPaired=bool(devices),
                     deviceName=devices[0]["name"] if devices else "手机")
 

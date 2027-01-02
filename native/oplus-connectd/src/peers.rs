@@ -187,6 +187,33 @@ impl Peers {
         }
     }
 
+    pub fn status(&self, id: &str, update: crate::device_status::Update) {
+        if update.battery.is_none() && update.switches.is_none() {
+            return;
+        }
+        let mut state = self.lock();
+        let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) else {
+            return;
+        };
+        let mut changed = false;
+        if let Some((level, charging)) = update.battery {
+            let battery = json!({"level":level, "charging":charging});
+            if entry["battery"] != battery {
+                entry["battery"] = battery;
+                changed = true;
+            }
+        }
+        if let Some(switches) = update.switches {
+            if entry["phone_switches"] != switches {
+                entry["phone_switches"] = switches;
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish(&mut state, false);
+        }
+    }
+
     pub fn cast_unlock(&self, id: &str, mode: Option<crate::cast_unlock::Mode>) {
         let mut state = self.lock();
         if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {

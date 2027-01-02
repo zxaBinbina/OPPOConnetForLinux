@@ -1,5 +1,6 @@
 mod paths;
 mod peers;
+mod device_status;
 mod thumbnails;
 mod phone_video;
 mod material_flow;
@@ -2180,9 +2181,19 @@ async fn serve_datatrans(
                                                                                         peers.selected(&oshare_router.peer_device_id));
                                                                                 }
                                                                             }
-                                                                            if let Some(on) = key_mouse::screen(&payload_str,&oshare_router.peer_device_id) {
-                                                                                phone_display.update(Some(on), None);
-                                                                                if let Some(s) = &keyboard { s.display(phone_display.interactive()); }
+                                                                            if Some(msg.local_src) == peer_dev_id {
+                                                                                let id = &oshare_router.peer_device_id;
+                                                                                if let Some(on) = key_mouse::screen(&payload_str,id) {
+                                                                                    phone_display.update(Some(on), None);
+                                                                                    if let Some(s) = &keyboard { s.display(phone_display.interactive()); }
+                                                                                }
+                                                                                if let Some(update) = device_status::parse(msg.msg_type,id,&payload_str) {
+                                                                                    if update.screen.is_some() || update.locked.is_some() {
+                                                                                        phone_display.update(update.screen, update.locked);
+                                                                                        if let Some(s) = &keyboard { s.display(phone_display.interactive()); }
+                                                                                    }
+                                                                                    peers.status(id,update);
+                                                                                }
                                                                             }
                                                                             cast_apps::receive(&peers, &oshare_router.peer_device_id, &payload_str,
                                                                                 oshare_router.usb.as_deref()).await;
@@ -2219,13 +2230,11 @@ async fn serve_datatrans(
                                                                                             }
                                                                                         }
                                                                                         let _ = tx.send(ev);
-                                                                                    } else if v.get("data_sync_msg_module").and_then(|m| m.as_i64()) == Some(15001) {
+                                                                                    } else if msg.msg_type == databus::DataBusMsg::MSG_TYPE_DATASYNC
+                                                                                        && Some(msg.local_src) == peer_dev_id
+                                                                                        && v.get("data_sync_msg_module").and_then(|m| m.as_i64()) == Some(15001) {
                                                                                         if let Some(ds_str) = v.get("data_sync_msg_payload").and_then(|s| s.as_str()) {
                                                                                             if let Ok(ds_val) = serde_json::from_str::<serde_json::Value>(ds_str) {
-                                                                                                let screen_on = ds_val.get("device_screen_status").and_then(|x| x.as_bool());
-                                                                                                let locked = ds_val.get("device_screen_locked_status").and_then(|x| x.as_bool());
-                                                                                                phone_display.update(screen_on, locked);
-                                                                                                if let Some(s) = &keyboard { s.display(phone_display.interactive()); }
                                                                                                 if let Some(bat) = ds_val.get("batteryInfo") {
                                                                                                     let level = bat.get("batteryLevel").and_then(|x| x.as_i64()).unwrap_or(0);
                                                                                                     let charging = bat.get("batteryCharging").and_then(|x| x.as_i64()).unwrap_or(0);

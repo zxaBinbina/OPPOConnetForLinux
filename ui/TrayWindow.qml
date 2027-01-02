@@ -103,7 +103,15 @@ Window {
             visible: backend.connected
             Layout.fillWidth: true
             spacing: 10
-            OText { text: backend.deviceName; Layout.fillWidth: true; font.pixelSize: 18; font.weight: Font.DemiBold }
+            RowLayout {
+                Layout.fillWidth: true
+                OText { text: backend.deviceName; Layout.fillWidth: true; font.pixelSize: 18; font.weight: Font.DemiBold }
+                OText {
+                    readonly property var device: backend.devices[0] || ({})
+                    text: device.level === undefined ? "" : (device.charging ? "充电中 " : "") + device.level + "%"
+                    color: device.level <= 20 && !device.charging ? Theme.danger : Theme.muted
+                }
+            }
             Rectangle {
                 Layout.fillWidth: true; Layout.preferredHeight: 86
                 color: Theme.card; radius: 10

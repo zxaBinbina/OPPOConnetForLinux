@@ -149,8 +149,11 @@ Item {
                         OText {
                             id: tag
                             x: 14; height: parent.height
-                            text: card.selected ? (backend.onlineCount > 1 ? "当前设备" : "已连接") +
-                                (backend.transport === "usb" ? " · USB" : "") : card.online ? "已连接" : "最近连接"
+                            objectName: "deviceStatus-" + card.index
+                            text: (card.selected ? (backend.onlineCount > 1 ? "当前设备" : "已连接") +
+                                (backend.transport === "usb" ? " · USB" : "") : card.online ? "已连接" : "最近连接")
+                                + (card.online && card.modelData.level !== undefined ?
+                                    " · " + (card.modelData.charging ? "充电中 " : "") + card.modelData.level + "%" : "")
                             font.pixelSize: 12
                             color: card.online ? "#32ac45" : Theme.ink
                         }

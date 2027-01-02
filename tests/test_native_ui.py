@@ -1234,6 +1234,20 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertEqual(req["path"], original["path"])
             self.assertTrue(req["verify_adb"])
 
+        def test_device_battery_and_switches_follow_selection(self):
+            self.device()
+            c = self.ctrl
+            online = {"aa": dict(battery=dict(level=76, charging=True), phone_switches=dict(new=False)),
+                      "bb": dict(battery=dict(level=0, charging=False), phone_switches=dict(new=True))}
+            for target, level, label in [("aa", "充电中 76%", "设备未开启"), ("bb", "0%", "设备已开启")]:
+                c.update(c.connectionChanged, onlineCount=2, **c._device_list(True, target, online))
+                QTest.qWait(100)
+                self.assertIn(level, self.item("deviceStatus-0").property("text"))
+                self.click("card-sync", wait=180)
+                self.assertIn(label, self.item("phoneSwitch-new").property("text"))
+                self.escape()
+                QTest.qWait(160)
+
         def test_tray_window_while_main_window_hidden(self):
             self.win.hide()
             self.device()

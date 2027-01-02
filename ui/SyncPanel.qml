@@ -36,17 +36,22 @@ OPanel {
                     ColumnLayout {
                         spacing: 4
                         Layout.fillWidth: true
-                        OText { text: row.text; font.weight: Font.Medium; font.pixelSize: 16 }
+                        OText {
+                            objectName: "phoneSwitch-" + row.modelData.route
+                            readonly property var state: backend.devices[0]?.switches?.[row.modelData.route]
+                            text: row.text + (state === undefined ? "" : state ? " · 设备已开启" : " · 设备未开启")
+                            font.weight: Font.Medium; font.pixelSize: 15
+                        }
                         OText { text: row.modelData.info; color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.Wrap }
                     }
                     OText {
                         text: row.modelData.route === "handoff" ? (backend.handoff.items.length
-                               ? backend.handoff.items.length + " 条待处理" : backend.appRelay ? "已开启" : "电脑端未开启")
+                               ? backend.handoff.items.length + " 条待处理" : backend.appRelay ? "电脑端已开启" : "电脑端未开启")
                                : row.modelData.route === "new" && backend.incomingFiles.items.length
                                ? backend.incomingFiles.items.length + " 条提醒"
                                : (row.modelData.route === "new" ? backend.fileReminders :
                                row.modelData.route === "clipboard" ? backend.clipboardOn : backend.notificationsOn)
-                               ? "已开启" : "电脑端未开启"
+                               ? "电脑端已开启" : "电脑端未开启"
                         font.pixelSize: 12; color: Theme.muted
                     }
                     Image { source: Qt.resolvedUrl(officialAssets + Theme.icon("arrow-right")); Layout.preferredWidth: 14; Layout.preferredHeight: 14; Layout.rightMargin: 8 }
