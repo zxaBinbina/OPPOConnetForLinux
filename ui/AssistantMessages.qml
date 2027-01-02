@@ -5,7 +5,7 @@ import "."
 
 Item {
     id: page
-    readonly property var agent: backend.assistant
+    property var agent: backend.assistant
     readonly property var rows: agent.messages
     property bool follow: true
 

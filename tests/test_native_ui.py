@@ -179,6 +179,66 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("assistantBallSwitch")
             self.assertFalse(self.item("assistantBallSwitch").property("checked"))
 
+        def test_assistant_gateway_connect_chat_phone_and_leave(self):
+            g = self.ctrl.assistantGateway
+            if not g.available:
+                self.skipTest("QtWebSockets unavailable")
+            from PySide6.QtNetwork import QHostAddress
+            from PySide6.QtWebSockets import QWebSocketServer
+            server = QWebSocketServer("local", QWebSocketServer.SslMode.NonSecureMode)
+            self.addCleanup(server.close)
+            self.assertTrue(server.listen(QHostAddress("127.0.0.1")))
+            peers, frames = [], []
+
+            def incoming(text):
+                obj = json.loads(text)
+                frames.append(obj)
+                if obj["type"] == "auth":
+                    peers[0].sendTextMessage(json.dumps(dict(type="ready", activeConversationIds=[])))
+
+            def receive():
+                peer = server.nextPendingConnection()
+                peer.textMessageReceived.connect(incoming)
+                peers.append(peer)
+
+            server.newConnection.connect(receive)
+            self.win.resize(880, 620)
+            self.click("nav-assistant")
+            self.click("assistantGateway")
+            self.assertFalse(self.item("gatewayWrite").property("checked"))
+            self.item("gatewayPort").setProperty("text", str(server.serverPort()))
+            self.item("gatewayToken").setProperty("text", "local-test")
+            self.click("gatewayWrite")
+            self.screenshot("gateway-connect")
+            self.click("gatewayConnect", wait=180)
+            self.assertTrue(g.ready and g.writable)
+            self.item("gatewayInput").setProperty("text", "请帮我整理本周的项目进展。")
+            self.click("gatewaySend")
+            self.assertEqual(frames[-1]["type"], "message")
+            self.assertTrue(g.busy)
+            peers[0].sendTextMessage(json.dumps(dict(type="done", conversationId=g.current,
+                                                    runId=frames[-1]["runId"], text="本周我们完成了新版本的连接测试。")))
+            QTest.qWait(90)
+            self.assertFalse(g.busy)
+            self.assertEqual(self.item("assistantMessage-1").property("text"), g.messages[-1]["text"])
+            self.screenshot("gateway-task")
+            for obj in (dict(type="mobile_lane", action="connected", deviceId="phone"),
+                        dict(type="turn_user", text="手机上的对话", runId="phone-run"),
+                        dict(type="done", text="来自其他设备的消息", runId="phone-run")):
+                peers[0].sendTextMessage(json.dumps(obj | dict(conversationId="mobile-phone")))
+            QTest.qWait(150)
+            self.click("gatewayTask-0")
+            self.assertTrue(g.phone)
+            self.assertFalse({"gatewayInput", "gatewaySend", "gatewayStop"}.intersection(
+                item.objectName() for item in self.items(self.win.contentItem())))
+            self.screenshot("gateway-phone")
+            self.click("gatewayNew")
+            self.assertFalse(g.phone or g.messages)
+            self.click("gatewayDisconnect", wait=170)
+            self.click("gatewayLeave")
+            self.assertFalse(g.connected)
+            self.assertTrue(self.item("assistantGateway").isVisible())
+
         def enter_personal_model(self):
             self.win.resize(880, 620)
             self.click("nav-assistant")

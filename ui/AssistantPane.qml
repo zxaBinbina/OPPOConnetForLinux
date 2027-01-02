@@ -10,9 +10,13 @@ Item {
     readonly property var chat: backend.assistantWeb
     readonly property var agent: backend.assistant
     property bool workspace: false
+    property bool gateway: false
     signal openSettings()
     Component.onDestruction: if (chat) chat.close()
-    Component.onCompleted: workspace = agent.busy || !!agent.current || agent.attachments.length > 0
+    Component.onCompleted: {
+        gateway = backend.assistantGateway.connected
+        workspace = !gateway && (agent.busy || !!agent.current || agent.attachments.length > 0)
+    }
     Connections {
         target: pane.agent
         function onClosed() { pane.workspace = false }
@@ -21,6 +25,12 @@ Item {
         if (agent.activate(lane)) workspace = true
     }
 
+    Loader {
+        anchors.fill: parent; anchors.margins: 16
+        active: pane.gateway
+        visible: active
+        sourceComponent: AssistantGateway { onBack: pane.gateway = false }
+    }
     Loader {
         anchors.fill: parent; anchors.margins: 16
         active: pane.workspace
@@ -32,12 +42,17 @@ Item {
     }
 
     ColumnLayout {
-        visible: !pane.workspace
+        visible: !pane.workspace && !pane.gateway
         anchors.fill: parent; anchors.margins: 16; spacing: 10
         RowLayout {
             Layout.fillWidth: true
             OText { text: "小布助手"; font.pixelSize: 20; font.weight: Font.DemiBold }
             Item { Layout.fillWidth: true }
+            OButton {
+                objectName: "assistantGateway"; text: "本机网关"; quiet: true
+                reason: backend.assistantGateway.available ? "" : "缺少 QtWebSockets 组件"
+                onClicked: { pane.chat.close(); pane.gateway = true }
+            }
             OButton {
                 visible: pane.chat.active; hint: "重新加载"; artwork: Theme.icon("refresh"); quiet: true
                 onClicked: web.item?.load()
