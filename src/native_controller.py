@@ -46,6 +46,7 @@ from phone_video import PhoneVideo
 from incoming_files import IncomingFiles
 from transfer_queue import TransferQueue
 from device_search import SearchController
+from search_history import SearchHistory
 from notes_search import NotesSearch
 from client_support import ClientSupport
 from cast_controller import CastController
@@ -92,6 +93,7 @@ class NativeController(QObject):
     autostart = Property(bool, lambda self: self._autostart[0], notify=autostartChanged)
     autostartConflict = Property(bool, lambda self: self._autostart[1], notify=autostartChanged)
     search = Property(QObject, lambda self: self._search, constant=True)
+    searchHistory = Property(QObject, lambda self: self._search_history, constant=True)
     noteSearch = Property(QObject, lambda self: self._note_search, constant=True)
     support = Property(QObject, lambda self: self._support, constant=True)
     cast = Property(QObject, lambda self: self._cast, constant=True)
@@ -273,6 +275,8 @@ class NativeController(QObject):
         self._handoff = PhoneHandoff(self)
         self._desktop_files = DesktopFiles(self)
         self._search = SearchController(self)
+        self._search_history = SearchHistory(self)
+        self._search_history.accountChanged.connect(self._search.clear)
         self._note_search = NotesSearch(self)
         self._support = ClientSupport(self)
         self._cast = CastController(self)
@@ -1507,6 +1511,7 @@ class NativeController(QObject):
 
     def _sync_account_state(self):
         account_session = self.account_store.load_session()
+        self._search_history.check_account(account_session)
         self._note_search.check_account(account_session)
         self._assistant_web.check_account(account_session)
         self._assistant.check_account(account_session)

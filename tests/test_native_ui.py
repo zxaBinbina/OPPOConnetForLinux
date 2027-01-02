@@ -1677,6 +1677,35 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.ctrl._sync_account_state()
                 self.assertFalse(self.ctrl.noteSearch.results)
 
+        def test_search_history_discards_drafts_and_confirms_before_persisting(self):
+            self.win.resize(880, 620)
+            history = self.ctrl.searchHistory
+            self.click("openSearch")
+            self.item("sideQuery").setProperty("text", "未提交的内容")
+            self.escape()
+            self.assertFalse(history.recent)
+            history.record("本地项目")
+            history.record("待删除")
+            self.click("openSearch")
+            self.click("forget-0")
+            self.assertEqual(history.recent, ["本地项目"])
+            self.screenshot("search-history")
+            self.item("historyMode").forceActiveFocus()
+            QTest.keyClick(self.win, Qt.Key_Down)
+            QTest.qWait(165)
+            self.assertEqual(history.mode, 0)
+            self.click("confirmAction", wait=175)
+            self.assertEqual(history.mode, 1)
+            path = self.paths.config / "search-history-local.json"
+            self.assertEqual(json.loads(path.read_text())["terms"], ["本地项目"])
+            self.ctrl.account_store.save_session({"token": "fake", "user": {"ssoId": "new"}})
+            self.ctrl._sync_account_state()
+            QTest.qWait(170)
+            self.assertFalse(history.recent)
+            self.assertEqual(history.mode, 0)
+            self.click("openSearch")
+            self.assertEqual(self.item("sideQuery").property("text"), "")
+
         def test_search_offline_folder_and_ordered_phone_answer(self):
             self.win.resize(880, 620)
             folder = self.paths.downloads

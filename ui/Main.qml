@@ -160,7 +160,20 @@ ApplicationWindow {
         onClosed: {
             if (window.page === "search" && fileLoader.pane) fileLoader.pane.focusSearch()
         }
-        onClearRequested: clearHistory.open()
+        onConfirmHistory: mode => {
+            clearHistory.nextMode = mode
+            clearHistory.open()
+        }
+    }
+    Connections {
+        target: backend.searchHistory
+        function onAccountChanged() {
+            clearHistory.close()
+            if (window.page === "search") {
+                if (fileLoader.pane) fileLoader.pane.searchTerm = ""
+                window.section = fileLoader.searchReturn
+            }
+        }
     }
     Item {
         id: titlebar
@@ -256,7 +269,7 @@ ApplicationWindow {
             Connections {
                 target: fileLoader.pane
                 function onBack() { window.section = fileLoader.searchReturn }
-                function onSubmitted(term) { searchPanel.record(term) }
+                function onSubmitted(term) { backend.searchHistory.record(term) }
                 function onConnectDevice() { connectPanel.open() }
             }
         }
@@ -440,10 +453,18 @@ ApplicationWindow {
     }
     Confirm {
         id: clearHistory
-        title: "要清除全部搜索记录吗？"
-        message: "清除本次运行中的搜索记录。"
-        confirm: "清除全部"
-        onAccepted: searchPanel.recent = []
+        property int nextMode: -1
+        title: nextMode === 1 ? "保存搜索记录到本机？" : nextMode === 0 ? "只保留本次记录？"
+               : nextMode === 2 ? "关闭并清除搜索记录？" : "要清除全部搜索记录吗？"
+        message: nextMode === 1 ? "保留当前和之后提交的最近 10 条搜索词。仅保存在本机，按账号分开存储。"
+                 : nextMode === 0 ? "删除本机已保存的搜索词，本次运行中仍可查看。"
+                 : nextMode === 2 ? "删除当前搜索记录，之后不再记录搜索词。"
+                 : "删除当前账号或未登录时的全部搜索记录，不影响其他账号。"
+        confirm: nextMode === 1 ? "保存" : nextMode === 0 ? "仅本次运行" : nextMode === 2 ? "关闭并清除" : "清除全部"
+        onAccepted: {
+            if (nextMode < 0) backend.searchHistory.clear()
+            else backend.searchHistory.setMode(nextMode)
+        }
     }
     Confirm {
         id: logout

@@ -16,18 +16,22 @@ Popup {
     signal preview(string term)
     signal submitted(string term)
     signal scoped(string scope, string term)
-    signal clearRequested()
-    property var recent: []
+    signal confirmHistory(int mode)
+    readonly property var recent: backend.searchHistory.recent
+
+    Connections {
+        target: backend.searchHistory
+        function onAccountChanged() {
+            input.clear()
+            panel.close()
+        }
+    }
 
     function show(term) {
         input.text = term
         open()
         input.forceActiveFocus()
         input.selectAll()
-    }
-    function record(term) {
-        const value = term.trim()
-        if (value) recent = [value].concat(recent.filter(item => item !== value)).slice(0, 10)
     }
     function search(term) {
         input.text = term
@@ -38,7 +42,6 @@ Popup {
         }
         close()
     }
-    onClosed: record(input.text)
     background: Rectangle { color: Theme.card; radius: 10; border.color: Theme.line }
     ColumnLayout {
         anchors.fill: parent
@@ -93,11 +96,24 @@ Popup {
         RowLayout {
             Layout.fillWidth: true
             OText { text: "最近搜索"; font.pixelSize: 12; leftPadding: 4; Layout.fillWidth: true }
+            ComboBox {
+                objectName: "historyMode"
+                implicitWidth: 115; implicitHeight: 29
+                font.pixelSize: 12
+                model: ["仅本次运行", "保存在本机", "不记录"]
+                currentIndex: backend.searchHistory.mode
+                onActivated: index => {
+                    currentIndex = Qt.binding(() => backend.searchHistory.mode)
+                    if (backend.searchHistory.mode === index) return
+                    if (panel.recent.length) panel.confirmHistory(index)
+                    else backend.searchHistory.setMode(index)
+                }
+            }
             OButton {
                 visible: panel.recent.length > 0
                 objectName: "clearRecent"
                 text: "清除全部"; implicitHeight: 26; quiet: true; font.pixelSize: 12; textColor: Theme.muted
-                onClicked: panel.clearRequested()
+                onClicked: panel.confirmHistory(-1)
             }
         }
         ListView {
@@ -120,7 +136,8 @@ Popup {
                     OButton {
                         hint: "删除此条记录"; artwork: Theme.icon("close-line")
                         iconSize: 12; implicitHeight: 26; quiet: true
-                        onClicked: panel.recent = panel.recent.filter(item => item !== row.text)
+                        objectName: "forget-" + row.index
+                        onClicked: backend.searchHistory.forget(row.text)
                     }
                 }
                 onClicked: panel.search(modelData)
@@ -129,7 +146,11 @@ Popup {
                 visible: !history.count
                 anchors.centerIn: parent; spacing: 8
                 Image { source: officialAssets + "search_nodata.png"; width: 60; height: 60; fillMode: Image.PreserveAspectFit }
-                OText { anchors.horizontalCenter: parent.horizontalCenter; text: "无记录"; font.pixelSize: 13; color: Theme.muted }
+                OText {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: backend.searchHistory.mode === 2 ? "已关闭搜索记录" : "无记录"
+                    font.pixelSize: 13; color: Theme.muted
+                }
             }
         }
     }
