@@ -38,6 +38,85 @@ class StartupReconnectTests(unittest.TestCase):
         self.listener.close()
         self.temporary.cleanup()
 
+    def test_cloud_notes_page_dedup_and_stale_chooser_are_account_scoped(self):
+        import time
+        from PySide6.QtTest import QTest
+        c = self.controller
+        c.timer.stop()
+        c.account_store.save_session(dict(token="local", expirationDate=time.time() + 1000))
+        search = c.noteSearch
+        def note(number):
+            return dict(note=dict(recordId=number, rawTitle="行程"),
+                        dataTypeExtra=dict(attachmentId=number, attachmentTypeStr="TYPE_WEB_CARD",
+                                           fileName="网页卡片.txt"), highlightFields=dict(fileContent=["<title>路线</title>"]))
+        def wait(obj):
+            for _ in range(100):
+                QTest.qWait(15)
+                if not obj.busy:
+                    return
+            self.fail("Cloud notes job did not finish")
+        with patch("notes_search.search_page", side_effect=[
+                ([note(1), note(1)], True), ([note(1), note(2)], False), ([note(3)], False)]) as fetch:
+            search.start("notes", "行程")
+            wait(search)
+            first = search.revision
+            self.assertEqual(len(search.results), 1)
+            search.nextPage()
+            wait(search)
+            self.assertEqual(len(search.results), 2)
+            self.assertEqual([call.args[4] for call in fetch.call_args_list], [0, 1])
+            self.assertEqual(fetch.call_args_list[0].args[3], fetch.call_args_list[1].args[3])
+            search.start("attachments", "行程")
+            wait(search)
+        other = self.paths.config.parent / "save-as"
+        other.mkdir()
+        url = QUrl.fromLocalFile(str(other))
+        for rev, indices, folder in ((first, [0], url), (search.revision, [0.5], url),
+                                     (search.revision, [True], url), (search.revision, [0, 7], url),
+                                     (search.revision, [0], QUrl("file://other/tmp/folder"))):
+            search.save(rev, indices, folder)
+            self.assertFalse(search.downloads.busy)
+        search.save(search.revision, [0.0, 0], url)
+        search.clear()
+        wait(search.downloads)
+        self.assertEqual([p.name for p in other.iterdir()], ["网页卡片.txt"])
+        self.assertTrue(search.downloads.canOpen)
+        c.account_store.clear_session()
+        search.check_account(None)
+        self.assertFalse(search.downloads.canOpen)
+        self.assertFalse(search.downloads.hint)
+
+    def test_cloud_download_cancel_continues_to_work_after_leaving_results(self):
+        import time
+        import threading
+        from PySide6.QtTest import QTest
+        c = self.controller
+        c.timer.stop()
+        c.account_store.save_session(dict(token="synthetic", expirationDate=time.time() + 1000))
+        job = c.noteSearch.downloads
+        entered = threading.Event()
+        records = [dict(dataTypeExtra=dict(fileName="doc.txt", url=f"file/{i}", fileSize=8)) for i in range(2)]
+        def paused(session, record, folder, stop, *, progress, **kw):
+            progress(4, 8, True)
+            entered.set()
+            stop.wait(2)
+        with patch("note_downloads.download", side_effect=paused) as download:
+            job.start(records, "synthetic")
+            self.assertTrue(entered.wait(2))
+            c.noteSearch.clear()
+            QTest.qWait(40)
+            self.assertTrue(job.busy)
+            self.assertEqual(job.progress, 0.25)
+            job.cancel()
+            for _ in range(100):
+                QTest.qWait(10)
+                if not job.busy:
+                    break
+            self.assertFalse(job.busy)
+            self.assertIn("已停止", job.hint)
+            self.assertFalse(job.canRetry)
+            download.assert_called_once()
+
     def test_nearby_refresh_fragments_timeout_and_stale_rows(self):
         from PySide6.QtTest import QTest
         from nearby_devices import UNAVAILABLE

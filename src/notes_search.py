@@ -1,30 +1,21 @@
 """Search the signed-in user's OWork notes and attachments on explicit request."""
-from pathlib import Path
 import base64
-import html
 from http.client import HTTPException
 import json
-import os
 import re
-import tempfile
 import threading
 import uuid
-from urllib.parse import quote
-from urllib.request import build_opener, HTTPRedirectHandler, Request
+from urllib.request import build_opener, ProxyHandler, Request
 
-from PySide6.QtCore import QObject, Property, Signal, Slot
+from PySide6.QtCore import QObject, Property, QUrl, Signal, Slot
 
 from native_backend import PROJECT_ROOT
 from search_filters import cutoff
+from note_cards import identity, summary
+from note_downloads import HOST, NoRedirect, NoteDownloads, headers
 
-HOST = "https://owork-api-cn.oppo.com/owork-server/web/note/v2/"
 SEARCH = {"notes": "search", "attachments": "attachment/search"}
 PAGE_SIZE = 30
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
-        return None
 
 
 def note_key():
@@ -38,14 +29,6 @@ def note_key():
     if not match:
         raise ValueError("无法读取此版本的便签服务配置")
     return base64.b64decode(match[1], validate=True)
-
-
-def headers(session):
-    if session.get("countryCode", "CN").upper() != "CN":
-        raise ValueError("云便签搜索目前支持中国大陆账号")
-    return {"appVersion": "17.100.15", "User-Agent": "OplusApp/17.100.15 deviceType/linux",
-            "REQUEST_TYPE": "connect", "OCLOUD_ACCESS_TOKEN": session["token"],
-            "OCLOUD_TERMINAL_BRAND": session.get("brand") or "Heytap"}
 
 
 def search_page(session, kind, term, tag, page, update_time=0):
@@ -62,8 +45,11 @@ def search_page(session, kind, term, tag, page, update_time=0):
                 encryptContent=CloudCrypto.encrypt(params, key, iv))
     request = Request(HOST + SEARCH[kind], compact_json(body).encode(),
                       headers={**headers(session), "Content-Type": "application/json"})
-    with build_opener(NoRedirect).open(request, timeout=15) as response:
-        reply = json.loads(response.read(3 * 1024 * 1024))
+    with build_opener(ProxyHandler({}), NoRedirect).open(request, timeout=15) as response:
+        payload = response.read(3 * 1024 * 1024 + 1)
+        if len(payload) > 3 * 1024 * 1024:
+            raise ValueError("便签结果过大")
+        reply = json.loads(payload)
     if str(reply.get("code")) != "0":
         raise PermissionError("云便签请求失败，请检查登录状态")
     decoded = CloudCrypto.decrypt(reply["data"], key)
@@ -78,69 +64,6 @@ def search_page(session, kind, term, tag, page, update_time=0):
     return results.get("records", [])[:PAGE_SIZE], results.get("hasMore") is True
 
 
-def text(value):
-    return html.unescape(re.sub(r"<[^>]{1,256}>", "", str(value or "")[:4096])).strip()
-
-
-def summary(record, kind):
-    note = record.get("note")
-    if not isinstance(note, dict) or not note.get("recordId"):
-        return None
-    name, detail = text(note.get("rawTitle")), text(note.get("rawText"))
-    if kind == "attachments":
-        extra = record.get("dataTypeExtra")
-        if not isinstance(extra, dict):
-            return None
-        return dict(name=text(extra.get("fileName")) or "便签附件",
-                    detail=name or detail or "无标题便签", downloadable=bool(
-                        extra.get("fileName") and extra.get("url") and extra.get("attachmentTypeStr") != "TYPE_WEB_CARD"))
-    return dict(name=name or detail.split("\n")[0] or "无标题便签",
-                detail=detail if name else detail.partition("\n")[2], downloadable=False)
-
-
-def download(session, record, directory, stop):
-    extra = record["dataTypeExtra"]
-    name = extra.get("fileName")
-    source = extra.get("url")
-    if (not isinstance(name, str) or not name or name.startswith(".") or "/" in name
-            or "\\" in name or len(name.encode()) > 240 or re.search(r"[\x00-\x1f]", name)
-            or not isinstance(source, str) or not source):
-        raise ValueError("附件路径无效")
-    pieces = source.removeprefix("/").split("/")
-    if any(item in ("", ".", "..") or "\\" in item for item in pieces):
-        raise ValueError("附件编号无效")
-    path = "/".join(quote(item, safe="") for item in pieces)
-    # Credentials stay in HTTPS headers, never in URLs or filenames.
-    request = Request(HOST + "file-download/" + path + "?fileName=" + quote(name, safe=""),
-                      headers=headers(session))
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with build_opener(NoRedirect).open(request, timeout=20) as stream:
-        if (stream.status != 200 or stream.headers.get("code")
-                or stream.headers.get_content_type() in ("application/json", "text/html")):
-            raise ValueError("附件暂时无法下载")
-        expected = int(stream.headers.get("Content-Length", -1))
-        size = int(extra.get("fileSize") or -1)
-        with tempfile.NamedTemporaryFile(dir=directory, prefix=".oppo-note-") as tmp:
-            while not stop.is_set():
-                data = stream.read(128 * 1024)
-                if not data:
-                    break
-                tmp.write(data)
-            if stop.is_set():
-                return
-            if any(n >= 0 and n != tmp.tell() for n in (expected, size)):
-                raise ValueError("附件接收不完整")
-            tmp.flush()
-            for i in range(10000):
-                target = name if not i else f"{Path(name).stem} ({i}){Path(name).suffix}"
-                try:
-                    os.link(tmp.name, directory / target)
-                    return
-                except FileExistsError:
-                    pass
-    raise ValueError("接收目录中同名文件过多")
-
-
 class NotesSearch(QObject):
     changed = Signal()
     _result = Signal(object, object, str)
@@ -149,7 +72,10 @@ class NotesSearch(QObject):
         super().__init__(owner)
         self.ui = owner
         self._job = None
+        self._kind = ""
         self._records = []
+        self._seen = set()
+        self._downloads = NoteDownloads(owner)
         self._rows = []
         self._hint = ""
         self._more = False
@@ -157,6 +83,7 @@ class NotesSearch(QObject):
         self._account = None
         self._result.connect(self._finish)
 
+    downloads = Property(QObject, lambda self: self._downloads, constant=True)
     hint = Property(str, lambda self: self._hint, notify=changed)
     results = Property("QVariantList", lambda self: self._rows, notify=changed)
     busy = Property(bool, lambda self: self._job is not None, notify=changed)
@@ -169,12 +96,18 @@ class NotesSearch(QObject):
             self._job.set()
         self._job = self._account = None
         self._records, self._rows = [], []
+        self._seen.clear()
         self._hint = ""
         self._more = False
         self._version += 1
         self.changed.emit()
 
+    def shutdown(self):
+        self.clear()
+        self._downloads.reset()
+
     def check_account(self, session):
+        self._downloads.check_account(session)
         if self._account and (self.ui.account_store.is_expired(session) or session["token"] != self._account):
             self.clear()
         return bool(self._account)
@@ -214,25 +147,41 @@ class NotesSearch(QObject):
             self.ui._notes_bridge.select_result(record, self._account)
             self.ui.navigate.emit("notes")
         elif operation == "download" and self._rows[index]["downloadable"]:
-            self._run(record)
+            self._downloads.start([record], self._account)
 
-    def _run(self, attachment=None):
+    @Slot(int, "QVariantList", QUrl)
+    def save(self, revision, indices, destination):
+        if (revision != self._version or self._kind != "attachments" or not indices
+                or self.busy or not self.check_account(self.ui.account_store.load_session())):
+            return
+        # QVariantList carries JS array indices as doubles in Qt Quick.
+        indices = [int(i) if type(i) is float and i.is_integer() else i for i in indices]
+        if any(type(i) is not int or not 0 <= i < len(self._records)
+               or not self._rows[i]["downloadable"] for i in indices):
+            return
+        self._downloads.start([self._records[i] for i in sorted(set(indices))], self._account, destination)
+
+    @Slot()
+    def cancelPage(self):
+        if self._job is not None:
+            self._job.set()
+            self._job = None
+            self._hint = f"已停止搜索，保留 {len(self._rows)} 项"
+            self.changed.emit()
+
+    def _run(self):
         session = self.ui.account_store.load_session()
         if self._job or not self.check_account(session):
             return
         params = (session, self._kind, self._term, self._tag, self._page, self._after)
-        folder = self.ui.paths.downloads
         self._job = job = threading.Event()
-        self._hint = "正在下载附件…" if attachment else "正在搜索云便签…"
+        self._hint = "正在搜索云便签…"
         self.changed.emit()
 
         def run():
             error, value = "", None
             try:
-                if attachment:
-                    download(session, attachment, folder, job)
-                else:
-                    value = search_page(*params)
+                value = search_page(*params)
             except (HTTPException, OSError, ValueError, KeyError, TypeError, AttributeError,
                     RecursionError, ImportError) as exc:
                 error = str(exc) if type(exc) in (PermissionError, ValueError) and str(exc).startswith(
@@ -252,17 +201,22 @@ class NotesSearch(QObject):
         self._job = None
         if error:
             self._hint = error
-        elif payload is None:
-            self._hint = "附件已保存到接收目录"
         else:
             records, more = payload
+            before = len(self._rows)
             for record in records:
-                row = summary(record, self._kind) if isinstance(record, dict) else None
+                key = identity(record, self._kind)
+                if not key or key in self._seen:
+                    continue
+                row = summary(record, self._kind)
                 if row:
+                    self._seen.add(key)
                     self._records.append(record)
                     self._rows.append(row)
             self._page += 1
             self._version += 1
             self._more = more and bool(records)
             self._hint = f"已找到 {len(self._rows)} 项"
+            if before == len(self._rows) and self._more:
+                self._hint += "，本页没有新结果"
         self.changed.emit()

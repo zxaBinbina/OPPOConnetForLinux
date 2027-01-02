@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from notes_search import HOST, download
+from note_downloads import HOST, download
 
 
 class AttachmentTests(unittest.TestCase):
@@ -28,7 +28,7 @@ class AttachmentTests(unittest.TestCase):
             response.headers = Message()
             response.headers["Content-Length"] = "4"
             return response
-        with patch("notes_search.build_opener") as handler:
+        with patch("note_downloads.build_opener") as handler:
             handler.return_value.open.side_effect = fetch
             stop.set()
             download(session, record, folder, stop)
@@ -44,4 +44,98 @@ class AttachmentTests(unittest.TestCase):
             for key, value in (("url", "../other"), ("fileName", "../test")):
                 with self.assertRaises(ValueError):
                     download(session, {"dataTypeExtra": dict(extra, **{key: value})}, folder, stop)
-            self.assertEqual(handler.return_value.open.call_count, 3)
+            self.assertEqual(handler.return_value.open.call_count, 2)
+
+    def test_web_card_saves_escaped_inert_text_without_request(self):
+        from note_cards import summary
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        record = dict(note=dict(recordId=9, rawTitle="收藏"),
+                      highlightFields=dict(fileContent=[
+                          '<title>云<em>便签</em></title><content>甲 &amp; 乙</content><a href="https://local.invalid/"></a>']),
+                      dataTypeExtra=dict(fileName="链接.desktop", attachmentTypeStr="TYPE_WEB_CARD"))
+        self.assertEqual(summary(record, "attachments")["name"], "云便签")
+        with patch("note_downloads.build_opener") as opener:
+            saved, n = download({}, record, folder, threading.Event())
+        opener.assert_not_called()
+        self.assertEqual(saved, "链接.desktop.txt")
+        self.assertEqual((folder / saved).read_text(),
+                         "<title>云便签</title>\n<content>甲 &amp; 乙</content>\n<url>https://local.invalid/</url>")
+        self.assertEqual(n, (folder / saved).stat().st_size)
+        self.assertEqual((folder / saved).stat().st_mode & 0o777, 0o600)
+
+    def test_zero_length_and_ambiguous_metadata(self):
+        from note_cards import summary, size_number, identity
+        for value in (-1, False, 5.5, " -1", "1e3", [], 10**25):
+            with self.assertRaises(ValueError):
+                size_number(value)
+        self.assertEqual(size_number(0), 0)
+        for item in (None, [], {}, {"note": {"recordId": {}}}):
+            self.assertIsNone(identity(item, "notes"))
+        record = dict(note=dict(recordId=1, updateTime="1700000000123"),
+                      dataTypeExtra=dict(fileName="a.txt", url="test", fileSize=0))
+        self.assertIn("0 B", summary(record, "attachments")["meta"])
+        for bad in ("/a", "a\\b", "test\u202etxt", ".hidden", "name\n"):
+            item = dict(record, dataTypeExtra=dict(record["dataTypeExtra"], fileName=bad))
+            self.assertFalse(summary(item, "attachments")["downloadable"])
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch("note_downloads.build_opener") as opener:
+            for data in (b"x", b""):
+                stream = BytesIO(data)
+                stream.headers = Message()
+                stream.status = 200
+                opener.return_value.open.return_value = stream
+                if data:
+                    with self.assertRaises(ValueError):
+                        download({"token": "test"}, record, folder, threading.Event())
+                    self.assertFalse(list(folder.iterdir()))
+                else:
+                    self.assertEqual(download({"token": "test"}, record, folder, threading.Event()), ("a.txt", 0))
+
+    def test_partial_never_published_after_cancel_account_or_destination_change(self):
+        from note_downloads import folder_id
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        record = dict(dataTypeExtra=dict(fileName="result.txt", url="file", fileSize=8))
+        for change in ("moved", "logout", "cancel"):
+            with self.subTest(change=change):
+                folder = root / change
+                folder.mkdir()
+                target, stop, logged = folder_id(folder), threading.Event(), [True]
+                stream = BytesIO(b"contents")
+                stream.status = 200
+                stream.headers = Message()
+
+                def progress(n, total):
+                    self.assertEqual((n, total), (8, 8))
+                    if change == "moved":
+                        folder.rename(root / "old")
+                        folder.mkdir()
+                    elif change == "cancel":
+                        stop.set()
+                    else:
+                        logged.clear()
+
+                def run():
+                    return download(dict(token="test"), record, folder, stop, target=target,
+                                    current=lambda: bool(logged), progress=progress)
+                with patch("note_downloads.build_opener") as opener:
+                    opener.return_value.open.return_value = stream
+                    if change == "moved":
+                        with self.assertRaises(ValueError):
+                            run()
+                        self.assertFalse(list((root / "old").iterdir()))
+                    else:
+                        self.assertIsNone(run())
+                self.assertFalse(list(folder.iterdir()))
+
+    def test_note_id_highlights_and_legacy_attachment_fallback(self):
+        from note_cards import identity, summary
+        note = dict(recordId="q", rawTitle="原始标题", rawText="原始内容")
+        record = dict(note=note, highlightFields=dict(rawText=["<em>命中</em>的内容"]),
+                      dataTypeExtra=dict(url="one", fileName="a"))
+        self.assertEqual(summary(record, "notes")["detail"], "命中的内容")
+        other = dict(record, dataTypeExtra=dict(url="two", fileName="b"))
+        self.assertEqual(identity(record, "notes"), identity(other, "notes"))
+        self.assertNotEqual(identity(record, "attachments"), identity(other, "attachments"))
+        record["dataTypeExtra"]["attachmentId"] = 5
+        other["dataTypeExtra"]["attachmentId"] = "5"
+        self.assertEqual(identity(record, "attachments"), identity(other, "attachments"))

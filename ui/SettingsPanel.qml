@@ -199,7 +199,8 @@ OPanel {
                         text: "更改路径"
                         reason: backend.downloadsFixed ? "接收目录由 OPPO_DOWNLOAD_DIR 指定"
                             : backend.activeTransfers || backend.watchedEditCount || backend.remoteActive ||
-                              backend.remoteBusy || backend.noteSearch.busy ? "请先结束传输、回写、便签请求和远控会话" : ""
+                              backend.remoteBusy || backend.noteSearch.busy || backend.noteSearch.downloads.busy
+                              ? "请先结束传输、回写、便签请求和远控会话" : ""
                         onClicked: {
                             downloadPicker.currentFolder = backend.downloadsUrl
                             downloadPicker.open()

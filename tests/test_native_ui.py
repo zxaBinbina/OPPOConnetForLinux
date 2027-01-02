@@ -2168,6 +2168,71 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.ctrl._sync_account_state()
                 self.assertFalse(self.ctrl.noteSearch.results)
 
+        def test_note_batch_selection_pagination_and_retry_failed_only(self):
+            from email.message import Message
+            from io import BytesIO
+            import time
+            self.win.resize(880, 620)
+            self.ctrl.account_store.save_session(dict(token="local", expirationDate=time.time() + 1000))
+            self.ctrl._sync_account_state()
+            note = dict(recordId="123", rawTitle="旅行行程", rawText="海边旅行计划")
+            def record(n):
+                return dict(note=note, dataTypeExtra=dict(attachmentId=n, fileName="行程.pdf",
+                            attachmentTypeStr="TYPE_FILE_CARD", fileSize=4, createTime=1782912000000, url=str(n)))
+            def wait_for_idle(obj):
+                for _ in range(100):
+                    QTest.qWait(20)
+                    if not obj.busy:
+                        return
+                self.fail("Note request did not finish")
+            calls = []
+            def fetch(request, timeout):
+                n = request.full_url.split("?")[0].split("/")[-1]
+                calls.append(n)
+                if n == "2" and calls.count(n) == 1:
+                    raise OSError()
+                response = BytesIO(n.encode() * 4)
+                response.status = 200
+                response.headers = Message()
+                response.headers["Content-Length"] = "4"
+                return response
+            search = self.ctrl.noteSearch
+            pages = [([], False), ([record(1), record(1)], True), ([record(1), record(2)], False)]
+            with patch("notes_search.search_page", side_effect=pages), patch("note_downloads.build_opener") as opener:
+                opener.return_value.open.side_effect = fetch
+                self.click("openSearch")
+                self.item("sideQuery").setProperty("text", "旅行")
+                self.click("side-notes")
+                wait_for_idle(search)
+                self.click("noteAttachments")
+                wait_for_idle(search)
+                self.assertEqual(len(search.results), 1)
+                self.click("selectAllNotes")
+                self.assertTrue(self.item("selectNote-0").property("checked"))
+                self.click("noteMore")
+                wait_for_idle(search)
+                self.assertEqual(len(search.results), 2)
+                self.assertTrue(self.item("selectNote-1").property("checked"))
+                self.click("selectNote-0")
+                self.assertFalse(self.item("selectNote-0").property("checked"))
+                QTest.keyClick(self.win, Qt.Key_A, Qt.ControlModifier)
+                QTest.qWait(40)
+                self.assertTrue(self.item("selectNote-0").property("checked"))
+                self.click("saveSelectedNotes")
+                wait_for_idle(search.downloads)
+                self.assertTrue(search.downloads.canRetry, search.downloads.hint)
+                self.assertEqual(calls, ["1", "2"])
+                self.screenshot("note-partial")
+                self.click("retryNoteDownload")
+                wait_for_idle(search.downloads)
+                self.assertEqual(calls, ["1", "2", "2"])
+                self.assertFalse(search.downloads.canRetry)
+                self.assertEqual((self.paths.downloads / "行程.pdf").read_bytes(), b"1111")
+                self.assertEqual((self.paths.downloads / "行程 (1).pdf").read_bytes(), b"2222")
+                self.screenshot("note-complete")
+                self.click("dismissNoteDownload")
+                self.assertFalse(search.downloads.hint)
+
         def test_search_history_discards_drafts_and_confirms_before_persisting(self):
             self.win.resize(880, 620)
             history = self.ctrl.searchHistory

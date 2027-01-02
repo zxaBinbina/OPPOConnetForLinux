@@ -1435,7 +1435,8 @@ class NativeController(QObject):
     @Slot(QUrl, result=bool)
     def setDownloads(self, url):
         if (self.activeTransfers or self.pending_edits or self.watched_edits
-                or self.remoteActive or self.remoteBusy or self.noteSearch.busy):
+                or self.remoteActive or self.remoteBusy or self.noteSearch.busy
+                or self.noteSearch.downloads.busy):
             self.toast.emit("请先结束文件传输、编辑回写、便签请求和远控会话")
             return False
         try:
@@ -2013,7 +2014,7 @@ class NativeController(QObject):
         self._nearby.stop()
         self._phone_video.stop()
         self._search.clear()
-        self._note_search.clear()
+        self._note_search.shutdown()
         self._desktop_files.release()
         self._cast.clear()
         self._key_mouse.stop()

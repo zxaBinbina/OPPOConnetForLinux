@@ -517,6 +517,7 @@ ApplicationWindow {
         OText { id: explanation; x: 26; width: parent.width - 52; wrapMode: Text.Wrap; text: information.message; lineHeight: 1.25 }
     }
 
+    NoteProgress { z: 20 }
     Rectangle {
         parent: Overlay.overlay
         z: 1000
