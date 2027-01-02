@@ -126,6 +126,7 @@ async fn read_packet(stream: &mut (impl AsyncRead + Unpin)) -> Result<Packet> {
 struct Bootstrap {
     config: Vec<u8>,
     gop: Vec<u8>,
+    lost_gop: bool,
 }
 
 impl Bootstrap {
@@ -134,17 +135,23 @@ impl Bootstrap {
             Packet::Format => {
                 self.config.clear();
                 self.gop.clear();
+                self.lost_gop = false;
             }
             Packet::Frame { flags, data } if flags & CONFIG != 0 => {
                 self.config.clone_from(data);
                 self.gop.clear();
+                self.lost_gop = false;
             }
-            Packet::Frame { flags, data } if flags & KEY != 0 => self.gop.clone_from(data),
+            Packet::Frame { flags, data } if flags & KEY != 0 => {
+                self.gop.clone_from(data);
+                self.lost_gop = false;
+            }
             Packet::Frame { data, .. } if !self.gop.is_empty() => {
                 if self.gop.len() + data.len() <= MAX_PACKET {
                     self.gop.extend_from_slice(data);
                 } else {
                     self.gop.clear();
+                    self.lost_gop = true;
                 }
             }
             _ => (),
@@ -193,6 +200,7 @@ async fn relay(
 ) -> Result<()> {
     let mut latest = Bootstrap::default();
     let mut viewer: Option<UnixStream> = None;
+    let mut ready = false;
     loop {
         // read_exact is not cancel-safe. Keep partial headers alive when the
         // viewer reconnects while a frame is arriving over the ADB tunnel.
@@ -203,18 +211,35 @@ async fn relay(
                 packet = &mut next => break packet?,
                 incoming = listener.accept() => {
                     let (mut socket, _) = incoming?;
-                    if !latest.config.is_empty() && !latest.gop.is_empty() {
-                        if !send_frame(&mut socket, &latest.config).await ||
-                            !send_frame(&mut socket, &latest.gop).await { continue; }
-                    } else if !latest.config.is_empty() {
+                    // A viewer may arrive between codec configuration and
+                    // the first keyframe, including during a partial header.
+                    let has_config = !latest.config.is_empty();
+                    if has_config && !send_frame(&mut socket, &latest.config).await { continue; }
+                    let primed = has_config && !latest.gop.is_empty();
+                    if primed && !send_frame(&mut socket, &latest.gop).await { continue; }
+                    if latest.lost_gop {
                         // TYPE_RESET_VIDEO restarts the encoder, not the device.
                         tx.try_send(vec![17]).context("USB control stalled")?;
+                        latest.lost_gop = false;
                     }
+                    ready = primed;
                     viewer = Some(socket);
                 }
             }
         };
         latest.accept(&packet);
+        // The live viewer can keep decoding after the replay cache fills.
+        // New viewers must wait for an IDR before receiving delta frames.
+        match &packet {
+            Packet::Format => {
+                ready = false;
+                continue;
+            }
+            Packet::Frame { flags, .. } if flags & CONFIG != 0 => ready = false,
+            Packet::Frame { flags, .. } if flags & KEY != 0 => ready = true,
+            _ if !ready => continue,
+            _ => (),
+        }
         if let (Some(socket), Packet::Frame { data, .. }) = (&mut viewer, packet) {
             if !send_frame(socket, &data).await {
                 viewer = None;
@@ -360,6 +385,62 @@ mod tests {
         assert!(read_packet(&mut &packet(KEY, b"truncated")[..15])
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn viewer_between_config_and_first_key_gets_parameters_without_a_reset() {
+        let path =
+            std::env::temp_dir().join(format!("oppo-first-frame-{}.sock", rand::random::<u64>()));
+        let socket = VideoSocket::bind(path.clone()).unwrap();
+        // A single byte of capacity forces relay to finish reading the
+        // previous packet before the next packet's header can be written.
+        let (wire, mut phone) = duplex(1);
+        let (ctrl, mut reset) = mpsc::channel(1);
+        let feed = async {
+            phone.write_all(&packet(CONFIG, b"SPS")).await.unwrap();
+            let delta = packet(10, b"skip");
+            phone.write_all(&delta[..2]).await.unwrap();
+            let mut viewer = UnixStream::connect(&path).await.unwrap();
+            let mut buffer = [0; 10];
+            viewer.read_exact(&mut buffer[..3]).await.unwrap();
+            assert_eq!(&buffer[..3], b"SPS");
+            phone.write_all(&delta[2..]).await.unwrap();
+            phone.write_all(&packet(KEY | 21, b"IDR")).await.unwrap();
+            phone.write_all(&packet(30, b"next")).await.unwrap();
+            viewer.read_exact(&mut buffer[3..]).await.unwrap();
+            assert_eq!(&buffer, b"SPSIDRnext");
+            assert!(reset.try_recv().is_err());
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = feed => (),
+                result = relay(wire, &socket.listener, ctrl) => panic!("relay exited: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn exceeding_the_replay_budget_is_distinct_from_waiting_for_the_first_key() {
+        let mut cache = Bootstrap::default();
+        cache.accept(&Packet::Frame {
+            flags: CONFIG,
+            data: vec![0, 1],
+        });
+        assert!(!cache.lost_gop);
+        cache.gop.resize(MAX_PACKET, 0);
+        cache.accept(&Packet::Frame {
+            flags: 5,
+            data: vec![1],
+        });
+        assert!(cache.lost_gop && cache.gop.is_empty());
+        cache.accept(&Packet::Frame {
+            flags: KEY,
+            data: vec![2],
+        });
+        assert!(!cache.lost_gop);
+        assert_eq!(cache.gop, [2]);
     }
 
     #[tokio::test]
