@@ -14,7 +14,8 @@ ListView {
     OText {
         anchors.centerIn: parent; visible: !list.count; color: Theme.muted
         text: !backend.connected ? "连接设备后可查看通知" :
-              backend.notificationsOn ? "暂无手机通知" : "已关闭通知同步"
+              !backend.notificationsOn ? "已关闭通知同步" :
+              backend.noticesPaused ? "共享电脑屏幕时已隐藏手机通知" : "暂无手机通知"
     }
 
     delegate: Rectangle {

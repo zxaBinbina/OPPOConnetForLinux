@@ -559,6 +559,74 @@ class StartupReconnectTests(unittest.TestCase):
         c.setAppRelay(False)
         self.assertFalse(c.handoff.items)
 
+    def test_sharing_lock_blocks_actions_before_poll_and_retires_previous_tokens(self):
+        import fcntl
+        from phone_notifications import rows
+        from notice_privacy import sharing
+        c = self.controller
+        state = dict(connected=True, device_id="AA", multi_device=True, selection=6, notification_api=2)
+        c.data.update(connected=True, multiDevice=True)
+        c._active_device, c._selection = "aa", 6
+        self.assertTrue(c.hideWhileSharing)
+        entry = dict(kind="common", app="测试", token="e"*32, selection=6, body="通知", reply=True)
+        old = rows([entry], state, True, False)
+        new = rows([entry | dict(token="d"*32)], state, True, False)
+        c.update(c.notificationsChanged, notifications=old)
+        self.assertIsNotNone(c._notice_privacy.fd)
+        lock = self.paths.runtime / "screen-sharing.lock"
+        with lock.open("w") as a, lock.open("r") as b:
+            fcntl.flock(a, fcntl.LOCK_SH)
+            fcntl.flock(b, fcntl.LOCK_SH)
+            self.assertTrue(sharing(self.paths.runtime))
+            self.assertFalse(c.notificationAction(entry["token"], "reply", "ignored"))
+            self.assertTrue(c.noticesPaused)
+            self.assertFalse(c.notifications)
+            fcntl.flock(a, fcntl.LOCK_UN)
+            self.assertFalse(c._notice_privacy.filter(old))
+        self.assertFalse(sharing(self.paths.runtime))
+        self.assertFalse(c._notice_privacy.filter([]))
+        self.assertEqual(c._notice_privacy.filter(old + new), new)
+        self.assertFalse(c.noticesPaused)
+        with self.assertRaises(socket.timeout):
+            self.listener.accept()
+
+    def test_sharing_policy_save_failure_and_shutdown_release_the_display_guard(self):
+        c = self.controller
+        messages = []
+        c.toast.connect(messages.append)
+        with patch.object(c, "save_preferences", side_effect=OSError):
+            c.setHideWhileSharing(False)
+        self.assertTrue(c.hideWhileSharing)
+        self.assertIn("保存失败", messages[-1])
+        c.update(c.notificationsChanged, notifications=[dict(token="a"*32)])
+        self.assertIsNotNone(c._notice_privacy.fd)
+        c._notice_privacy.shutdown()
+        c.update(c.notificationsChanged, notifications=[dict(token="b"*32)])
+        self.assertIsNone(c._notice_privacy.fd)
+        self.assertFalse(c._notice_privacy.timer.isActive())
+
+    def test_only_desktop_sharing_hides_notices_and_preference_survives_other_changes(self):
+        c = self.controller
+        c.update(c.remoteChanged, remoteActive=True, remoteFileOnly=True)
+        c.update(c.screenChanged, castActive=True, expandActive=False)
+        self.assertFalse(c.noticesPaused)
+        c.update(c.remoteChanged, remoteFileOnly=False)
+        self.assertTrue(c.noticesPaused)
+        c.setHideWhileSharing(False)
+        self.assertFalse(c.noticesPaused)
+        c.update(c.screenChanged, expandActive=True)
+        c.setPreferences(True, True, False)
+        self.assertFalse(c.noticesPaused)
+        settings = json.loads((self.paths.config/"config.json").read_text())
+        self.assertIs(settings["castScreenSettingMap"]["linux"]["hideNotificationsWhileSharing"],False)
+        c.setHideWhileSharing(True)
+        c.update(c.remoteChanged, remoteActive=False)
+        self.assertTrue(c.noticesPaused)
+        c.update(c.screenChanged, expandActive=False)
+        self.assertFalse(c.noticesPaused)
+        with self.assertRaises(socket.timeout):
+            self.listener.accept()
+
     def test_notification_commands_require_an_exact_active_row_and_target(self):
         c = self.controller
         c.data.update(connected=True, multiDevice=True)

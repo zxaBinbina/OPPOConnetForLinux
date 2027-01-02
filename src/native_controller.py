@@ -65,6 +65,7 @@ from phone_sync import PhoneSync
 from phone_watch import FileWatch
 from edit_checks import EditChecks, source_time
 from file_views import FileViews, Listing, ORDERS
+from notice_privacy import NoticePrivacy
 from desktop_files import DesktopFiles
 
 
@@ -188,6 +189,8 @@ class NativeController(QObject):
     notificationsOn = value_property("notificationsOn", bool, preferencesChanged)
     fileReminders = value_property("fileReminders", bool, preferencesChanged)
     hideDetails = value_property("hideDetails", bool, preferencesChanged)
+    hideWhileSharing = value_property("hideWhileSharing", bool, preferencesChanged)
+    noticesPaused = value_property("noticesPaused", bool, notificationsChanged)
     autoConnect = value_property("autoConnect", bool, preferencesChanged)
     autoConnectHint = value_property("autoConnectHint", str, preferencesChanged)
     accountLoggedIn = value_property("accountLoggedIn", bool, accountChanged)
@@ -275,7 +278,8 @@ class NativeController(QObject):
                          remoteEnabled=False, remoteBusy=False, remoteReady=False, remoteActive=False,
                          remoteStatus="disabled", remoteMessage="", remoteDeviceCode="", remotePassword="",
                          remoteAllowPassword=True, remoteLockAfterEnd=True, remotePeer="", remoteHistory=[],
-                         notifications=[], clipboardOn=True, richClipboard=False, imageClipboard=False, notificationsOn=True,
+                         notifications=[], noticesPaused=False, hideWhileSharing=True, clipboardOn=True,
+                         richClipboard=False, imageClipboard=False, notificationsOn=True,
                          fileReminders=True, appRelay=False, hideDetails=False, autoConnect=True,
                          autoConnectHint="自动发现并连接同账号设备", logs="")
         self._remote_bridge = RemoteBridge(paths, attach=attach, parent=self)
@@ -292,6 +296,7 @@ class NativeController(QObject):
                              imageClipboard=preferences.get("imageClipboard") is True,
                              appRelay=config.get("AppRelay") is True,
                              fileReminders=config.get("Newfilereminder") is not False,
+                             hideWhileSharing=preferences.get("hideNotificationsWhileSharing") is not False,
                              hideDetails=preferences.get("isHideNotifications", False), autoConnect=config.get("Automaticdeviceconnection", True))
         except (OSError, ValueError):
             pass
@@ -302,6 +307,7 @@ class NativeController(QObject):
         self._album_key = ""
         self._active_device = ""
         self._handled_notices = set()
+        self._notice_privacy = NoticePrivacy(self)
         self._selection = None
         self._upload_target = None
         self.workspace = FileWorkspace(self)
@@ -650,6 +656,7 @@ class NativeController(QObject):
             self.refreshRemoteStatus()
         notices = phone_notifications.rows(self.paths.read_json(phone_notifications.SNAPSHOT, []) if connected else [],
                                            state, self.notificationsOn and not self.cast.game, self.hideDetails)
+        notices = self._notice_privacy.filter(notices)
         self._handled_notices.intersection_update(row["token"] for row in notices)
         self.update(self.notificationsChanged, notifications=notices)
         self._incoming_files.sync(state=state)
@@ -1651,7 +1658,7 @@ class NativeController(QObject):
 
     @Slot(str, str, str, result=bool)
     def notificationAction(self, token, op, value):
-        if (not self.connected or not self.notificationsOn or self.cast.game
+        if (not self.connected or not self.notificationsOn or self.cast.game or self._notice_privacy.check()
                 or (op != "close" and token in self._handled_notices)):
             return False
         command = phone_notifications.prepare(self.paths, self._active_device, self._selection,
@@ -1681,10 +1688,22 @@ class NativeController(QObject):
         if self.data["connected"]:
             self.command("push_ability")
 
+    @Slot(bool)
+    def setHideWhileSharing(self, enabled):
+        previous = self.hideWhileSharing
+        self.update(self.preferencesChanged, hideWhileSharing=enabled)
+        try:
+            self.save_preferences()
+        except (OSError, ValueError):
+            self.update(self.preferencesChanged, hideWhileSharing=previous)
+            self.toast.emit("保存失败，已恢复原来的通知设置")
+        self._notice_privacy.check()
+
     def save_preferences(self):
         self.paths.save_preferences(clipboard=self.data["clipboardOn"], notifications=self.data["notificationsOn"],
                                     rich_clipboard=self.data["richClipboard"], app_relay=self.appRelay,
                                     image_clipboard=self.imageClipboard,
+                                    hide_while_sharing=self.hideWhileSharing,
                                     file_reminders=self.data["fileReminders"],
                                     hide_details=self.data["hideDetails"], auto_connect=self.data["autoConnect"])
 
@@ -1988,6 +2007,7 @@ class NativeController(QObject):
 
     def shutdown(self):
         self.timer.stop()
+        self._notice_privacy.shutdown()
         self._edit_checks.shutdown()
         self._file_watch.reset()
         self._nearby.stop()

@@ -50,8 +50,12 @@ impl Server {
             .unwrap();
         45
     }
-    fn close_notification(&self, id: u32) {
+    fn close_notification(&self, id: u32) -> zbus::fdo::Result<()> {
+        if id == 404 {
+            return Err(zbus::fdo::Error::Failed("unknown id".to_owned()));
+        }
         self.1.send(id).unwrap();
+        Ok(())
     }
 }
 
@@ -110,6 +114,7 @@ async fn isolated_bus_handles_updates_dismissal_and_reselection_without_echoes()
         .await
         .unwrap();
     assert!(unlocked(Some(&client)).await);
+    assert!(!close(Some(&client), 404).await);
     flag.store(true, Ordering::SeqCst);
     assert!(!unlocked(Some(&client)).await);
     flag.store(false, Ordering::SeqCst);
@@ -219,6 +224,17 @@ async fn isolated_bus_handles_updates_dismissal_and_reselection_without_echoes()
         "HeySynergy_Notification_Consumer_Delete"
     );
     assert!(worker.rows.is_empty());
+    worker
+        .receive(incoming("before sharing"), Instant::now())
+        .await;
+    let _ = toasts.recv().await.unwrap();
+    worker.publish();
+    assert_eq!(snapshot().as_array().unwrap().len(), 1);
+    worker.suppress_for_sharing().await;
+    assert!(worker.rows.is_empty());
+    assert_eq!(snapshot(), json!([]));
+    assert_eq!(timeout(max, closes.recv()).await.unwrap(), Some(45));
+    worker.policy.enabled = true;
     worker.receive(incoming("private"), Instant::now()).await;
     let old = worker.rows[0].token.clone();
     worker.publish();

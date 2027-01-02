@@ -618,6 +618,7 @@ async fn read_text() -> Option<String> {
 }
 
 pub async fn notify_desktop(summary: &str, body: &str) {
+    if crate::share_privacy::suppressed() { return; }
     let _ = timeout(
         Duration::from_secs(2),
         Command::new("notify-send")

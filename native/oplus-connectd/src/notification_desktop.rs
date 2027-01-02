@@ -93,6 +93,11 @@ impl NotificationManager {
     }
 
     pub fn event(&mut self, event: Event) {
+        // Do not leave a delayed incoming event in the channel for a
+        // worker to show after a short-lived sharing session has ended.
+        if crate::share_privacy::suppressed() {
+            return;
+        }
         if let Some((_, tx)) = &self.current {
             if matches!(event, Event::InCall(_)) {
                 self.calls.fetch_add(1, Ordering::SeqCst);
@@ -112,6 +117,9 @@ impl NotificationManager {
     }
 
     pub fn command(&self, verb: &str, arg: &str) {
+        if crate::share_privacy::suppressed() {
+            return;
+        }
         if let Some((_, tx)) = &self.current {
             if arg.len() <= 8192 {
                 let _ = tx.try_send(Input::Command(verb.to_owned(), arg.to_owned()));
@@ -150,19 +158,48 @@ impl Worker {
         }
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut visible = None;
+        let mut discard_before = None;
+        let mut privacy = tokio::time::interval(Duration::from_millis(150));
+        privacy.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         enum Work {
             Signal(Signal),
             Input(Input),
             Tick,
         }
         while self.current() {
+            if self.rows.is_empty() {
+                visible = None;
+            }
             let work = tokio::select! {
                 value=rx.recv()=>match value {Some(v)=>Work::Input(v),None=>break},
                 Some(signal)=signals.recv()=>Work::Signal(signal),
                 _=tick.tick()=>Work::Tick,
+                _=privacy.tick(), if visible.is_some() => {
+                    if !crate::share_privacy::suppressed() { continue; }
+                    Work::Tick
+                }
             };
             if rx.is_closed() || !self.current() {
                 break;
+            }
+            if let Work::Input(Input::Incoming(_, received, _)) = &work {
+                if discard_before.is_some_and(|cutoff| *received <= cutoff) {
+                    continue;
+                }
+            }
+            // Take the display lease before checking for a concurrent start.
+            // Keep it until both the Qt snapshot and D-Bus popups are gone.
+            if visible.is_none() && matches!(work, Work::Input(Input::Incoming(..))) {
+                visible = crate::share_privacy::visible().ok();
+                if visible.is_none() {
+                    continue;
+                }
+            }
+            if crate::share_privacy::suppressed() {
+                discard_before = Some(Instant::now());
+                self.suppress_for_sharing().await;
+                continue;
             }
             let unlocked = if self.rows.is_empty() && matches!(work, Work::Tick) {
                 self.policy.unlocked
@@ -180,14 +217,7 @@ impl Worker {
             if self.policy != policy {
                 self.policy = policy;
                 self.publish();
-                for row in &mut self.rows {
-                    if let Some(id) = row.desktop.take() {
-                        close(self.dbus.as_ref(), id).await;
-                    }
-                    for path in row.assets.drain(..) {
-                        let _ = std::fs::remove_file(path);
-                    }
-                }
+                self.close_toasts().await;
                 if !policy.enabled {
                     self.rows.clear();
                     continue;
@@ -218,14 +248,48 @@ impl Worker {
                     changed = true;
                 }
             }
-            if changed && !rx.is_closed() {
+            if crate::share_privacy::suppressed() {
+                discard_before = Some(Instant::now());
+                self.suppress_for_sharing().await;
+            } else if changed && !rx.is_closed() {
                 self.publish();
             }
         }
-        for row in &self.rows {
-            if let Some(id) = row.desktop {
-                close(self.dbus.as_ref(), id).await;
+        self.close_toasts().await;
+    }
+
+    async fn close_toasts(&mut self) {
+        let ids = self.rows.iter_mut().filter_map(|r| r.desktop.take());
+        let closed =
+            futures_util::future::join_all(ids.map(|id| close(self.dbus.as_ref(), id))).await;
+        for row in &mut self.rows {
+            for path in row.assets.drain(..) {
+                let _ = std::fs::remove_file(path);
             }
+        }
+        if !closed.is_empty() && crate::share_privacy::suppressed() {
+            if closed.iter().all(|ok| *ok) {
+                // Leave the compositor time to paint the dismissal.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            } else {
+                // Do not release the display lock to a pending capture if
+                // the notification service never acknowledged dismissal.
+                let _ = timeout(Duration::from_secs(6), async {
+                    while crate::share_privacy::suppressed() {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                })
+                .await;
+            }
+        }
+    }
+
+    async fn suppress_for_sharing(&mut self) {
+        if !self.rows.is_empty() {
+            self.policy.enabled = false;
+            self.publish();
+            self.close_toasts().await;
+            self.rows.clear();
         }
     }
 
@@ -424,6 +488,9 @@ impl Worker {
     }
 
     async fn act(&mut self, i: usize, op: &str, value: &str) {
+        if crate::share_privacy::suppressed() {
+            return;
+        }
         if matches!(op, "sms" | "decline")
             && self.call_revision != self.calls.load(Ordering::SeqCst)
         {
@@ -519,20 +586,24 @@ pub(crate) async fn unlocked(conn: Option<&Connection>) -> bool {
     false
 }
 
-async fn close(conn: Option<&Connection>, id: u32) {
+async fn close(conn: Option<&Connection>, id: u32) -> bool {
     if let Some(conn) = conn {
-        let _ = timeout(
-            Duration::from_millis(250),
-            conn.call_method(
-                Some(DESKTOP),
-                PATH,
-                Some(DESKTOP),
-                "CloseNotification",
-                &(id,),
-            ),
-        )
-        .await;
+        return matches!(
+            timeout(
+                Duration::from_millis(250),
+                conn.call_method(
+                    Some(DESKTOP),
+                    PATH,
+                    Some(DESKTOP),
+                    "CloseNotification",
+                    &(id,),
+                ),
+            )
+            .await,
+            Ok(Ok(_))
+        );
     }
+    false
 }
 
 fn markup(text: &str) -> String {

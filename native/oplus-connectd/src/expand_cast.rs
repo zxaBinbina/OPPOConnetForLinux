@@ -100,7 +100,9 @@ impl ExpandCastSession {
             status: status.clone(),
         };
         let auth_task = auth.clone();
+        let sharing = crate::share_privacy::start().await?;
         let task = tokio::spawn(async move {
+            let _sharing = sharing;
             let result = run_server(listener, peer, auth_task, media, stop_rx).await;
             status.send_modify(|s| {
                 if !s.failed() {

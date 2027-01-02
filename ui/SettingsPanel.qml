@@ -300,6 +300,16 @@ OPanel {
                     }
                 }
                 Setting {
+                    label: "电脑屏幕共享时隐藏通知"
+                    info: "镜像、扩展或远控桌面期间关闭手机通知，结束后只显示新通知。"
+                    reason: backend.notificationsOn ? "" : "请先开启通知同步"
+                    OSwitch {
+                        objectName: "hideDuringShare"; checked: backend.hideWhileSharing
+                        Accessible.name: "电脑屏幕共享时隐藏通知"
+                        onToggled: backend.setHideWhileSharing(checked)
+                    }
+                }
+                Setting {
                     label: "新增文件提醒"
                     info: "收到当前设备的新文件消息时提醒。开启剪贴板同步后可同步手机截图。"
                     OSwitch {

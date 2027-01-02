@@ -167,6 +167,7 @@ fn spawn_encoder(fd: OwnedFd, config: EncoderConfig, tx: mpsc::Sender<Value>,
 }
 
 struct Capture {
+    _sharing: std::fs::File,
     generation: u64,
     portal: PortalSession,
     width: u32,
@@ -189,6 +190,7 @@ impl Capture {
         if !(1..=60).contains(&fps) || !(256..=20000).contains(&bitrate) {
             return Err(anyhow!("invalid remote encoder settings"));
         }
+        let sharing = crate::share_privacy::start().await?;
         let token_path = crate::paths::config_dir().join("remote-portal-token");
         let mut portal = acquire_remote_portal(load_restore_token(&token_path).as_deref()).await?;
         let (_, width, height, devices) = portal.remote_geometry();
@@ -203,7 +205,7 @@ impl Capture {
             Ok(fd) => fd,
             Err(error) => { portal.close_remote().await; return Err(error.into()); }
         };
-        let mut capture = Self { generation, portal, width, height, devices, profile: Profile::initial(fps), screen: 0,
+        let mut capture = Self { _sharing: sharing, generation, portal, width, height, devices, profile: Profile::initial(fps), screen: 0,
             stop: Arc::new(AtomicBool::new(false)), ready: Arc::new(AtomicBool::new(false)),
             bitrate: Arc::new(AtomicU32::new(bitrate)), thread: None,
             keys: BTreeSet::new(), keysyms: BTreeSet::new(), buttons: BTreeSet::new() };

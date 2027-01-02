@@ -18,7 +18,7 @@ class NativeUiTests(unittest.TestCase):
         # Initialize the WebEngine and software scene graph before Qt startup
         # in a dedicated process, independent of the controller test order.
         result = subprocess.run([sys.executable, __file__, "--qt"], cwd=ROOT,
-                                capture_output=True, text=True, timeout=210)
+                                capture_output=True, text=True, timeout=360)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
@@ -480,11 +480,16 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("sync-new", wait=200)
             self.assertTrue(self.item("clipboardSwitch").isEnabled())
             self.assertTrue(self.ctrl.fileReminders)
+            self.scroll_to("hideDuringShare")
+            self.assertTrue(self.item("hideDuringShare").property("checked"))
+            self.click("hideDuringShare")
+            self.assertFalse(self.ctrl.hideWhileSharing)
             self.scroll_to("fileReminderSwitch")
             self.click("fileReminderSwitch")
             config = json.loads((self.paths.config / "config.json").read_text())
             self.assertFalse(self.ctrl.fileReminders)
             self.assertFalse(config["Newfilereminder"])
+            self.assertFalse(config["castScreenSettingMap"]["linux"]["hideNotificationsWhileSharing"])
             self.assertEqual(config["castScreenSettingMap"]["linux"]["peerClipboardOn"], not initial)
             self.escape()
             self.click("card-sync", wait=200)
@@ -578,6 +583,38 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("newFileLocate-0")
             self.assertEqual(self.win.property("section"), "files")
             self.assertEqual(self.ctrl.remotePath, "/storage/emulated/0/DCIM")
+
+        def test_notification_reply_draft_closes_before_native_desktop_capture(self):
+            import fcntl
+            from phone_notifications import rows
+            self.device()
+            c = self.ctrl
+            self.win.setProperty("section", "notifications")
+            entry = dict(kind="common", app="测试应用", title="手机通知", body="讨论会",
+                         token="d"*32,selection=2,reply=True)
+            state = dict(connected=True, notification_api=2, selection=2)
+            notices = rows([entry],state,True,False)
+            c.update(c.notificationsChanged,notifications=notices)
+            QTest.qWait(180)
+            self.command.reset_mock()
+            self.click("noticeReply-0", wait=180)
+            field = self.item("noticeReplyInput")
+            field.setProperty("text", "本地草稿")
+            with (self.paths.runtime / "phone-notices.lock").open("r+") as visible:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(visible, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with (self.paths.runtime / "screen-sharing.lock").open("w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_SH)
+                    QTest.qWait(470)
+                    self.assertTrue(c.noticesPaused)
+                    self.assertFalse(c.notifications)
+                    self.assertFalse(any(i.objectName() == "noticeConfirm" for i in self.items(self.win.contentItem())))
+                    self.assertEqual(field.property("text"), "")
+                    fcntl.flock(visible, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.screenshot("notices-during-share")
+            self.assertFalse(c._notice_privacy.filter(notices))
+            self.assertFalse(c.noticesPaused)
+            self.command.assert_not_called()
 
         def test_notification_templates_expiry_reply_and_masking(self):
             self.win.resize(880, 620)

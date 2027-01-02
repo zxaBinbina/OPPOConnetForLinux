@@ -48,6 +48,7 @@ mod clipboard_html;
 mod databus;
 mod databus_events;
 mod notifications;
+mod share_privacy;
 mod oaf;
 mod oshare;
 mod oshare_transfer;
@@ -1826,6 +1827,7 @@ async fn serve_datatrans(
                     }
                     Some((scope, out_notif)) = notif_out_rx.recv() => {
                         if connection.is_none() || out_notif.selection != scope.selection
+                            || share_privacy::suppressed()
                             || peers.sync_scope(&oshare_router.peer_device_id, peers::SyncKind::Notifications) != Some(scope)
                             || cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game)
                             || !databus::DataBusMsg::read_sync_switches().1 { continue; }
