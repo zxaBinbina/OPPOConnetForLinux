@@ -57,10 +57,21 @@ impl ClipboardItem {
 struct Seen {
     last: Option<[u8; 32]>,
     revision: u64,
+    ignored: bool,
 }
 
 impl Seen {
+    fn ignore_offer(&mut self) {
+        // Invalidate an in-flight screenshot even when the new clipboard is
+        // private. Keep the previous hash to avoid echoing a local code.
+        if !self.ignored {
+            self.ignored = true;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     fn record(&mut self, hash: [u8; 32]) -> bool {
+        self.ignored = false;
         let changed = self.last != Some(hash);
         self.last = Some(hash);
         if changed {
@@ -145,26 +156,41 @@ pub fn enabled() -> bool {
 }
 
 async fn read(command: &mut Command, limit: usize) -> Option<Vec<u8>> {
+    read_bounded(command, limit, false).await
+}
+
+async fn read_bounded(command: &mut Command, limit: usize, listing: bool) -> Option<Vec<u8>> {
     timeout(Duration::from_millis(900), async {
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .ok()?;
         let mut result = vec![];
-        child
-            .stdout
-            .take()?
-            .take(limit as u64 + 1)
-            .read_to_end(&mut result)
-            .await
-            .ok()?;
-        if result.len() > limit || !child.wait().await.ok()?.success() {
+        let mut output = child.stdout.take()?.take(limit as u64 + 1);
+        let mut diagnostic = vec![];
+        let mut errors = child.stderr.take()?.take(512);
+        tokio::try_join!(
+            output.read_to_end(&mut result),
+            errors.read_to_end(&mut diagnostic)
+        )
+        .ok()?;
+        if result.len() > limit {
             return None;
         }
-        Some(result)
+        let status = child.wait().await.ok()?;
+        if status.success() {
+            return Some(result);
+        }
+        // wl-paste uses exit status 1 for both no selection and failures.
+        // Only the former establishes an empty baseline. Never log offers.
+        (listing
+            && status.code() == Some(1)
+            && result.is_empty()
+            && diagnostic.trim_ascii() == b"Nothing is copied")
+            .then(Vec::new)
     })
     .await
     .ok()
@@ -369,7 +395,7 @@ impl ClipboardBridge {
                     continue;
                 };
                 let revision = bridge.seen.lock().await.revision;
-                let Some(item) = read_current(stamp.rich, stamp.images).await else {
+                let Some(sample) = sample_current(stamp.rich, stamp.images).await else {
                     continue;
                 };
                 let mut seen = bridge.seen.lock().await;
@@ -378,8 +404,12 @@ impl ClipboardBridge {
                 }
                 let seed = previous != Some(stamp);
                 previous = Some(stamp);
+                let Sample::Item(item) = sample else {
+                    seen.ignore_offer();
+                    continue;
+                };
                 let hash = item.fingerprint();
-                if seed || (seen.last != Some(hash) && tx.try_send((stamp, item)).is_ok()) {
+                if seed || seen.last == Some(hash) || tx.try_send((stamp, item)).is_ok() {
                     seen.record(hash);
                 }
             }
@@ -390,7 +420,12 @@ impl ClipboardBridge {
 fn sensitive(types: &str) -> bool {
     types.lines().any(|t| {
         matches!(
-            t.trim().to_ascii_lowercase().as_str(),
+            t.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
             "x-kde-passwordmanagerhint"
                 | "application/x-kde-cutselection"
                 | "text/uri-list"
@@ -434,14 +469,29 @@ pub fn valid_image(png: &[u8]) -> bool {
     false
 }
 
+// None is an indeterminate read. A known empty or excluded selection is
+// a valid baseline, so the very next ordinary copy can be forwarded.
+enum Sample {
+    Ignored,
+    Item(ClipboardItem),
+}
+
+#[cfg(test)]
 async fn read_current(rich: bool, images: bool) -> Option<ClipboardItem> {
+    match sample_current(rich, images).await? {
+        Sample::Ignored => None,
+        Sample::Item(item) => Some(item),
+    }
+}
+
+async fn sample_current(rich: bool, images: bool) -> Option<Sample> {
     let types = list_types().await?;
-    if sensitive(&types) {
-        return None;
+    if types.trim().is_empty() || sensitive(&types) {
+        return Some(Sample::Ignored);
     }
     let item = if is_image_only_clipboard(&types) {
         if !images {
-            return None;
+            return Some(Sample::Ignored);
         }
         let png = read_mime("image/png", MAX_CLIPBOARD_IMAGE_BYTES).await?;
         if !valid_image(&png) {
@@ -456,7 +506,7 @@ async fn read_current(rich: bool, images: bool) -> Option<ClipboardItem> {
     } else {
         let text = read_text().await?;
         if !valid_text(&text) {
-            return None;
+            return (list_types().await? == types).then_some(Sample::Ignored);
         }
         let html = if rich
             && types
@@ -484,7 +534,7 @@ async fn read_current(rich: bool, images: bool) -> Option<ClipboardItem> {
         }
     };
     let current = list_types().await?;
-    (current == types && !sensitive(&current)).then_some(item)
+    (current == types && !sensitive(&current)).then_some(Sample::Item(item))
 }
 
 fn is_image_only_clipboard(types: &str) -> bool {
@@ -510,7 +560,14 @@ pub fn parse_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
 
 async fn list_types() -> Option<String> {
     let bytes = if is_wayland() {
-        read(Command::new("wl-paste").arg("--list-types"), 16384).await?
+        read_bounded(
+            Command::new("wl-paste")
+                .env("LC_ALL", "C")
+                .arg("--list-types"),
+            16384,
+            true,
+        )
+        .await?
     } else if let Some(bytes) = read(
         Command::new("xclip").args(["-selection", "clipboard", "-t", "TARGETS", "-o"]),
         16384,
@@ -585,6 +642,8 @@ mod tests {
     fn no_sensitive_or_file_lists_and_rich_requires_opt_in() {
         for kind in [
             "x-kde-passwordManagerHint",
+            "X-KDE-PasswordManagerHint; version=1",
+            "text/uri-list;charset=utf-8",
             "x-special/gnome-copied-files",
             "text/uri-list",
         ] {
@@ -600,6 +659,44 @@ mod tests {
         assert!(prefs(&state).rich);
         state["castScreenSettingMap"]["linux"]["peerClipboardOn"] = json!(false);
         assert!(!prefs(&state).enabled && !prefs(&state).rich && !prefs(&state).images);
+    }
+
+    #[test]
+    fn an_excluded_selection_invalidates_pending_pastes_only_once() {
+        let mut state = Seen::default();
+        state.ignore_offer();
+        assert_eq!(state.revision, 1);
+        state.ignore_offer();
+        assert_eq!(state.revision, 1);
+        let code = digest("1234", None);
+        assert!(state.record(code));
+        state.ignore_offer();
+        assert_eq!(state.revision, 3);
+        assert!(!state.record(code));
+    }
+
+    #[tokio::test]
+    async fn a_listing_error_does_not_seed_the_clipboard() {
+        for (msg, status, listing, empty) in [
+            ("Nothing is copied", "1", true, true),
+            ("Unexpected error", "1", true, false),
+            ("Nothing is copied", "3", true, false),
+            ("Nothing is copied", "1", false, false),
+        ] {
+            let result = read_bounded(
+                Command::new("sh").args([
+                    "-c",
+                    r#"echo "$1" >&2 && exit "$2""#,
+                    "fixture",
+                    msg,
+                    status,
+                ]),
+                256,
+                listing,
+            )
+            .await;
+            assert_eq!(result, empty.then(Vec::new));
+        }
     }
 
     #[test]
@@ -720,5 +817,39 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(last,ClipboardItem::Text(t) if t=="after unlock"));
+        for empty in [true, false] {
+            lock.store(true, Ordering::SeqCst);
+            assert!(bridge.permit().await.is_none());
+            let before = bridge.revision().await;
+            if empty {
+                assert!(Command::new("wl-copy")
+                    .arg("--clear")
+                    .status()
+                    .await
+                    .unwrap()
+                    .success());
+                assert!(list_types()
+                    .await
+                    .expect("empty Wayland clipboard")
+                    .trim()
+                    .is_empty());
+            } else {
+                assert!(write_clipboard_bytes(None, b"private", true).await);
+            }
+            lock.store(false, Ordering::SeqCst);
+            await_seed(&bridge, before).await;
+            assert!(rx.try_recv().is_err());
+            let expected = if empty {
+                "after empty"
+            } else {
+                "after private"
+            };
+            assert!(write_clipboard_bytes(None, expected.as_bytes(), false).await);
+            let (_, item) = timeout(Duration::from_secs(4), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(item, ClipboardItem::Text(t) if t == expected));
+        }
     }
 }
