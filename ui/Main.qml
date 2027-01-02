@@ -91,6 +91,11 @@ ApplicationWindow {
     function zoom() { maximized ? showNormal() : showMaximized() }
     FilePreview { id: filePreview }
     PhoneDropPanel {}
+    PhoneDropPanel {
+        drop: backend.castExport
+        title: "接收从投屏拖出的文件"
+        fromMirror: true
+    }
     DownloadVerification {
         id: recentVerification
         onExternalConfirmed: (revision, index) => backend.verifyRecent(revision, index)

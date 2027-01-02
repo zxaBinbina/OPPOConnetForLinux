@@ -1,14 +1,6 @@
 use super::*;
-use std::{
-    process::Stdio,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use zbus::connection::Builder;
-
+use crate::desktop_watch::monitor;
+use std::sync::atomic::Ordering;
 const PHONE: [u8; 6] = [2, 3, 4, 5, 6, 7];
 const ID: &str = "020304050607";
 const PC: [u8; 6] = [3, 3, 4, 5, 6, 7];
@@ -119,47 +111,11 @@ fn approval_cannot_switch_modes_run_another_command_or_change_primary() {
     }
 }
 
-struct ScreenLock(Arc<AtomicBool>);
-#[zbus::interface(name = "org.freedesktop.ScreenSaver")]
-impl ScreenLock {
-    fn get_active(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
 #[tokio::test]
 async fn desktop_consent_expires_on_lock_switch_timeout_or_use() {
-    let mut daemon = match tokio::process::Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address=1"])
-        .kill_on_drop(true)
-        .stdout(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        Err(e) => panic!("test D-Bus: {e}"),
+    let Some((mut daemon, _server, bus, flag)) = crate::test_desktop::isolated().await else {
+        return;
     };
-    let addr = BufReader::new(daemon.stdout.take().unwrap())
-        .lines()
-        .next_line()
-        .await
-        .unwrap()
-        .unwrap();
-    let flag = Arc::new(AtomicBool::new(false));
-    let _server = Builder::address(addr.as_str())
-        .unwrap()
-        .name("org.freedesktop.ScreenSaver")
-        .unwrap()
-        .serve_at("/ScreenSaver", ScreenLock(flag.clone()))
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
-    let bus = Builder::address(addr.as_str())
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
     let dir = std::env::temp_dir().join(format!("oppo-screen-{}", rand::random::<u64>()));
     std::fs::create_dir(&dir).unwrap();
     let peers = Peers::new(dir.clone());

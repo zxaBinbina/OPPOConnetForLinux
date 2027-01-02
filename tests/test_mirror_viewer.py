@@ -25,6 +25,28 @@ class MirrorPlaybackTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication(["mirror-tests", "-platform", "offscreen"])
         Gst.init(None)
 
+    def test_only_a_held_left_release_outside_a_live_primary_viewer_flags_drag_out(self):
+        from PySide6.QtCore import QPoint
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths = NativePaths(root, root, root, root / "binary", root / "log")
+        canvas = MirrorCanvas(paths, instance="e"*16)
+        self.addCleanup(canvas.close)
+        canvas.resize(320, 480)
+        canvas.show()
+        canvas.image = QImage(320, 480, QImage.Format.Format_RGB32)
+        canvas.frame_w, canvas.frame_h = 320, 480
+        for cid, hold, end, outside in ((0, 1, QPoint(310,20), False), (0, 0, QPoint(353,50), False),
+                                        (1, 1, QPoint(360,20), False), (0, 1, QPoint(-23,120), True)):
+            canvas.cid = cid
+            with patch("mirror_viewer.send_control") as send:
+                QTest.mousePress(canvas, Qt.LeftButton, pos=QPoint(90, 120))
+                position, started = canvas._drag_origin
+                canvas._drag_origin = (position, started - hold)
+                QTest.mouseRelease(canvas, Qt.LeftButton, pos=end)
+                events = [call.args[1].split()[2] for call in send.call_args_list]
+                self.assertEqual(events, ["touch","touch"] + (["drag_out"] if outside else []))
+                self.assertIsNone(canvas._drag_origin)
+
     def test_slow_display_keeps_only_the_latest_frame_and_rotates_back(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

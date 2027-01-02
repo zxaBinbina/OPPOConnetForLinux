@@ -3,7 +3,8 @@
 //! crossing on KeyMouseLink. Only the desktop may approve a download.
 use super::{wire, DataBusMsg};
 use crate::{paths, transfers};
-use serde::{Deserialize, Serialize};
+use crate::drag_files::{checked, File};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::{
@@ -61,13 +62,6 @@ pub(crate) fn is_drag(raw: &str) -> bool {
             outer["dbs_msg_topic"]["dbs_topic_name"] == TOPIC
                 && nested(&outer["dbs_msg_payload"]).is_some_and(|inner| inner["key"] == KEY)
         })
-}
-
-#[derive(Deserialize, Serialize)]
-struct File {
-    uri: String,
-    name: String,
-    size: u64,
 }
 
 #[derive(Deserialize)]
@@ -150,25 +144,7 @@ impl Message {
         {
             return None;
         }
-        let files: Vec<File> = serde_json::from_value(p["file_info"].clone()).ok()?;
-        let mut seen = HashSet::new();
-        for file in &files {
-            if !transfers::shared_item(&file.uri)
-                || file.uri.len() > 1024
-                || file.name.len() > 255
-                || file.uri.chars().any(|c| {
-                    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                })
-                || file.uri.rsplit('/').next()? != file.name
-                || !seen.insert(&file.uri)
-                || file.size > i64::MAX as u64
-            {
-                return None;
-            }
-        }
-        if serde_json::to_vec(&files).ok()?.len() > 12 * 1024 {
-            return None;
-        }
+        let files = checked(serde_json::from_value(p["file_info"].clone()).ok()?)?;
         Some(Self {
             id,
             files: Some(files),

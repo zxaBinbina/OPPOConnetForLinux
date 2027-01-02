@@ -912,6 +912,43 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertEqual(share.sync(state, {}), (False, 0))
             self.assertFalse(share.settings(1)["audio"])
 
+        def test_cast_drag_review_rechecks_cover_and_requires_separate_consent(self):
+            import time
+            c = self.ctrl
+            c._active_device, c._selection = "112233445566", 88
+            screen = dict(windows=[dict(cid=0, selection=88, game=False, instance="e"*16, app="")])
+            state = dict(device_id=c._active_device, connected=True, selection=88, transport="lan",
+                         file_ready=False, management_ready=True, cast_export_api=1,
+                         verified_download_api=2, multi_device=True)
+            (self.paths.runtime / "oplus-connectd-screen.json").write_text(json.dumps(screen))
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            c.update(c.connectionChanged, connected=True, multiDevice=True, managementReady=True,
+                     verifiedDownloadReady=True, transport="lan", deviceName="测试手机")
+            cover = self.paths.runtime / "privacy-0.flag"
+            cover.write_text("0")
+            item = dict(token="2"*32, instance="e"*16, selection=88, device=c._active_device,
+                        expires=int(time.time()*1000)+26000, approved=False,
+                        files=[dict(name="示例.pdf",uri="/storage/emulated/0/Download/示例.pdf", size=2048)])
+            snapshot = self.paths.runtime / "oplus-connectd-cast-export.json"
+            snapshot.write_text(json.dumps(item))
+            self.win.hide()
+            c.castExport.sync(state,screen)
+            QTest.qWait(200)
+            self.assertTrue(self.win.isVisible())
+            self.assertIn("仅限本次", self.item("phoneDropVerification").property("text"))
+            self.screenshot("cast-export")
+            cover.write_text("1")
+            self.click("verifyPhoneDrop")
+            self.command.assert_not_called()
+            self.assertFalse(c.castExport.pending)
+            cover.write_text("0")
+            snapshot.write_text(json.dumps(item | dict(token="7"*32)))
+            c.castExport.sync(state,screen)
+            QTest.qWait(200)
+            self.click("verifyPhoneDrop")
+            self.command.assert_called_once_with("window " + "e"*16 + " export_review " + "7"*32 + " accept 0")
+            self.assertFalse(c.transfer_queue.jobs)
+
         def test_key_mouse_desktop_drag_sends_only_on_review_and_explicit_release(self):
             import socket
             from PySide6.QtCore import QMimeData, QPointF, QPoint

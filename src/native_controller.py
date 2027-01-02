@@ -56,6 +56,7 @@ import phone_notifications
 from phone_handoff import PhoneHandoff
 from phone_metadata import FileMetadata
 from screen_request import ScreenRequest
+from cast_export import CastExport
 from desktop_files import DesktopFiles
 
 
@@ -101,6 +102,7 @@ class NativeController(QObject):
     keyMouse = Property(QObject, lambda self: self._key_mouse, constant=True)
     share = Property(QObject, lambda self: self._share, constant=True)
     screenRequest = Property(QObject, lambda self: self._screen_request, constant=True)
+    castExport = Property(QObject, lambda self: self._cast_export, constant=True)
     fileMetadata = Property(QObject, lambda self: self._file_metadata, constant=True)
     remotePaste = Property(QObject, lambda self: self._remote_paste, constant=True)
     phoneVideo = Property(QObject, lambda self: self._phone_video, constant=True)
@@ -288,6 +290,7 @@ class NativeController(QObject):
         self._key_mouse = KeyMouse(self)
         self._share = DesktopShare(self)
         self._screen_request = ScreenRequest(self)
+        self._cast_export = CastExport(self)
         self._assistant = Assistant(self, account_session)
         self._gateway = Gateway(self)
         self._assistant_pair = AssistantPair(self)
@@ -359,7 +362,8 @@ class NativeController(QObject):
         self.initial_listing_requested = False
         self.oshare.abort()
         self.requests.clear()
-        for name in ["state", "files", "capabilities", "notifs", "screen", "connection", "new-files", "handoff", "screen-request"]:
+        for name in ["state", "files", "capabilities", "notifs", "screen", "connection",
+                     "new-files", "handoff", "screen-request", "cast-export"]:
             (self.paths.runtime / f"oplus-connectd-{name}.json").unlink(missing_ok=True)
         if self.log_handle:
             self.log_handle.close()
@@ -468,6 +472,7 @@ class NativeController(QObject):
                     deviceName=devices[0]["name"] if devices else "手机")
 
     def _clear_files(self):
+        self._cast_export.clear()
         self._desktop_files.release()
         self._search.disconnect_device()
         self._drag_target = None
@@ -561,6 +566,7 @@ class NativeController(QObject):
         self.update(self.screenChanged, castActive=bool(screen_state.get("cast_active")),
                     expandActive=sharing, expandMode=mode)
         self._cast.sync(state, screen_state)
+        self._cast_export.sync(state, screen_state)
         self._key_mouse.sync(state)
         self._screen_request.sync(state)
         self._sync_account_state()
@@ -740,7 +746,7 @@ class NativeController(QObject):
             if not isinstance(session, str):
                 continue
             if (self.thumbnails.handle(session, message) or self.workspace.handle(session, message)
-                    or self._file_metadata.handle(session, message)):
+                    or self._file_metadata.handle(session, message) or self._cast_export.handle(session, message)):
                 continue
             if session == self._recent_session:
                 if message.get("api", "file.category.query") != "file.category.query":

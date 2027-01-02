@@ -6,6 +6,7 @@ import "."
 OPanel {
     id: panel
     property var drop: backend.keyMouse.drop
+    property bool fromMirror: false
     title: "接收来自 " + backend.deviceName + " 的文件"
     width: Math.min(parent.width - 32, 500)
     height: Math.min(parent.height - 24, 226 + Math.min(176, 40 * list.count) + (drop.needsVerification ? 76 : 0))
@@ -23,7 +24,7 @@ OPanel {
         anchors.leftMargin: 24; anchors.rightMargin: 24; anchors.bottomMargin: 20
         spacing: 10
         OText {
-            text: "共 " + list.count + " 个文件，未确认将自动取消"
+            text: (panel.fromMirror ? backend.deviceName + " · " : "") + "共 " + list.count + " 个文件，未确认将自动取消"
             Layout.fillWidth: true; color: Theme.muted
         }
         ListView {
@@ -40,7 +41,7 @@ OPanel {
                 spacing: 12
                 OText {
                     Layout.fillWidth: true; text: modelData.name; elide: Text.ElideMiddle
-                    ToolTip.visible: hover.hovered; ToolTip.text: modelData.name
+                    ToolTip.visible: hover.hovered; ToolTip.text: modelData.path || modelData.name
                     HoverHandler { id: hover }
                 }
                 OText { text: modelData.size; color: Theme.muted; font.pixelSize: 12 }
@@ -67,7 +68,7 @@ OPanel {
             OButton { objectName: "cancelPhoneDrop"; text: "取消"; onClicked: panel.drop.cancel() }
             OButton {
                 objectName: "acceptPhoneDrop"; visible: !panel.drop.needsVerification
-                primary: true; text: "接收"; onClicked: panel.drop.accept()
+                primary: true; text: panel.fromMirror ? "核对并接收" : "接收"; onClicked: panel.drop.accept()
             }
             OButton {
                 objectName: "verifyPhoneDrop"; visible: panel.drop.needsVerification

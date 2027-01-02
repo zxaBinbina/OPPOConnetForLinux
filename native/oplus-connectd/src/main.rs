@@ -2,6 +2,11 @@ mod paths;
 mod peers;
 mod device_status;
 mod screen_request;
+mod desktop_watch;
+#[cfg(test)]
+mod test_desktop;
+mod drag_files;
+mod cast_export;
 mod thumbnails;
 mod phone_video;
 mod material_flow;
@@ -843,6 +848,7 @@ async fn serve_datatrans(
             let mut handoffs = handoff::Inbox::default();
             let mut screen_requests = screen_request::Inbox::default();
             let mut cast_drop = oshare_transfer::cast_drop::Slot::default();
+            let mut exports = cast_export::Inbox::default();
             let mut pending_oshare_raw: Vec<String> = Vec::new();
             let clip_bridge = clipboard::ClipboardBridge::new();
             let (clip_tx, mut clip_rx) =
@@ -933,6 +939,9 @@ async fn serve_datatrans(
                         }
                         if connection.is_some() {
                             let selected = peers.selected(&oshare_router.peer_device_id);
+                            if exports.active() {
+                                exports.sync(&oshare_router.peer_device_id, &peers, cast_export::window(&cast_servers, selected));
+                            }
                             let occupied = !cast_servers.is_empty() || !usb_casts.is_empty() || expand_session.is_some()
                                 || keyboard.as_ref().is_some_and(|s| s.running());
                             if screen_requests.sync(&oshare_router.peer_device_id, &peers, occupied) {
@@ -978,6 +987,7 @@ async fn serve_datatrans(
                                 else { continue; };
                             cmd
                         } else { line };
+                        let from_viewer = line.starts_with("window ");
                         let Some(line) = cast_apps::scoped(line, cast_servers.values()
                             .map(|s| &s.launch).chain(usb_casts.values().map(|s| &s.launch))) else { continue; };
                         if line.is_empty() {
@@ -1311,6 +1321,15 @@ async fn serve_datatrans(
                                     }
                                 }
                             }
+                            "drag_out" | "export_review" if from_viewer && exports.active() => {
+                                let id = &oshare_router.peer_device_id;
+                                exports.sync(id,&peers,cast_export::window(&cast_servers,peers.selected(id)));
+                                if verb == "drag_out" && arg == "0" {
+                                    exports.release(true);
+                                } else if verb == "export_review" {
+                                    exports.answer(id, &peers, arg).await;
+                                }
+                            }
                             "touch" => {
                                 // Format: touch <down|up|move> <x> <y> [w] [h] [cid]
                                 let toks: Vec<&str> = arg.split_whitespace().collect();
@@ -1343,6 +1362,14 @@ async fn serve_datatrans(
                                                 info!("  <- TX ReverseControl touch cid={} action={action} ({x},{y})/{w}x{h} ({}B)", srv.client_id, pkt.len());
                                             }
                                             srv.send_reverse_control(pkt);
+                                            if from_viewer && cid == 0 && oshare_router.usb.is_none() {
+                                                let id=&oshare_router.peer_device_id;
+                                                if action == 0 {
+                                                    exports.press(id, &peers, cast_export::window(&cast_servers,peers.selected(id)));
+                                                } else if action == 1 {
+                                                    exports.release(false);
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2185,6 +2212,12 @@ async fn serve_datatrans(
                                                                                 pt.len()
                                                                             );
                                                                             let payload_str = msg.payload_text();
+                                                                            if cast_export::private(&payload_str) {
+                                                                                if connection.is_some() && Some(msg.local_src) == peer_dev_id {
+                                                                                    exports.receive(&msg,&oshare_router.peer_device_id,&payload_str,&peers);
+                                                                                }
+                                                                                continue;
+                                                                            }
                                                                             if connection.is_some() && Some(msg.local_src) == peer_dev_id
                                                                                 && (payload_str.contains("phone_start_mirror") || payload_str.contains("screen_synergy")) {
                                                                                 let occupied = !cast_servers.is_empty() || !usb_casts.is_empty() || expand_session.is_some()
@@ -2542,6 +2575,7 @@ async fn serve_datatrans(
                                                                                                             let show = body.get("security_show_cover").and_then(|x| x.as_bool()).unwrap_or(false);
                                                                                                             let path = paths::runtime_file(&format!("privacy-{scid}.flag"));
                                                                                                             if cast_servers.contains_key(&scid) {
+                                                                                                                if show && scid == 0 { exports.clear(&oshare_router.peer_device_id, &peers); }
                                                                                                                 let _ = paths::write_private(&path, if show { "1" } else { "0" });
                                                                                                             }
                                                                                                             info!("  Privacy cover state (cid={scid}) -> {show}");

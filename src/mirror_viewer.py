@@ -96,6 +96,7 @@ class MirrorCanvas(QWidget):
         self.frame_w = 1220
         self.frame_h = 2712
         self.dragging = False
+        self._drag_origin = None
         self._last_move_ts = 0.0
         self._last_touch = None
         self.rotation = 0
@@ -141,6 +142,7 @@ class MirrorCanvas(QWidget):
         if covered != self.covered:
             self.covered = covered
             self.dragging = False
+            self._drag_origin = None
             self._last_touch = None
             self.image = None
             with self._frame_lock:
@@ -226,6 +228,7 @@ class MirrorCanvas(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self.setFocus()
             self.dragging = self._send_touch("down", event.position())
+            self._drag_origin = (event.position(), time.monotonic()) if self.dragging else None
         elif event.button() == Qt.MouseButton.RightButton:
             try:
                 self.send(f"key 4 0 tap {self.cid}")
@@ -242,7 +245,17 @@ class MirrorCanvas(QWidget):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.dragging:
             self.dragging = False
-            self._send_touch("up", event.position())
+            start, self._drag_origin = self._drag_origin, None
+            if (self._send_touch("up", event.position()) and start and not self.covered and self.cid == 0
+                    and self.instance and not self.rect().contains(event.position().toPoint())
+                    and (event.position() - start[0]).manhattanLength() >= QApplication.startDragDistance()
+                    and 0.15 <= time.monotonic() - start[1] <= 20):
+                # Only a boundary release is eligible for a file offer. Neither
+                # a local gesture nor a DataBus notice can initiate a transfer.
+                try:
+                    self.send("drag_out 0")
+                except OSError:
+                    pass
 
     def wheelEvent(self, event):
         delta = event.angleDelta().y()

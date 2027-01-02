@@ -72,40 +72,10 @@ impl Mode {
 }
 
 fn parse(msg: &DataBusMsg, id: &str, local: [u8; 6], text: &str) -> Option<(Mode, String)> {
-    if !matches!(
-        msg.msg_type,
-        DataBusMsg::MSG_TYPE_DBS | DataBusMsg::MSG_TYPE_DBS_BROADCAST
-    ) || msg.seq == 0
-        || text.len() > 8192
-        || !hex::encode_upper(msg.local_src).eq_ignore_ascii_case(id)
-        || msg.original_addr != msg.local_src
-        || (msg.msg_type == DataBusMsg::MSG_TYPE_DBS && msg.local_des != local)
-        || (!msg.des_list.is_empty()
-            && !msg.des_list.contains(&local)
-            && msg.msg_type == DataBusMsg::MSG_TYPE_DBS)
-    {
+    if text.len() > 8192 {
         return None;
     }
-    let frame: Value = serde_json::from_str(text).ok()?;
-    if frame["dbs_msg_type"] != "msg_normal_topic_data"
-        || !frame["dbs_msg_from_device"]
-            .as_str()?
-            .eq_ignore_ascii_case(id)
-        || frame.get("dbs_msg_to_device").is_some_and(|v| {
-            !v.as_str()
-                .is_some_and(|s| s.is_empty() || s.eq_ignore_ascii_case(&hex::encode_upper(local)))
-        })
-        || frame["dbs_msg_topic"]
-            .get("dbs_topic_tag")
-            .is_some_and(|tag| tag != 0)
-    {
-        return None;
-    }
-    let key = match frame.get("dbs_msg_id") {
-        None => String::new(),
-        Some(v) if v.as_str()?.len() <= 128 => v.as_str()?.to_owned(),
-        _ => return None,
-    };
+    let (frame, key) = device_status::request(msg, id, local, text)?;
     let (event, body) = device_status::topic(id, &frame)?;
     if body.get("screenShareSeize").is_some_and(|v| v != false) {
         return None;
@@ -129,36 +99,7 @@ fn parse(msg: &DataBusMsg, id: &str, local: [u8; 6], text: &str) -> Option<(Mode
     Some((mode, key))
 }
 
-// Only a live, unlocked desktop may view or act on an invitation. Monitor
-// independently so a slow session bus cannot stall the encrypted socket.
-fn desktop() -> watch::Receiver<Option<Connection>> {
-    let (tx, rx) = watch::channel(None);
-    tokio::spawn(async move {
-        let Ok(Ok(bus)) = tokio::time::timeout(Duration::from_secs(1), Connection::session()).await
-        else {
-            return;
-        };
-        monitor(tx, bus).await;
-    });
-    rx
-}
-
-async fn monitor(tx: watch::Sender<Option<Connection>>, bus: Connection) {
-    let mut first = true;
-    while !tx.is_closed() && notifications::unlocked(Some(&bus)).await {
-        if first {
-            if tx.send(Some(bus.clone())).is_err() {
-                break;
-            }
-            first = false;
-        }
-        tokio::select! {
-            _ = tx.closed() => break,
-            _ = tokio::time::sleep(Duration::from_millis(750)) => {}
-        }
-    }
-}
-
+use crate::desktop_watch::desktop;
 struct Invitation {
     token: String,
     mode: Mode,

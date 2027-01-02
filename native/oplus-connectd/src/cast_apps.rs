@@ -95,6 +95,8 @@ pub fn scoped<'a>(line: &'a str, live: impl Iterator<Item = &'a Launch>) -> Opti
         | ["cast", "stop", cid]
         | ["mtouch", _, _, _, cid, ..]
         | ["wake", cid] => cid.parse::<u32>().ok()?,
+        ["drag_out", "0"] | ["export_review", _, "accept" | "dismiss", "0"]
+            if !owner.game && owner.app.is_empty() => 0,
         ["screen_off"] => 0,
         _ => return None,
     };

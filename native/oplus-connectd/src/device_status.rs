@@ -74,13 +74,62 @@ fn capabilities(body: &Value) -> Option<Value> {
         result["keyboard"] = json!(matches!(mode, 1000 | 2000));
         result["expand"] = json!(matches!(mode, 1000 | 3000));
     }
-    result.as_object().is_some_and(|m| !m.is_empty()).then_some(result)
+    result
+        .as_object()
+        .is_some_and(|m| !m.is_empty())
+        .then_some(result)
+}
+
+/// Ordinary phone-originated requests must name this connection as sender.
+pub(crate) fn request(
+    msg: &DataBusMsg,
+    id: &str,
+    local: [u8; 6],
+    text: &str,
+) -> Option<(Value, String)> {
+    if !matches!(
+        msg.msg_type,
+        DataBusMsg::MSG_TYPE_DBS | DataBusMsg::MSG_TYPE_DBS_BROADCAST
+    ) || msg.seq == 0
+        || !hex::encode_upper(msg.local_src).eq_ignore_ascii_case(id)
+        || msg.original_addr != msg.local_src
+        || (msg.msg_type == DataBusMsg::MSG_TYPE_DBS && msg.local_des != local)
+        || (!msg.des_list.is_empty()
+            && !msg.des_list.contains(&local)
+            && msg.msg_type == DataBusMsg::MSG_TYPE_DBS)
+    {
+        return None;
+    }
+    let frame: Value = serde_json::from_str(text).ok()?;
+    if frame["dbs_msg_topic"]["dbs_topic_name"] != "Oplus_MacConnect"
+        || frame["dbs_msg_type"] != "msg_normal_topic_data"
+        || !frame["dbs_msg_from_device"]
+            .as_str()?
+            .eq_ignore_ascii_case(id)
+        || frame.get("dbs_msg_to_device").is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|s| s.is_empty() || s.eq_ignore_ascii_case(&hex::encode_upper(local)))
+        })
+        || frame["dbs_msg_topic"]
+            .get("dbs_topic_tag")
+            .is_some_and(|tag| tag != 0)
+    {
+        return None;
+    }
+    let key = match frame.get("dbs_msg_id") {
+        None => String::new(),
+        Some(v) if v.as_str()?.len() <= 128 => v.as_str()?.to_owned(),
+        _ => return None,
+    };
+    Some((frame, key))
 }
 
 pub(crate) fn topic(id: &str, outer: &Value) -> Option<(String, Value)> {
     if outer["dbs_msg_topic"]["dbs_topic_name"] != "Oplus_MacConnect"
-        || outer.get("dbs_msg_from_device").is_some_and(|source|
-            !source.as_str().is_some_and(|s| s.eq_ignore_ascii_case(id))) {
+        || outer
+            .get("dbs_msg_from_device")
+            .is_some_and(|source| !source.as_str().is_some_and(|s| s.eq_ignore_ascii_case(id)))
+    {
         return None;
     }
     let inner = nested(&outer["dbs_msg_payload"])?;
@@ -103,7 +152,10 @@ pub(crate) fn parse(kind: u8, id: &str, text: &str) -> Option<Update> {
                 return None;
             }
             let body = nested(&outer["data_sync_msg_payload"])?;
-            if body.get("deviceId").is_some_and(|v| !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(id))) {
+            if body
+                .get("deviceId")
+                .is_some_and(|v| !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(id)))
+            {
                 return None;
             }
             update.battery = nested(&body["batteryInfo"]).and_then(|val| battery(&val));
@@ -123,8 +175,11 @@ pub(crate) fn parse(kind: u8, id: &str, text: &str) -> Option<Update> {
         }
         _ => return None,
     }
-    (update.battery.is_some() || update.switches.is_some() || update.screen.is_some()
-        || update.locked.is_some()).then_some(update)
+    (update.battery.is_some()
+        || update.switches.is_some()
+        || update.screen.is_some()
+        || update.locked.is_some())
+    .then_some(update)
 }
 
 #[cfg(test)]
@@ -139,37 +194,59 @@ mod tests {
 
     #[test]
     fn phone_switches_are_typed_and_filtered() {
-        let packet = frame("switchStatus", json!({
-            "source":"phone", "ScreenShareAbility":"2000", "GameCastAbility":"0",
-            "Notice_MaterialFlow":0,"Notice_CrossDevice":1,"Notice_ClipBoard":-1,
-            "Notice_AppRelay":"invalid", "crossdeviceClipboardVersion":"1200",
-            "phoneModel":"not exported", "Resolution":"ignored"
-        }));
-        let status = parse(82,"02AABBCCDDEE",&packet.to_string()).unwrap();
-        assert_eq!(status.switches.unwrap(),json!({"keyboard":true,"expand":false,
-            "game":false,"new":false,"notifications":true,"html":true}));
-        let fake = frame("switchStatus",json!({"source":"pc","Notice_MaterialFlow":1}));
-        assert!(parse(82,"02AABBCCDDEE",&fake.to_string()).is_none());
+        let packet = frame(
+            "switchStatus",
+            json!({
+                "source":"phone", "ScreenShareAbility":"2000", "GameCastAbility":"0",
+                "Notice_MaterialFlow":0,"Notice_CrossDevice":1,"Notice_ClipBoard":-1,
+                "Notice_AppRelay":"invalid", "crossdeviceClipboardVersion":"1200",
+                "phoneModel":"not exported", "Resolution":"ignored"
+            }),
+        );
+        let status = parse(82, "02AABBCCDDEE", &packet.to_string()).unwrap();
+        assert_eq!(
+            status.switches.unwrap(),
+            json!({"keyboard":true,"expand":false,
+            "game":false,"new":false,"notifications":true,"html":true})
+        );
+        let fake = frame(
+            "switchStatus",
+            json!({"source":"pc","Notice_MaterialFlow":1}),
+        );
+        assert!(parse(82, "02AABBCCDDEE", &fake.to_string()).is_none());
     }
 
     #[test]
     fn status_requires_right_channel_device_and_measurement() {
         let id = "02AABBCCDDEE";
-        let mut packet = frame("batteryInfo", json!({"type_from":100,"batteryLevel":62,"batteryCharging":1}));
-        assert_eq!(parse(82,id,&packet.to_string()).unwrap().battery,Some((62,true)));
-        assert!(parse(82,"02AABBCCDD00",&packet.to_string()).is_none());
-        assert!(parse(81,id,&packet.to_string()).is_none());
-        packet["dbs_msg_from_device"]=json!("02AABBCCDD00");
-        assert!(parse(82,id,&packet.to_string()).is_none());
-        for info in [json!({"batteryLevel":101,"batteryCharging":true}), json!({"batteryCharging":false}),
-                     json!({"batteryLevel":0,"batteryCharging":-1})] {
+        let mut packet = frame(
+            "batteryInfo",
+            json!({"type_from":100,"batteryLevel":62,"batteryCharging":1}),
+        );
+        assert_eq!(
+            parse(82, id, &packet.to_string()).unwrap().battery,
+            Some((62, true))
+        );
+        assert!(parse(82, "02AABBCCDD00", &packet.to_string()).is_none());
+        assert!(parse(81, id, &packet.to_string()).is_none());
+        packet["dbs_msg_from_device"] = json!("02AABBCCDD00");
+        assert!(parse(82, id, &packet.to_string()).is_none());
+        for info in [
+            json!({"batteryLevel":101,"batteryCharging":true}),
+            json!({"batteryCharging":false}),
+            json!({"batteryLevel":0,"batteryCharging":-1}),
+        ] {
             assert!(battery(&info).is_none());
         }
         let raw = json!({"data_sync_msg_module":15001,"data_sync_msg_payload":json!({
             "batteryInfo":{"batteryLevel":0,"batteryCharging":false},
-            "device_screen_status":false,"device_screen_locked_status":true}).to_string()}).to_string();
-        let data = parse(81,id,&raw).unwrap();
-        assert_eq!((data.battery,data.screen,data.locked),(Some((0,false)),Some(false),Some(true)));
-        assert!(parse(82,id,&raw).is_none());
+            "device_screen_status":false,"device_screen_locked_status":true}).to_string()})
+        .to_string();
+        let data = parse(81, id, &raw).unwrap();
+        assert_eq!(
+            (data.battery, data.screen, data.locked),
+            (Some((0, false)), Some(false), Some(true))
+        );
+        assert!(parse(82, id, &raw).is_none());
     }
 }

@@ -249,6 +249,97 @@ class WorkspaceLoopback(unittest.TestCase):
         self.send(info, dict(result="[]"), deviceId=DEVICE)
         self.assertIn("列表", meta.detail["status"])
 
+    def cast_files(self, *, verified=False, token="a"*32):
+        c = self.c
+        c._selection = 8
+        c.data.update(multiDevice=True, managementReady=True, fileReady=not verified,
+                      transport="lan", verifiedDownloadReady=verified, deviceName="投屏设备")
+        c._tracked = not verified
+        c._ready_peers = set() if verified else {DEVICE}
+        state = dict(connected=True, device_id=DEVICE, selection=8, transport="lan", multi_device=True,
+                     management_ready=True, file_ready=not verified, cast_export_api=1,
+                     transfer_api=0 if verified else 1, verified_download_api=2 if verified else 0)
+        self.state.write_text(json.dumps(state))
+        window = dict(cid=0, selection=8, instance="e"*16, app="", game=False)
+        screen = dict(windows=[window], cast_active=True)
+        (c.paths.runtime / "oplus-connectd-screen.json").write_text(json.dumps(screen))
+        (c.paths.runtime / "privacy-0.flag").write_text("0")
+        item = dict(device=DEVICE, selection=8, instance=window["instance"], approved=False,
+                    files=[dict(name=FILE["name"], uri=FILE["path"], size=17)],
+                    token=token, expires=int(time.time() * 1000) + 28000)
+        path = c.paths.runtime / "oplus-connectd-cast-export.json"
+        path.write_text(json.dumps(item))
+        return c.castExport, state, screen, item, path
+
+    def test_cast_drop_rechecks_live_ownership_and_archive_identity_before_download(self):
+        for i, verified in enumerate((False, True)):
+            offer, state, screen, item, path = self.cast_files(verified=verified, token=str(i)*32)
+            c = self.c
+            with patch.object(c, "command", return_value=True) as command:
+                offer.sync(state, screen)
+                self.assertTrue(offer.pending)
+                self.assertEqual(offer.needsVerification, verified)
+                self.assertEqual(offer.files[0]["name"], FILE["name"])
+                (offer.accept if verified else offer.verifyAndAccept)()
+                command.assert_not_called()
+                (offer.verifyAndAccept if verified else offer.accept)()
+                command.assert_called_once_with(f"window {item['instance']} export_review {item['token']} accept 0")
+                self.assertFalse(offer.pending)
+                self.assertFalse(c.transfer_queue.jobs)
+                path.write_text(json.dumps(item | dict(approved=True)))
+                offer.sync(state, screen)
+                check = self.read()
+                self.assertEqual(check["api"], "file.info.search")
+                self.assertEqual(check["body"]["list"], [FILE["path"]])
+                row = dict(filePath=FILE["path"], fileName=FILE["name"], fileType="text", fileSize=17,
+                           lastModifyDate="2026/11/01 18:00:23")
+                self.send(check, {"result": json.dumps([row])}, deviceId="other")
+                self.assertFalse(c.transfer_queue.jobs)
+                self.send(check, {"result": json.dumps([row])}, deviceId=DEVICE)
+                self.assertEqual(len(c.transfer_queue.jobs), 1)
+                sent = json.loads(command.call_args.args[0].removeprefix("transfer "))
+                self.assertEqual((sent["device"], sent["op"], sent["path"]), (DEVICE, "get", FILE["path"]))
+                self.assertEqual(sent.get("verify_adb", False), verified)
+                offer.sync(state, screen)
+                self.assertFalse(offer.pending)
+                self.assertNotIn("verify_adb", c.transfer_queue.jobs[0])
+                c.transfer_queue.jobs.clear()
+                c.transfer_queue.activity.clear()
+
+    def test_cast_drag_rejects_game_switch_private_multi_expiry_and_replaced_files(self):
+        c = self.c
+        offer, state, screen, item, path = self.cast_files()
+        with patch.object(c, "command", return_value=True) as command:
+            for change in [dict(approved=True), dict(selection=10), dict(device="another"), dict(expires=13),
+                           dict(instance="5"*16), dict(files=[dict(uri="content://1", name="1", size=7)])]:
+                path.write_text(json.dumps(item | change))
+                offer.sync(state, screen)
+                self.assertFalse(offer.pending)
+            path.write_text(json.dumps(item))
+            win = screen["windows"][0]
+            for windows in ([], [win, win], [win | dict(game=True)], [win | dict(app="com.app.browser")]):
+                offer.sync(state, dict(windows=windows))
+                self.assertFalse(offer.pending)
+            offer.sync(dict(state, transport="usb"), screen)
+            self.assertFalse(offer.pending)
+            offer.sync(state, screen)
+            self.assertTrue(offer.pending)
+            (c.paths.runtime / "privacy-0.flag").write_text("1")
+            offer.accept()
+            self.assertFalse(offer.pending)
+            command.assert_not_called()
+            for i, change in enumerate([dict(fileSize=18), dict(fileType="files"), dict(filePath="/storage/emulated/0/x")]):
+                offer, state, screen, item, path = self.cast_files(token=str(i)*32)
+                offer.sync(state, screen)
+                offer.accept()
+                path.write_text(json.dumps(item | dict(approved=True)))
+                offer.sync(state, screen)
+                check = self.read()
+                row = dict(filePath=FILE["path"], fileType="text", fileSize=17, lastModifyDate="2026/11/01 18:00:23")
+                self.send(check, {"result": [row | change]}, deviceId=DEVICE)
+                self.assertFalse(c.transfer_queue.jobs)
+                self.assertIn("未开始", self.toasts[-1])
+
     def test_tray_recent_request_without_full_transfer_is_independent_and_scoped(self):
         c = self.c
         c.data.update(fileReady=False, managementReady=True, multiDevice=True)
