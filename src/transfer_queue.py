@@ -287,6 +287,9 @@ class TransferQueue:
             if j["state"] in ACTIVE | {"queued"} and matches(j):
                 j["state"] = "interrupted"
                 self.activity.pop(j["id"], None)
+                # Release outstanding drag acknowledgements and pending edit
+                # launches even if the daemon never produces a final report.
+                self.ui.transfer_finished(j)
                 changed = True
         if changed:
             self.publish()

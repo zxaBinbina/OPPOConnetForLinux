@@ -126,8 +126,8 @@ class KeyMouse(QObject):
             self.stop()
             self._owner, self._message = selected, ""
             self.changed.emit()
-        elif self.running and not state.get("file_ready"):
-            self._drop.offline()
+        elif self.running:
+            self._drop.sync(state)
         self._outbound.sync(state)
 
     def current(self):

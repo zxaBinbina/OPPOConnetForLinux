@@ -1026,6 +1026,11 @@ class NativeController(QObject):
         self._key_mouse.drop.completed(job)
         self._key_mouse.outbound.completed(job)
         action, state = job["action"], job["state"]
+        if state == "interrupted":
+            if action == "编辑" and self.pending_edits.get(job["path"], {}).get("id") == job["id"]:
+                del self.pending_edits[job["path"]]
+                self._refresh_edit_summary()
+            return
         if state == "done":
             self._support.record("sent" if action in ("回写", "导入", "投放应用") else "received")
         elif state != "cancelled":

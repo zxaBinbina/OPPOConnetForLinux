@@ -1018,7 +1018,7 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.ctrl._active_device = "aa"
             self.ctrl._selection = 5
             state = dict(connected=True, device_id="AA", selection=5, multi_device=True, key_mouse_api=1,
-                         file_ready=True, transfer_api=1)
+                         file_ready=True, transfer_api=1, transport="lan", peer="192.0.2.1")
             self.ctrl._ready_peers.add("aa")
             self.ctrl._tracked = True
             self.ctrl.data.update(fileReady=True, multiDevice=True)
@@ -1081,6 +1081,29 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 (self.paths.runtime / ("transfer-" + job["id"] + ".json")).write_text(json.dumps(report))
                 self.ctrl.transfer_queue.tick()
                 self.assertEqual(json.loads(phone.recv(4096)), dict(action="drop", task="P45", decision="saved"))
+                QTest.qWait(160)
+                state.update(file_ready=False, management_ready=True, verified_download_api=2)
+                self.ctrl._ready_peers.clear()
+                self.ctrl.update(self.ctrl.connectionChanged, fileReady=False, transport="lan",
+                                 verifiedDownloadReady=True, managementReady=True)
+                (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+                link.sync(state)
+                phone.sendall((json.dumps(dict(offer, task="P46")) + "\n").encode())
+                QTest.qWait(180)
+                self.assertIn("无线调试", self.item("phoneDropVerification").property("text"))
+                self.assertFalse(any(i.objectName() == "acceptPhoneDrop" for i in self.items(self.win.contentItem())))
+                self.screenshot("phone-drop-verified")
+                self.click("verifyPhoneDrop")
+                self.assertEqual(json.loads(phone.recv(4096)), dict(action="drop", task="P46", decision="accept"))
+                self.assertEqual(len(self.ctrl.transfer_queue.jobs), 1)
+                phone.sendall(b'{"event":"drop_accepted","task":"P46"}\n')
+                QTest.qWait(140)
+                request = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+                self.assertTrue(request["verify_adb"])
+                self.assertEqual(request["path"], files[0]["uri"])
+                self.assertNotIn("verify_adb", self.ctrl.transfer_queue.jobs[0])
+                self.ctrl.transfer_queue.interrupt()
+                self.assertEqual(json.loads(phone.recv(4096)), dict(action="drop", task="P46", decision="failed"))
                 self.click("keyMouseInput")
                 self.click("nav-files")
                 self.assertFalse(link.focused)

@@ -8,6 +8,7 @@ import re
 
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 
+from native_backend import verified_version
 from phone_files import storage_path
 
 
@@ -42,6 +43,8 @@ class PhoneDrop(QObject):
         self._files = {}
         self._jobs = set()
         self._result = ""
+        self._verify = False
+        self._folder = None
 
     @Property("QVariantList", notify=changed)
     def files(self):
@@ -49,27 +52,37 @@ class PhoneDrop(QObject):
                 for path, size in self._files.items()]
 
     pending = Property(bool, lambda self: self._phase == "offer", notify=changed)
+    needsVerification = Property(bool, lambda self: self._verify, notify=changed)
 
     def clear(self):
         if not self._task:
             return
         self.timer.stop()
         self._task = self._phase = self._result = ""
+        self._verify = False
+        self._folder = None
         self._files.clear()
         self._jobs.clear()
         self.changed.emit()
 
-    def offline(self):
+    def sync(self, state):
+        if not self._task:
+            return
         if self._phase == "queue":
-            self._end("failed")
-        else:
+            # A regular endpoint can become ready during the one-off download.
+            if not state.get("file_ready") and not (self._verify and verified_version(state)):
+                self._end("failed")
+        elif (self._folder != self.ui.paths.downloads
+              or not (verified_version(state) if self._verify else state.get("file_ready"))):
             self.cancel()
 
     def _current(self):
-        if not self.link.ready or not self.ui.fileReady or not self.ui._tracked:
+        if (not self.link.ready or not self.ui._tracked or self._folder != self.ui.paths.downloads
+                or self.ui.fileReady != (not self._verify)):
             return False
         try:
-            return self.link.current() and self.ui.active_file_device().casefold() == self.link._owner[0]
+            return (self.link.current()
+                    and self.ui.active_file_device(verified_download=self._verify).casefold() == self.link._owner[0])
         except ValueError:
             return False
 
@@ -85,6 +98,13 @@ class PhoneDrop(QObject):
             except ValueError:
                 self.cancel()
                 self.ui.toast.emit("无法确认手机文件路径，已取消拖入")
+                return
+            self._folder = self.ui.paths.downloads
+            self._verify = not self.ui.fileReady
+            if self._verify and (not self.ui.verifiedDownloadReady or len(self._files) != 1):
+                self.cancel()
+                self.ui.toast.emit("手机传输未就绪，只能单独验证并接收一个文件" if self.ui.verifiedDownloadReady
+                                   else "手机文件传输尚未就绪，未接收拖入的文件")
                 return
             if not self._current() or self.link.focused:
                 self.cancel()
@@ -105,16 +125,25 @@ class PhoneDrop(QObject):
             self._phase, self._result = "queue", "saved"
             try:
                 self.ui.transfer_queue.add("下载", list(self._files), device=self.link._owner[0],
-                                           on_queued=self._jobs.update)
+                                           verify_adb=self._verify, on_queued=self._jobs.update)
                 if self._jobs:
                     self.ui.toast.emit("已加入下载队列，可在传输记录中查看")
+                elif self._phase == "queue":
+                    self._end("failed")
             except (OSError, ValueError) as error:
                 self._end("failed")
                 self.ui.toast.emit(str(error))
 
     @Slot()
     def accept(self):
-        if not self.pending:
+        self._accept(False)
+
+    @Slot()
+    def verifyAndAccept(self):
+        self._accept(True)
+
+    def _accept(self, verify):
+        if not self.pending or self._verify != verify:
             return
         if not self._current():
             self.cancel()
