@@ -414,7 +414,7 @@ impl SourceMedia {
         touch_tx: mpsc::Sender<TouchEvent>,
         state_tx: watch::Sender<RTCPeerConnectionState>,
     ) -> Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls_provider();
         let mut m = MediaEngine::default();
         let codec = |pt: u8| RTCRtpCodecParameters {
             capability: RTCRtpCodecCapability {

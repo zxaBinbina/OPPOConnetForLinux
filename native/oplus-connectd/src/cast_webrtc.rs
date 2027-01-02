@@ -230,9 +230,9 @@ impl OdmfWebRtcSession {
         is_audio: bool,
         client_id: u32,
         odmf_tx: OdmfTx,
-        mut shutdown_rx: watch::Receiver<bool>,
+        shutdown_rx: watch::Receiver<bool>,
     ) -> Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls_provider();
         let mut m = MediaEngine::default();
         // Official O+ Connect offers both a video and an audio section on each ODMF
         // connection; the phone answers one active and the other `inactive`.

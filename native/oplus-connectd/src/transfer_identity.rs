@@ -16,9 +16,7 @@ use tokio_rustls::TlsConnector;
 
 fn transfer_tls(verifier: OShareCertVerifier) -> Result<Arc<ClientConfig>> {
     // The independent transfer server does not use the preview client identity.
-    let provider =
-        rustls::crypto::CryptoProvider::get_default().context("TLS provider not initialized")?;
-    let config = ClientConfig::builder_with_provider(provider.clone())
+    let config = ClientConfig::builder_with_provider(crate::tls_provider().clone())
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
@@ -32,7 +30,6 @@ pub(crate) async fn synthetic_phone(local_port: u16) -> Result<Arc<ClientConfig>
 }
 
 async fn from_forward(local_port: u16) -> Result<Arc<ClientConfig>> {
-    super::install_tls_provider();
     let captured = Arc::new(OnceLock::new());
     let reader = transfer_tls(OShareCertVerifier::ReadCertificate(captured.clone()))?;
     let name = ServerName::try_from("localhost")?;

@@ -108,31 +108,25 @@ impl ServerCertVerifier for OShareCertVerifier {
         &self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls12_signature(message, cert, dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms)
+            &crate::tls_provider().signature_verification_algorithms)
     }
 
     fn verify_tls13_signature(
         &self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
         rustls::crypto::verify_tls13_signature(message, cert, dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms)
+            &crate::tls_provider().signature_verification_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::tls_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
-fn install_tls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
 /// Build a per-peer TLS configuration using the CA and client identity received over OAF.
 pub fn build_mtls_config(info_obj: &OShareInitInfo) -> Result<Arc<ClientConfig>> {
-    install_tls_provider();
-
     let mut cert_reader = BufReader::new(info_obj.client_cert.as_bytes());
     let client_certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut cert_reader).collect::<std::result::Result<Vec<_>, _>>()?;
@@ -146,7 +140,8 @@ pub fn build_mtls_config(info_obj: &OShareInitInfo) -> Result<Arc<ClientConfig>>
     let (rest, _) = x509_parser::parse_x509_certificate(ca.as_ref())
         .map_err(|_| anyhow!("Invalid OShare CA certificate"))?;
     anyhow::ensure!(rest.is_empty(), "Trailing data in OShare CA certificate");
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(crate::tls_provider().clone())
+        .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(OShareCertVerifier::PhoneCa(ca)))
         .with_client_auth_cert(client_certs, client_key)?;
@@ -154,11 +149,9 @@ pub fn build_mtls_config(info_obj: &OShareInitInfo) -> Result<Arc<ClientConfig>>
     Ok(Arc::new(config))
 }
 
-/// Build a `rustls::ServerConfig` for our local PC -> Phone OShare mTLS server,
+/// Build a `rustls::ServerConfig` for our local PC -> Phone OShare TLS server,
 /// reusing the phone-signed `client.pem` + `client.key` (`CN=localhost`, issued by `OShareCa`).
 pub fn build_mtls_server_config(info_obj: &OShareInitInfo) -> Result<Arc<ServerConfig>> {
-    install_tls_provider();
-
     let mut cert_reader = BufReader::new(info_obj.client_cert.as_bytes());
     let certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut cert_reader).collect::<std::result::Result<Vec<_>, _>>()?;
@@ -167,7 +160,8 @@ pub fn build_mtls_server_config(info_obj: &OShareInitInfo) -> Result<Arc<ServerC
     let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)?
         .ok_or_else(|| anyhow!("No private key found in clientPriKey PEM"))?;
 
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(crate::tls_provider().clone())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     Ok(Arc::new(config))
@@ -315,10 +309,9 @@ impl OShareUploadServer {
         anyhow::ensure!(local.is_ipv4() && peer.is_ipv4() && !local.is_unspecified()
             && !peer.is_unspecified() && !peer.is_multicast() && !local.is_multicast()
             && local.is_loopback() == peer.is_loopback(), "invalid upload interface");
-        install_tls_provider();
         let id = rcgen::generate_simple_self_signed(vec![local.to_string(), "localhost".to_owned()])?;
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(id.key_pair.serialize_der());
-        let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let config = ServerConfig::builder_with_provider(crate::tls_provider().clone())
             .with_safe_default_protocol_versions()?.with_no_client_auth()
             .with_single_cert(vec![id.cert.der().clone()], key.into())?;
         let listener = std::net::TcpListener::bind((local, 0))?;

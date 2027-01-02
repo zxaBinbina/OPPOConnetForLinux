@@ -3292,8 +3292,20 @@ fn write_screen_state(
     let _ = paths::write_private(&paths::runtime_file("oplus-connectd-screen.json"), &payload.to_string());
 }
 
+/// Both WebRTC and HTTP bring rustls providers into the dependency graph.
+/// Pick the same supported default for all transports and standalone tests.
+fn tls_provider() -> &'static std::sync::Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::{aws_lc_rs, CryptoProvider};
+    if CryptoProvider::get_default().is_none() {
+        // Another test thread may initialize the process default first.
+        let _ = aws_lc_rs::default_provider().install_default();
+    }
+    CryptoProvider::get_default().expect("TLS provider initialized")
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tls_provider();
     let mut args = Args::parse();
     if args.remote_media {
         tracing_subscriber::fmt().with_writer(std::io::stderr).init();
