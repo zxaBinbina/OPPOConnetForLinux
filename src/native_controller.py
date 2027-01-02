@@ -55,6 +55,7 @@ from desktop_share import DesktopShare
 import desktop_integration
 import phone_notifications
 from phone_handoff import PhoneHandoff
+from screen_request import ScreenRequest
 from desktop_files import DesktopFiles
 
 
@@ -99,6 +100,7 @@ class NativeController(QObject):
     cast = Property(QObject, lambda self: self._cast, constant=True)
     keyMouse = Property(QObject, lambda self: self._key_mouse, constant=True)
     share = Property(QObject, lambda self: self._share, constant=True)
+    screenRequest = Property(QObject, lambda self: self._screen_request, constant=True)
     remotePaste = Property(QObject, lambda self: self._remote_paste, constant=True)
     phoneVideo = Property(QObject, lambda self: self._phone_video, constant=True)
     multiDevice = value_property("multiDevice", bool, connectionChanged)
@@ -283,6 +285,7 @@ class NativeController(QObject):
         self._cast = CastController(self)
         self._key_mouse = KeyMouse(self)
         self._share = DesktopShare(self)
+        self._screen_request = ScreenRequest(self)
         self._assistant = Assistant(self, account_session)
         self._gateway = Gateway(self)
         self._assistant_pair = AssistantPair(self)
@@ -353,7 +356,7 @@ class NativeController(QObject):
         self.initial_listing_requested = False
         self.oshare.abort()
         self.requests.clear()
-        for name in ["state", "files", "capabilities", "notifs", "screen", "connection", "new-files", "handoff"]:
+        for name in ["state", "files", "capabilities", "notifs", "screen", "connection", "new-files", "handoff", "screen-request"]:
             (self.paths.runtime / f"oplus-connectd-{name}.json").unlink(missing_ok=True)
         if self.log_handle:
             self.log_handle.close()
@@ -389,6 +392,7 @@ class NativeController(QObject):
         self._incoming_files.reset()
         self._handled_notices.clear()
         self._handoff.sync({})
+        self._screen_request.sync({})
         self.update(self.notificationsChanged, notifications=[])
         self._key_mouse.sync({})
         self._share.sync({}, {})
@@ -554,6 +558,7 @@ class NativeController(QObject):
                     expandActive=sharing, expandMode=mode)
         self._cast.sync(state, screen_state)
         self._key_mouse.sync(state)
+        self._screen_request.sync(state)
         self._sync_account_state()
         seamless = self.paths.read_json("oplus-connectd-seamless.json", {}) if running else {}
         if not self.data["autoConnect"]:

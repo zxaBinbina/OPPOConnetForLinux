@@ -122,7 +122,7 @@ class DesktopShare(QObject):
     def position(self, side):
         return self.configure(1, self.settings(1) | {"side": side})
 
-    def start(self, mode):
+    def start(self, mode, *, submit=None, audio=False, control=False):
         if self.ui.expandActive or self._pending or mode not in (1, 2):
             return
         if self.ui.transport == "usb":
@@ -132,6 +132,8 @@ class DesktopShare(QObject):
             self.ui.toast.emit("当前连接服务缺少设备信息，请重新连接")
             return
         if not self._owner:
+            if submit:
+                return False
             if self.ui.command(f"expand start {mode}"):
                 self.ui.toast.emit("已发送协同请求，请确认系统共享弹窗")
             return
@@ -141,13 +143,18 @@ class DesktopShare(QObject):
         instance = secrets.token_hex(8)
         request = dict(device=self._owner[0], selection=self._owner[1], mode=mode,
                        instance=instance, **self.settings(mode))
-        if self.ui.command("expand start " + json.dumps(request, separators=(",", ":"))):
+        if submit:
+            # Incoming offers never inherit primary display, input or audio grants.
+            request.update(primary=False, audio=audio, control=control)
+        send = submit or self.ui.command
+        if send("expand start " + json.dumps(request, separators=(",", ":"))):
             self._started_here = instance
             self._pending = (instance, mode, time.monotonic() + 7)
             self._phase = PHASES["waiting"]
             self._once.clear()
             self.ui.update(self.ui.screenChanged, expandActive=True, expandMode=mode)
             self.changed.emit()
+            return True
 
     def stop(self):
         if self._invalid:

@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication, QUrl
+from PySide6.QtCore import QUrl
+from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from native_backend import NativePaths, PHONE_ROOT, file_command
@@ -16,7 +17,7 @@ from native_controller import NativeController
 class StartupReconnectTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = QCoreApplication.instance() or QCoreApplication([])
+        cls.app = QApplication.instance() or QApplication(["native-tests", "-platform", "offscreen"])
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="oppo-controller-")
@@ -215,6 +216,97 @@ class StartupReconnectTests(unittest.TestCase):
         c.data["fileReminders"] = False
         c.incomingFiles.sync()
         self.assertFalse(c.incomingFiles.items)
+
+    def _screen_offer(self, mode, token="a" * 32):
+        import time
+        from screen_request import SNAPSHOT
+        c = self.controller
+        c.timer.stop()
+        c.data.update(connected=True, multiDevice=True, transport="lan")
+        c._active_device, c._selection = "020304050607", 12
+        state = dict(connected=True, multi_device=True, transport="lan", key_mouse_api=1, screen_request_api=1,
+                     device_id=c._active_device, selection=12, expand_api=2)
+        item = dict(mode=mode, device=c._active_device, selection=12, token=token, expires=time.time_ns() // 1_000_000 + 29000)
+        (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+        (self.paths.runtime / SNAPSHOT).write_text(json.dumps(item))
+        c.cast.sync(state, {})
+        c.keyMouse.sync(state)
+        c.share.sync(state, {})
+        c.screenRequest.sync(state)
+        self.assertEqual(c.screenRequest.token, token)
+        return state, item
+
+    def _screen_command(self, token, verb):
+        with self.listener.accept()[0] as connection:
+            command = connection.recv(4096).decode().strip()
+        prefix = f"peer 020304050607 screen_request {token} {verb} "
+        self.assertTrue(command.startswith(prefix), command)
+        payload = json.loads(command[len(prefix):])
+        self.assertEqual(payload["selection"], 12)
+        return payload
+
+    def test_screen_requests_require_a_current_unexpired_foreground_offer(self):
+        from screen_request import offer, SNAPSHOT
+        c = self.controller
+        state, item = self._screen_offer("phone")
+        now = item["expires"] - 20000
+        for change in (dict(mode="other"), dict(mode=[]), dict(device="bad"), dict(selection=True),
+                       dict(selection=13), dict(token="b" * 31), dict(expires=now + 30001),
+                       dict(expires=now), dict(token="a" * 31 + "\n")):
+            self.assertFalse(offer(state, item | change, c._active_device, 12, now))
+        for change in (dict(device_id="bad"), dict(selection=3), dict(screen_request_api=True), dict(connected=False)):
+            self.assertFalse(offer(state | change, item, c._active_device, 12, now))
+        self.assertFalse(c.screenRequest.answer(item["token"], True, True, True))
+        (self.paths.runtime / SNAPSHOT).write_text(json.dumps(item | dict(mode="keyboard")))
+        self.assertFalse(c.screenRequest.answer(item["token"], True, False, False))
+        self.assertFalse(c.keyMouse.running)
+        (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state | dict(selection=15)))
+        self.assertFalse(c.screenRequest.answer(item["token"], True, False, False))
+        self.assertFalse(c.screenRequest.token)
+        with self.assertRaises(TimeoutError):
+            self.listener.accept()
+
+    def test_screen_offers_do_not_interrupt_a_session_or_inherit_desktop_grants(self):
+        c = self.controller
+        state, item = self._screen_offer("extend")
+        c.share._once[1] = dict(primary=True, audio=True, control=True)
+        c.data["castActive"] = True
+        self.assertFalse(c.screenRequest.answer(item["token"], True, False, False))
+        c.data["castActive"] = False
+        self.assertTrue(c.screenRequest.answer(item["token"], True, False, False))
+        payload = self._screen_command(item["token"], "expand start")
+        self.assertEqual(payload["mode"], 1)
+        for k in ("primary", "audio", "control"):
+            self.assertIs(payload[k], False)
+        c.screenRequest.sync(state)
+        self.assertFalse(c.screenRequest.token)
+        self.assertFalse(c.screenRequest.answer(item["token"], True, False, False))
+
+    def test_screen_offers_cast_correct_modes_without_reusing_adb_audio(self):
+        c = self.controller
+        for i, mode in enumerate(("phone", "game")):
+            state, item = self._screen_offer(mode, str(i) * 32)
+            c.cast._adb_both = True
+            c.data["audioMode"] = "both"
+            self.assertTrue(c.screenRequest.answer(item["token"], True, False, False))
+            payload = self._screen_command(item["token"], "cast")
+            self.assertEqual((payload["cid"], payload["app"], payload["game"], payload["adb_both"]),
+                             (0, "", mode == "game", False))
+            c.cast.clear()
+
+    def test_screen_request_keyboard_requires_consent_and_can_be_declined(self):
+        c = self.controller
+        state, item = self._screen_offer("keyboard")
+        self.assertFalse(c.keyMouse.running)
+        self.assertTrue(c.screenRequest.answer(item["token"], False, False, False))
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024).decode().strip(), f"peer 020304050607 screen_request {item['token']} dismiss")
+        self.assertFalse(c.keyMouse.running)
+        state, item = self._screen_offer("keyboard", "c" * 32)
+        self.assertTrue(c.screenRequest.answer(item["token"], True, False, False))
+        self.assertTrue(c.keyMouse.running)
+        self.assertIn("side", self._screen_command(item["token"], "kms"))
+        c.keyMouse.stop()
 
     def test_handoff_consent_cannot_be_replayed_or_retargeted(self):
         import time

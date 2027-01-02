@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class NativeUiTests(unittest.TestCase):
     def test_offscreen_interactions(self):
-        # Other controller tests create a QCoreApplication. Qt requires a fresh
-        # process for QApplication and the software scene graph.
+        # Initialize the WebEngine and software scene graph before Qt startup
+        # in a dedicated process, independent of the controller test order.
         result = subprocess.run([sys.executable, __file__, "--qt"], cwd=ROOT,
                                 capture_output=True, text=True, timeout=150)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1233,6 +1233,52 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             req = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
             self.assertEqual(req["path"], original["path"])
             self.assertTrue(req["verify_adb"])
+
+        def test_incoming_screen_request_review_stale_and_one_time_options(self):
+            import time
+            from screen_request import SNAPSHOT
+            c = self.ctrl
+            c._active_device, c._selection = "aabbccddeeff", 7
+            state = dict(connected=True, multi_device=True, device_id="AABBCCDDEEFF", selection=7,
+                         transport="lan", screen_request_api=1, expand_api=2)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            c.update(c.connectionChanged, connected=True, multiDevice=True, transport="lan", deviceName="客厅平板")
+            c.share.sync(state, {})
+            def publish(k):
+                body = dict(mode="mirror", token=k*32, selection=7, device=state["device_id"],
+                            expires=time.time_ns()//1_000_000 + 29000)
+                (self.paths.runtime / SNAPSHOT).write_text(json.dumps(body))
+                c.screenRequest.sync(state)
+                QTest.qWait(120)
+            publish("a")
+            self.assertIn("镜像电脑屏幕", self.item("screenRequest").property("text"))
+            self.click("screenRequest", wait=210)
+            self.assertEqual(self.item("requestDevice").property("text"), "客厅平板")
+            self.click("requestAudio")
+            self.click("requestControl")
+            publish("b")
+            self.assertFalse(any(i.objectName() == "requestAccept" for i in self.items(self.win.contentItem())))
+            self.win.hide()
+            c.trayRequested.emit(QRect(780, 570, 20, 20), QRect(0, 0, 800, 570))
+            QTest.qWait(100)
+            main = self.win
+            self.win = next(win for win in self.app.topLevelWindows() if win.objectName() == "miniWindow" and win.isVisible())
+            try:
+                self.click("miniScreenRequest", wait=210)
+            finally:
+                self.win = main
+            self.assertTrue(main.isVisible())
+            self.command.assert_not_called()
+            for name in ("requestAudio", "requestControl"):
+                self.assertFalse(self.item(name).property("checked"))
+            self.click("requestControl")
+            self.screenshot("screen-request")
+            self.click("requestAccept")
+            self.command.assert_called_once()
+            command = self.command.call_args.args[0]
+            self.assertTrue(command.startswith("screen_request " + "b"*32 + " expand start "))
+            data = json.loads(command.split(" ", 4)[-1])
+            self.assertEqual((data["mode"], data["primary"], data["control"], data["audio"]), (2, False, True, False))
 
         def test_device_battery_and_switches_follow_selection(self):
             self.device()

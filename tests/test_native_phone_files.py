@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from native_backend import NativePaths, PHONE_ROOT, file_list_request, listing_position, normalize_file_response
@@ -94,7 +94,7 @@ class FileOperations(unittest.TestCase):
 class WorkspaceLoopback(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = QCoreApplication.instance() or QCoreApplication([])
+        cls.app = QApplication.instance() or QApplication(["native-tests", "-platform", "offscreen"])
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="qt-file-")))

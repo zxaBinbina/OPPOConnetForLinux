@@ -115,6 +115,7 @@ ApplicationWindow {
                 connectPanel.open()
             } else if (route === "newFiles") newFiles.open()
             else if (route === "handoff") relayPanel.open()
+            else if (route === "screenRequest") screenRequestPanel.review()
             else if (route) window.setSection(route)
         }
     }
@@ -195,6 +196,15 @@ ApplicationWindow {
         }
         Row {
             anchors.right: parent.right
+            OButton {
+                objectName: "screenRequest"
+                y: 8; height: 32
+                visible: !!backend.screenRequest.token
+                text: backend.screenRequest.title + "请求 · " + backend.screenRequest.seconds + " 秒"
+                textColor: Theme.blue
+                hint: "查看来自 " + backend.deviceName + " 的请求"
+                onClicked: screenRequestPanel.review()
+            }
             Repeater {
                 model: ["最小化", window.maximized ? "还原" : "最大化", "关闭"]
                 delegate: OButton {
@@ -343,6 +353,7 @@ ApplicationWindow {
         }
     }
 
+    ScreenRequestPanel { id: screenRequestPanel }
     ConnectPanel {
         id: connectPanel
         onClosed: if (window.requestedDialog === "connect") window.requestedDialog = ""

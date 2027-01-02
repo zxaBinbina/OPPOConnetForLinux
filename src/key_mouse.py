@@ -136,7 +136,7 @@ class KeyMouse(QObject):
                 and self._owner[:2] == (self.ui._active_device, self.ui._selection))
 
     @Slot()
-    def start(self):
+    def start(self, *, submit=None):
         if self.running:
             return
         if self.ui.castActive or self.ui.expandActive or self.ui.cast.pending:
@@ -155,8 +155,11 @@ class KeyMouse(QObject):
         self._message = "正在连接手机键鼠服务…"
         self.changed.emit()
         self.timeout.start(24000)
-        if not self.ui.command("kms " + json.dumps(options, separators=(",", ":"))):
+        send = submit or self.ui.command
+        if not send("kms " + json.dumps(options, separators=(",", ":"))):
             self.stop()
+            return False
+        return True
 
     def _accept(self):
         wire = self.server.nextPendingConnection()

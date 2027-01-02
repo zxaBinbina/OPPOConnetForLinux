@@ -165,6 +165,12 @@ Window {
                 }
             }
             OButton {
+                objectName: "miniScreenRequest"; visible: !!backend.screenRequest.token
+                Layout.fillWidth: true; implicitHeight: 32; textColor: Theme.blue
+                text: "查看" + backend.screenRequest.title + "请求 · " + backend.screenRequest.seconds + " 秒"
+                onClicked: mini.openMain("screenRequest")
+            }
+            OButton {
                 objectName: "miniHandoff"; visible: backend.handoff.items.length > 0
                 Layout.fillWidth: true; implicitHeight: 32; textColor: Theme.blue
                 text: "应用与网络接力  ·  " + backend.handoff.items.length + " 条待处理"

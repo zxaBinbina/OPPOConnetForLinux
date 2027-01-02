@@ -360,7 +360,7 @@ class CastController(QObject):
             self.ui.command(f"window {token} cast stop {current['cid']}")
 
     @Slot(str, bool)
-    def start(self, package="", game=False):
+    def start(self, package="", game=False, *, submit=None):
         state = self._current()
         if not self.ui.connected or not state:
             self.ui.toast.emit("设备已断开或切换，请重新选择")
@@ -390,8 +390,10 @@ class CastController(QObject):
         token = secrets.token_hex(8)
         payload = dict(cid=cid, instance=token, selection=state.get("selection"), app=package, game=game,
                        audio=self.ui.audioMode, quality=self.ui.qualityMode, fps=self.ui.frameRate,
-                       adb_both=self._adb_both and self.ui.audioMode == "both")
-        if self.ui.command("cast " + json.dumps(payload, separators=(",", ":"))):
+                       adb_both=submit is None and self._adb_both and self.ui.audioMode == "both")
+        send = submit or self.ui.command
+        if send("cast " + json.dumps(payload, separators=(",", ":"))):
             self._waiting[token] = time.monotonic() + 15
             self.changed.emit()
             self.ui.toast.emit("正在通过已授权的 USB 调试启动投屏" if usb else "已请求投屏，请在手机端确认")
+            return True
