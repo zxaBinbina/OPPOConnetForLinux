@@ -1,6 +1,7 @@
 mod paths;
 mod peers;
 mod device_status;
+mod screen_request;
 mod thumbnails;
 mod phone_video;
 mod material_flow;
@@ -840,6 +841,7 @@ async fn serve_datatrans(
             let mut phone_video = phone_video::Preview::default();
             let mut new_files = material_flow::Inbox::default();
             let mut handoffs = handoff::Inbox::default();
+            let mut screen_requests = screen_request::Inbox::default();
             let mut cast_drop = oshare_transfer::cast_drop::Slot::default();
             let mut pending_oshare_raw: Vec<String> = Vec::new();
             let clip_bridge = clipboard::ClipboardBridge::new();
@@ -931,6 +933,15 @@ async fn serve_datatrans(
                         }
                         if connection.is_some() {
                             let selected = peers.selected(&oshare_router.peer_device_id);
+                            let occupied = !cast_servers.is_empty() || !usb_casts.is_empty() || expand_session.is_some()
+                                || keyboard.as_ref().is_some_and(|s| s.running());
+                            if screen_requests.sync(&oshare_router.peer_device_id, &peers, occupied) {
+                                if let (Some(cipher), Some(id)) = (app_cipher.as_mut(), peer_dev_id) {
+                                    if expand_control::send(&mut stream, cipher, [screen_request::cancel(id)]).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
                             handoffs.sync(&oshare_router.peer_device_id, &peers,
                                 cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game));
                             new_files.sync(&oshare_router.peer_device_id,&peers,
@@ -960,6 +971,13 @@ async fn serve_datatrans(
                     Ok(cmdline) = cmd_rx.recv() => {
                         if connection.is_none() { continue; }
                         let Some(line) = peers.command(&oshare_router.peer_device_id, cmdline.trim()) else { continue; };
+                        let line = if let Some(arg) = line.strip_prefix("screen_request ") {
+                            let occupied = !cast_servers.is_empty() || !usb_casts.is_empty() || expand_session.is_some()
+                                || keyboard.as_ref().is_some_and(|s| s.running());
+                            let Some(cmd) = screen_requests.resolve(arg, &oshare_router.peer_device_id, &peers, occupied).await
+                                else { continue; };
+                            cmd
+                        } else { line };
                         let Some(line) = cast_apps::scoped(line, cast_servers.values()
                             .map(|s| &s.launch).chain(usb_casts.values().map(|s| &s.launch))) else { continue; };
                         if line.is_empty() {
@@ -2167,6 +2185,12 @@ async fn serve_datatrans(
                                                                                 pt.len()
                                                                             );
                                                                             let payload_str = msg.payload_text();
+                                                                            if connection.is_some() && Some(msg.local_src) == peer_dev_id
+                                                                                && (payload_str.contains("phone_start_mirror") || payload_str.contains("screen_synergy")) {
+                                                                                let occupied = !cast_servers.is_empty() || !usb_casts.is_empty() || expand_session.is_some()
+                                                                                    || keyboard.as_ref().is_some_and(|s| s.running());
+                                                                                screen_requests.receive(&msg, &oshare_router.peer_device_id, &payload_str, &peers, occupied);
+                                                                            }
                                                                             if let Some(root) = handoff::envelope(&payload_str) {
                                                                                 if Some(msg.local_src) == peer_dev_id && payload_str.len() <= 512 * 1024 {
                                                                                     handoffs.accept(&root, &oshare_router.peer_device_id, &peers,

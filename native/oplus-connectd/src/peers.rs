@@ -72,6 +72,7 @@ impl Peers {
             self.write("oplus-connectd-notifs.json", &json!([]));
             self.write("oplus-connectd-new-files.json", &json!([]));
             self.write(crate::handoff::SNAPSHOT, &json!([]));
+            self.write(crate::screen_request::SNAPSHOT, &json!({}));
             self.write(
                 "oplus-connectd-screen.json",
                 &json!({"cast_active":false,"expand_active":false}),
@@ -126,7 +127,7 @@ impl Peers {
             .push(json!({"device_id":id, "peer":peer.to_string(),
             "transport":if usb {"usb"} else {"lan"}, "file_ready":false, "management_ready":false,
             "key_mouse_api":1,"kms_drop_api":1,"expand_api":2,"notification_api":2,"handoff_api":1,"cast_drop_api":1,
-            "device_type":mobile.kind,"device_name":mobile.name}));
+            "screen_request_api":1,"device_type":mobile.kind,"device_name":mobile.name}));
         self.publish(&mut state, first);
         Some(Connection {
             peers: self.clone(),
