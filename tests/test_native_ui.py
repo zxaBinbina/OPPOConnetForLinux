@@ -1951,6 +1951,48 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.ctrl._clear_files()
             self.assertFalse(self.ctrl.search.answer)
 
+        def test_file_dynamic_sources_counts_and_detail_follow_phone(self):
+            self.device()
+            c = self.ctrl
+            c._active_device, c._selection = "112233445566", 88
+            state = dict(connected=True, multi_device=True, device_id=c._active_device,
+                         selection=88, management_ready=True)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            c.update(c.connectionChanged, multiDevice=True, managementReady=True, fileReady=False)
+            self.click("card-files")
+            meta = c.fileMetadata
+            with patch.object(c, "write_file_request", return_value=True) as write:
+                meta.tick()
+                req = write.call_args.args[0]
+                self.assertEqual(req["api"], "file.root")
+                meta.handle(req["sessionId"], req | {"result": {"data": [
+                    dict(id=2049), dict(id=1, count=0), dict(id=2, count=2332), dict(id=1001, count=1),
+                    dict(id=512, pkgName="org.example.unknown", name="随身文件测试应用", count=99),
+                    dict(id=512, pkgName="com.tencent.mm", name="微信", count=7)]}})
+                QTest.qWait(100)
+                self.assertEqual(self.item("categoryCount-1").property("text"), "0")
+                self.assertEqual(self.item("categoryCount-2").property("text"), "999+")
+                self.click("category--2")
+                self.assertEqual(self.item("category-10000").property("text"), "随身文件测试应用")
+                self.click("category-10000")
+                c.update(c.filesChanged, files=[dict(name="目录", path="/storage/emulated/0/目录", is_dir=True,
+                         typeLabel="文件夹", modified="", bucket="", sizeLabel="")])
+                QTest.qWait(80)
+                self.click("entry-0", button=Qt.RightButton)
+                self.click("menu-details", wait=200)
+                req = write.call_args.args[0]
+                self.assertEqual(req["api"], "file.info.search")
+                meta.handle(req["sessionId"], req | {"result": {"result": json.dumps([
+                    dict(filePath=c.files[0]["path"], fileType="files", fileSize=4096,
+                         folderItem=27, lastModifyDate="2026/10/25 18:40:00")])}})
+                QTest.qWait(100)
+                self.assertIn("包含 27 项", self.item("phoneFileFacts").property("text"))
+                self.assertIn("已核对", self.item("phoneFileStatus").property("text"))
+                self.screenshot("phone-detail")
+                self.escape()
+                self.assertFalse(meta.detail)
+                self.screenshot("phone-categories")
+
         def test_file_categories_selection_menus_and_search(self):
             self.win.resize(880, 620)
             self.device()

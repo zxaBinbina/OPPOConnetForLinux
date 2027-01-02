@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import shlex
 import shutil
 import socket
@@ -283,17 +284,28 @@ def send_control(paths: NativePaths, command: str) -> None:
         connection.sendall(data)
 
 
-FILE_CATEGORIES = {2048, 1, 4, 2, 3, 32, 16, 512, 513, 64, 1004, 1005, 256, 1001, 2050}
-FILE_SOURCES = {512: "com.tencent.mm", 513: "com.tencent.mobileqq"}
+FILE_SOURCES = {
+    512: "com.tencent.mm", 513: "com.tencent.mobileqq", 514: "com.whatsapp",
+    515: "com.facebook.orca", 516: "com.bbm", 517: "jp.naver.line.android",
+    518: "com.zing.zalo", 519: "org.telegram.messenger", 520: "org.telegram.plus",
+    521: "com.imo.android.imoim",
+}
+FILE_CATEGORIES = {2048, 1, 4, 2, 3, 32, 16, 64, 1004, 1005, 256, 1001, 2050, *FILE_SOURCES}
+SOURCE_PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
 FILE_PAGE_SIZE = 200
 
 
 def file_list_request(device_id: str, path: str, page: int = 1, page_size: int = FILE_PAGE_SIZE,
-                      *, category: int = 0, bucket: str = "", sort_order: int = 0) -> dict:
+                      *, category: int = 0, bucket: str = "", sort_order: int = 0, source_package: str = "") -> dict:
     validate_line(path)
     if not path.startswith("/") or ".." in PurePosixPath(path).parts or page < 1 or page_size < 1:
         raise ValueError("手机目录和页码无效。")
-    if (category and category not in FILE_CATEGORIES) or (bucket and category != 1):
+    if source_package:
+        if (type(category) is not int or not 10000 <= category < 2**31 or bucket
+                or not isinstance(source_package, str) or len(source_package) > 255
+                or not SOURCE_PACKAGE.fullmatch(source_package)):
+            raise ValueError("手机文件来源无效。")
+    elif (category and category not in FILE_CATEGORIES) or (bucket and category != 1):
         raise ValueError("手机文件分类无效。")
     api = "file.path.list"
     body = {"deviceId": device_id, "pageNo": page, "pageSize": page_size,
@@ -305,8 +317,8 @@ def file_list_request(device_id: str, path: str, page: int = 1, page_size: int =
         if bucket:
             api = "album.set"
             body["bucketKey"] = bucket
-        elif category in FILE_SOURCES:
-            body.update(categoryId=512, categoryName=FILE_SOURCES[category])
+        elif category in FILE_SOURCES or source_package:
+            body.update(categoryId=512, categoryName=source_package or FILE_SOURCES[category])
         else:
             # The desktop's recent-files tab (2048) asks for category 2049.
             body["categoryId"] = 2049 if category == 2048 else category

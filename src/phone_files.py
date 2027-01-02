@@ -17,7 +17,7 @@ OPERATIONS = {
 SEARCH_SOURCES = {"fuse.file.search": "file", "fuse.album.search": "gallery"}
 
 
-def _request(device, api, body):
+def management_request(device, api, body):
     if not device:
         raise ValueError("当前设备已断开，请重新连接")
     return {"api": api, "deviceId": device, "body": dict(body, deviceId=device),
@@ -91,7 +91,7 @@ def file_operation_request(device, action, items, directory=PHONE_ROOT, value=""
         body.update(targetFileInfo={"data": str(target)}, conflictPolicy=3 if action == "copy" else 1)
     elif action in ("delete", "purge"):
         body["option"] = 2 if action == "delete" else 3
-    return _request(device, "file.operate", body)
+    return management_request(device, "file.operate", body)
 
 
 def require_success(message):
@@ -122,7 +122,7 @@ def search_requests(device, term):
     term = validate_line(term.strip())
     if len(term) > 200:
         raise ValueError("搜索内容过长")
-    return [_request(device, api, {"pageNo": 0, "pageSize": 0, "needThumbnail": False,
+    return [management_request(device, api, {"pageNo": 0, "pageSize": 0, "needThumbnail": False,
                                    "albumType": "all/dimensions", "searchWord": term})
             for api in SEARCH_SOURCES]
 
@@ -230,6 +230,7 @@ class FileWorkspace:
                 ui.toast.emit(str(error))
             else:
                 ui.toast.emit(OPERATIONS[action][1] + "成功")
+                ui.fileMetadata.refresh()
                 if action in ("move", "delete", "rename"):
                     self.buffer = None
                     ui.update(ui.fileActionsChanged, clipboardLabel="")

@@ -106,7 +106,8 @@ class InlineThumbnails:
             _, _, path, category, bucket, order = self.source
             try:
                 request = file_list_request(ui.active_file_device(management=True), path, page, PREVIEW_COUNT,
-                                            category=category, bucket=bucket, sort_order=order)
+                                            category=category, bucket=bucket, sort_order=order,
+                                            source_package=ui.fileMetadata.source(category) if category >= 10000 else "")
             except ValueError:
                 self.reset()
                 return

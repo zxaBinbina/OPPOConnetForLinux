@@ -51,15 +51,10 @@ Item {
     readonly property string offline: !backend.connected ? "请先连接手机" : !backend.managementReady ? "请在手机上允许文件访问" : ""
     readonly property string transferReason: offline || (!backend.fileReady ? "手机文件传输服务尚未就绪" : "")
     readonly property string uploadReason: offline || (!backend.uploadReady ? "手机文件发送服务尚未就绪" : "")
-    readonly property var categories: [
-        [2048, "最近文件", "2048"], [0, "全部文件", "sn"],
-        [-1, "类型", "type"], [1, "图片", "1"], [4, "视频", "4"], [2, "音频", "2"],
-        [3, "文档", "3"], [32, "压缩包", "32"], [16, "安装包", "16"],
-        [-2, "来源", "source"], [512, "微信", "512"], [513, "QQ", "qq"], [64, "下载", "64"],
-        [1004, "OPPO 互传", "1004"], [1005, "跨屏互联", "1005"],
-        [2050, "随身工作台", "2050"], [256, "蓝牙", "256"],
-        [1001, "最近删除", "delete"]
-    ]
+    readonly property var metadata: backend.fileMetadata
+    readonly property var categories: metadata.menu
+    Component.onCompleted: metadata.setActive(!extendedSearch)
+    onExtendedSearchChanged: if (metadata) metadata.setActive(!extendedSearch)
     readonly property var results: {
         if (searching && scope === "phone")
             return backend.search.phoneIndices(backend.fileRevision, backend.searchWord ? "" : query.text,
@@ -70,8 +65,8 @@ Item {
         return reverse ? indices.reverse() : indices
     }
     readonly property string categoryTitle: {
-        let current = categories.find(c => c[0] === backend.fileCategory)
-        return current ? current[1] : "全部文件"
+        let current = categories.find(c => c.key === backend.fileCategory)
+        return current ? current.label : backend.fileCategory ? "来源已变化" : "全部文件"
     }
     readonly property var breadcrumbs: {
         if (backend.albumName) return [{name: "图片"}, {name: backend.albumName}]
@@ -165,9 +160,12 @@ Item {
         clearSearch()
         backend.endSearch()
     }
-    Component.onDestruction: if (searching && backend) {
-        clearSearch()
-        backend.endSearch()
+    Component.onDestruction: if (backend) {
+        backend.fileMetadata.setActive(false)
+        if (searching) {
+            clearSearch()
+            backend.endSearch()
+        }
     }
     function editPath() {
         clearSelection()
@@ -256,32 +254,44 @@ Item {
                     delegate: OButton {
                         id: category
                         required property var modelData
-                        required property int index
-                        readonly property int key: modelData[0]
+                        readonly property int key: modelData.key
                         readonly property bool group: key < 0
+                        readonly property bool source: modelData.group === -2
+                        readonly property bool counted: modelData.count >= 0
                         objectName: "category-" + key
-                        visible: index < 3 || key === -2 || key === 1001 || (index < 9 ? pane.typesOpen : pane.sourcesOpen)
+                        visible: !modelData.group || (source ? pane.sourcesOpen : pane.typesOpen)
                         implicitHeight: 34
                         width: side.width - 18
-                        text: modelData[1]; quiet: true
+                        text: modelData.label; quiet: true
+                        hint: (modelData.package ? text + " · " + modelData.package : "")
+                            + (counted ? (modelData.package ? " · " : "") + modelData.count + " 项" : "")
                         active: key === backend.fileCategory
                         reason: group ? "" : pane.offline
                         contentItem: Row {
                             opacity: category.enabled ? 1 : 0.38
-                            leftPadding: category.group || category.index < 2 || category.key === 1001 ? 9 : 17
-                            spacing: 8
+                            leftPadding: category.modelData.group ? 14 : 8
+                            spacing: 6
                             LineIcon {
                                 readonly property bool bitmap: category.key === 513 || category.key === 1005
-                                color: Theme.dark && (!pane.sourcesOpen || category.index < 10 || category.key === 1001)
+                                color: Theme.dark && (!category.source || category.modelData.icon === "source")
                                        ? Theme.ink : "transparent"
-                                source: officialAssets + "label_" + category.modelData[2] + (bitmap ? ".png" : ".svg")
+                                source: officialAssets + "label_" + category.modelData.icon + (bitmap ? ".png" : ".svg")
                                 width: 16; height: 16; sourceSize: Qt.size(32,32)
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                             OText {
                                 anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width - parent.leftPadding - 28 - (category.counted ? countLabel.width + 6 : 0)
                                 font.pixelSize: 13; font.weight: category.active ? Font.Medium : Font.Normal
                                 text: category.text
+                            }
+                            OText {
+                                id: countLabel
+                                objectName: "categoryCount-" + category.key
+                                visible: category.counted
+                                anchors.verticalCenter: parent.verticalCenter
+                                color: Theme.muted; font.pixelSize: 11
+                                text: category.modelData.count > 999 ? "999+" : String(category.modelData.count)
                             }
                         }
                         LineIcon {
@@ -725,17 +735,50 @@ Item {
             if (key === "edit") pane.editSelection()
             if (key === "copy") backend.openCopy(pane.selected[0])
             if (key === "copyLocal") pane.exportCopies("copy")
-            if (key === "details") details.open()
+            if (key === "details" && pane.entry && pane.metadata.inspect(pane.selected[0], backend.fileRevision)) details.open()
             if (["duplicate","cut","move","rename","delete","restore","purge"].includes(key)) pane.operate(key)
         }
     }
     OPanel {
         id: details
+        readonly property var info: pane.metadata.detail
+        onInfoChanged: if (visible && !info.name) close()
+        onClosed: pane.metadata.closeDetails()
         title: "详细信息"
-        width: 430; height: 262
-        OText {
-            x: 24; width: parent.width - 48; wrapMode: Text.WrapAnywhere; lineHeight: 1.35
-            text: pane.entry ? [pane.entry.name, pane.entry.typeLabel, pane.entry.sizeLabel, pane.entry.modified, pane.entry.path].join("\n") : ""
+        width: Math.min(parent.width - 32, 492); height: Math.min(parent.height - 32, 260 + Math.min(110, pathText.contentHeight))
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 26; anchors.rightMargin: 26; anchors.bottomMargin: 20
+            spacing: 12
+            OText {
+                Layout.fillWidth: true
+                text: details.info.name || ""
+                font.pixelSize: 16; font.weight: Font.DemiBold
+                wrapMode: Text.WrapAnywhere; maximumLineCount: 2
+            }
+            OText {
+                Layout.fillWidth: true
+                objectName: "phoneFileFacts"
+                text: [details.info.kind, details.info.size, details.info.children >= 0
+                    ? "包含 " + details.info.children + " 项" : "", details.info.modified].filter(Boolean).join("  ·  ")
+                wrapMode: Text.Wrap; color: Theme.muted
+            }
+            ScrollView {
+                Layout.fillWidth: true; Layout.fillHeight: true
+                clip: true; contentWidth: availableWidth
+                TextArea {
+                    id: pathText
+                    readOnly: true; selectByMouse: true; wrapMode: TextEdit.WrapAnywhere
+                    textFormat: TextEdit.PlainText; color: Theme.ink; padding: 10
+                    text: details.info.path || "此项目不提供文件路径"
+                    background: Rectangle { radius: 8; color: Theme.panel }
+                }
+            }
+            OText {
+                objectName: "phoneFileStatus"
+                text: details.info.status || ""
+                color: Theme.muted; font.pixelSize: 12
+            }
         }
     }
     TransferPanel {

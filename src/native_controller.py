@@ -16,7 +16,6 @@ from native_backend import (
     verified_version,
     LanInterface,
     PHONE_ROOT,
-    FILE_CATEGORIES,
     PHONE_INBOX,
     detect_interfaces,
     edit_upload_command,
@@ -55,6 +54,7 @@ from desktop_share import DesktopShare
 import desktop_integration
 import phone_notifications
 from phone_handoff import PhoneHandoff
+from phone_metadata import FileMetadata
 from screen_request import ScreenRequest
 from desktop_files import DesktopFiles
 
@@ -101,6 +101,7 @@ class NativeController(QObject):
     keyMouse = Property(QObject, lambda self: self._key_mouse, constant=True)
     share = Property(QObject, lambda self: self._share, constant=True)
     screenRequest = Property(QObject, lambda self: self._screen_request, constant=True)
+    fileMetadata = Property(QObject, lambda self: self._file_metadata, constant=True)
     remotePaste = Property(QObject, lambda self: self._remote_paste, constant=True)
     phoneVideo = Property(QObject, lambda self: self._phone_video, constant=True)
     multiDevice = value_property("multiDevice", bool, connectionChanged)
@@ -274,6 +275,7 @@ class NativeController(QObject):
         self._selection = None
         self._upload_target = None
         self.workspace = FileWorkspace(self)
+        self._file_metadata = FileMetadata(self)
         self._incoming_files = IncomingFiles(self)
         self._handoff = PhoneHandoff(self)
         self._desktop_files = DesktopFiles(self)
@@ -329,6 +331,7 @@ class NativeController(QObject):
     def update(self, signal, **values):
         if any(self.data.get(key) != value for key, value in values.items()):
             if "files" in values:
+                self._file_metadata.closeDetails()
                 self.data["fileRevision"] += 1
             if "recentFiles" in values:
                 self.data["recentRevision"] += 1
@@ -472,6 +475,7 @@ class NativeController(QObject):
         self.requests.clear()
         self.thumbnails.clear()
         self.workspace.reset()
+        self._file_metadata.reset()
         self.data["fileRevision"] += 1
         self._recent_timeout.stop()
         self._recent_session = None
@@ -588,6 +592,7 @@ class NativeController(QObject):
         self._incoming_files.sync()
         self._handoff.sync(state)
         self.workspace.check_timeout(time.monotonic())
+        self._file_metadata.tick()
         if self.data["loading"] and time.monotonic() > self.request_deadline:
             self.requests.clear()
             self.update(self.filesChanged, loading=False, fileHint="读取超时，请确认手机已允许文件访问后重试")
@@ -675,7 +680,8 @@ class NativeController(QObject):
             return False
         try:
             request = file_list_request(self._listing_device(), self.data["remotePath"], page,
-                                        category=self.fileCategory, bucket=self._album_key, sort_order=self.fileSort)
+                                        category=self.fileCategory, bucket=self._album_key, sort_order=self.fileSort,
+                                        source_package=self._file_metadata.source(self.fileCategory))
         except ValueError as error:
             self.toast.emit(str(error))
             return False
@@ -733,7 +739,8 @@ class NativeController(QObject):
             session = message.get("sessionId")
             if not isinstance(session, str):
                 continue
-            if self.thumbnails.handle(session, message) or self.workspace.handle(session, message):
+            if (self.thumbnails.handle(session, message) or self.workspace.handle(session, message)
+                    or self._file_metadata.handle(session, message)):
                 continue
             if session == self._recent_session:
                 if message.get("api", "file.category.query") != "file.category.query":
@@ -784,6 +791,7 @@ class NativeController(QObject):
 
     @Slot()
     def refreshFiles(self):
+        self._file_metadata.refresh()
         if self.searchWord:
             self.searchPhone(self.searchWord)
         else:
@@ -801,7 +809,7 @@ class NativeController(QObject):
 
     @Slot(int)
     def selectCategory(self, category):
-        if category == 0 or category in FILE_CATEGORIES:
+        if category == 0 or any(row["key"] == category and category > 0 for row in self._file_metadata.menu):
             self._browse(category)
 
     @Slot(int)
@@ -1063,6 +1071,8 @@ class NativeController(QObject):
             self._support.record("failed")
         if job["device"] != self._active_device:
             return
+        if state == "done" and action in ("导入", "回写", "投放应用"):
+            self._file_metadata.refresh()
         if action == "投放应用":
             if state == "done":
                 self.toast.emit("手机已确认接收文件，投放结果请在手机端查看")

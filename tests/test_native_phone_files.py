@@ -130,6 +130,125 @@ class WorkspaceLoopback(unittest.TestCase):
         self.peer.sendall((wire + "\n").encode())
         self.assertTrue(self.c.oshare.waitForReadyRead(500))
 
+    def metadata(self):
+        state = dict(device_id=DEVICE, connected=True, selection=8, multi_device=True,
+                     management_ready=True, file_ready=False)
+        self.state.write_text(json.dumps(state))
+        self.c._selection = 8
+        self.c.data.update(multiDevice=True, fileReady=False, managementReady=True)
+        meta = self.c.fileMetadata
+        meta.setActive(True)
+        meta.tick()
+        req = self.read()
+        self.assertEqual((req["api"], req["body"]), ("file.root", {"deviceId": DEVICE}))
+        return meta, req, state
+
+    def test_menu_uses_only_this_sessions_categories_and_advertised_packages(self):
+        c = self.c
+        meta, req, state = self.metadata()
+        raw = [{"id": 2049, "count": -1}, {"id": 2048}, {"id": 1, "count": 0}, {"id": 1001, "count": 12},
+               {"id": 512, "pkgName": "com.example.docs", "name": "文档", "count": 8},
+               {"id": 512, "pkgName": "com.whatsapp", "name": "消息", "count": 1003},
+               {"id": 512, "pkgName": "com.example.chat", "name": "消息", "count": 2},
+               {"id": 512, "pkgName": "com.example.chat", "name": "重复", "count": 4},
+               {"id": 512, "pkgName": "bad/../path", "name": "无效", "count": 9},
+               {"id": 512, "pkgName": "com.other.example", "name": "bad\nname", "count": False}]
+        self.send(req, {"data": raw}, deviceId="other")
+        self.assertNotIn(514, [row["key"] for row in meta.menu])
+        self.send(req, {"data": raw, "code": 200}, deviceId=DEVICE, statusCode=0)
+        menu = {row["key"]: row for row in meta.menu}
+        self.assertEqual(set(menu), {0, 2048, -1, -2, 1, 1001, 514, 10000, 10001, 10002})
+        self.assertEqual((menu[1]["count"], menu[1001]["count"], menu[10001]["count"]), (0, 12, 2))
+        self.assertEqual((menu[10002]["label"], menu[10002]["count"]), ("com.other.example", -1))
+        c.selectCategory(512)
+        self.assertEqual(c.fileCategory, 0)
+        for key, package in [(514, "com.whatsapp"), (10001, "com.example.chat"), (10000, "com.example.docs")]:
+            c.selectCategory(key)
+            listing = self.read()
+            b = listing["body"]
+            self.assertEqual((b["pageName"], b["categoryId"], b["categoryName"]), (key, 512, package))
+            self.send(listing, {"data": []}, deviceId=DEVICE)
+        meta.refresh()
+        meta.tick()
+        refresh = self.read()
+        self.send(refresh, {"data": list(reversed(raw))}, deviceId=DEVICE)
+        self.assertEqual(meta.source(10000), "com.example.docs")
+        meta.reset()
+        with self.assertRaises(ValueError):
+            meta.source(10000)
+        self.assertNotIn(10000, [row["key"] for row in meta.menu])
+
+    def test_root_request_is_independent_and_malformed_or_changed_root_keeps_fallback(self):
+        c = self.c
+        meta, req, state = self.metadata()
+        before = meta.menu
+        c.request_files()
+        listing = self.read()
+        self.send(req, {"data": [{"id": 1}, {"id": 512, "pkgName": "com.invalid.a"}]}, deviceId=DEVICE)
+        self.assertEqual(before, meta.menu)
+        self.assertTrue(c.loading)
+        self.send(listing, {"data": []}, deviceId=DEVICE)
+        meta.refresh()
+        meta.tick()
+        req = self.read()
+        self.state.write_text(json.dumps(state | dict(selection=9)))
+        self.send(req, {"data": [{"id": 2049}, {"id": 1}]}, deviceId=DEVICE)
+        self.assertEqual(meta.menu, before)
+        for value in ("../", "com.a\ninvalid", "单词", "test", "org." + "a" * 256):
+            with self.assertRaises(ValueError):
+                file_list_request(DEVICE, PHONE_ROOT, category=10000, source_package=value)
+
+    def test_detail_uses_exact_path_and_fresh_directory_count_without_mutating_rows(self):
+        c = self.c
+        meta, root, _ = self.metadata()
+        self.send(root, dict(data=[]), deviceId=DEVICE)
+        folder = dict(name="目录", path=PHONE_ROOT + "/目录", is_dir=True, typeLabel="文件夹")
+        c.update(c.filesChanged, files=[FILE, folder])
+        revision = c.fileRevision
+        self.assertFalse(meta.inspect(0, revision-1))
+        self.assertTrue(meta.inspect(0, revision))
+        old = self.read()
+        self.assertEqual(old["api"], "file.info.search")
+        self.assertEqual(old["body"]["list"], [FILE["path"]])
+        self.assertTrue(meta.inspect(1, revision))
+        req = self.read()
+        response = {"filePath": folder["path"], "fileName": folder["name"], "fileType": "files",
+                    "folderItem": 0, "lastModifyDate": "2026/11/01 20:34:02", "fileSize": 4096}
+        result = {"result": json.dumps([response])}
+        self.send(old, result, deviceId=DEVICE)
+        self.assertEqual(meta.detail["children"], -1)
+        self.send(req, result, deviceId=DEVICE, statusCode=200)
+        self.assertEqual((meta.detail["children"], meta.detail["modified"]), (0, response["lastModifyDate"]))
+        self.assertEqual(c.files, [FILE, folder])
+        self.assertEqual(c.fileRevision, revision)
+        self.assertTrue(meta.inspect(0, revision))
+        self.send(self.read(), result, deviceId=DEVICE)
+        self.assertIn("列表", meta.detail["status"])
+        self.assertEqual(meta.detail["path"], FILE["path"])
+        c.update(c.filesChanged, files=[])
+        self.assertFalse(meta.detail)
+
+    def test_detail_never_fetches_album_private_or_recycled_paths_and_handles_timeout(self):
+        meta, req, _ = self.metadata()
+        c = self.c
+        self.send(req, dict(data=[]), deviceId=DEVICE)
+        for category, extra in [(1001, {}), (1, {"bucket": "Album"}),
+                                (0, {"path": PHONE_ROOT + "/Android/data/pkg/x"})]:
+            c.update(c.filesChanged, fileCategory=category, files=[FILE | extra])
+            self.assertTrue(meta.inspect(0, c.fileRevision))
+            self.assertEqual(meta.detail["status"], "列表信息")
+            if category:
+                self.assertFalse(meta.detail["path"])
+        c.update(c.filesChanged, fileCategory=0, files=[FILE])
+        self.assertTrue(meta.inspect(0, c.fileRevision))
+        info = self.read()
+        self.assertEqual(info["body"]["list"], [FILE["path"]])
+        with patch("phone_metadata.time.monotonic", return_value=time.monotonic() + 14):
+            meta.tick()
+        self.assertIn("列表", meta.detail["status"])
+        self.send(info, dict(result="[]"), deviceId=DEVICE)
+        self.assertIn("列表", meta.detail["status"])
+
     def test_tray_recent_request_without_full_transfer_is_independent_and_scoped(self):
         c = self.c
         c.data.update(fileReady=False, managementReady=True, multiDevice=True)
