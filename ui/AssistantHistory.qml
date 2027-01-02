@@ -7,7 +7,7 @@ OPanel {
     id: panel
     readonly property var agent: backend.assistant
     title: "历史会话"
-    width: Math.min(500, parent.width - 24); height: Math.min(parent.height - 24, 536)
+    width: Math.min(574, parent.width - 24); height: Math.min(parent.height - 24, 536)
     onAboutToShow: { search.clear(); panel.agent.filter("") }
     Connections { target: panel.agent; function onClosed() { change.close(); panel.close() } }
     ColumnLayout {
@@ -50,6 +50,11 @@ OPanel {
                             }
                         }
                         onClicked: { panel.agent.open(modelData.id); panel.close() }
+                    }
+                    OButton {
+                        objectName: "assistantPin-" + index
+                        text: modelData.pinned ? "取消置顶" : "置顶"; quiet: true; active: modelData.pinned
+                        onClicked: panel.agent.pin(modelData.id)
                     }
                     OButton { objectName: "assistantRename-" + index; text: "改名"; quiet: true; onClicked: change.show(modelData, false) }
                     OButton { objectName: "assistantDelete-" + index; text: "删除"; textColor: Theme.danger; quiet: true; onClicked: change.show(modelData, true) }

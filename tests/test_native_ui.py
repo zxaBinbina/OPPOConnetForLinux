@@ -230,6 +230,8 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("assistantNew")
             self.assertFalse(c.current)
             self.click("assistantHistory", wait=200)
+            self.click("assistantPin-0")
+            self.assertTrue(c.history[0]["pinned"])
             self.screenshot("assistant-history")
             self.click("assistantRename-0", wait=180)
             self.item("assistantHistoryTitle").setProperty("text", "我的文档")
@@ -242,6 +244,27 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("assistantDelete-0", wait=180)
             self.click("assistantApplyHistory")
             self.assertFalse(c.history or c.current)
+
+        def test_personal_queue_controls_and_explicit_stop(self):
+            self.win.resize(880, 620)
+            c = self.ctrl.assistant
+            submit = self.enterContext(patch.object(c.transport, "submit"))
+            self.enter_personal_model()
+            for draft in ["看看第一段", "请整理成表格", "这条不发送", "输出标题"]:
+                self.item("assistantInput").setProperty("text", draft)
+                self.click("assistantSubmit")
+            self.assertEqual(self.item("assistantQueue").property("count"), 3)
+            self.click("assistantUnqueue-1")
+            self.assertEqual([row["text"] for row in c.queue], ["请整理成表格", "输出标题"])
+            self.screenshot("assistant-queue")
+            c.transport.chunk.emit(c.turn, "模拟答复")
+            c.transport.completed.emit(c.turn, 10, [])
+            QTest.qWait(80)
+            self.assertEqual(submit.call_count, 2)
+            self.assertEqual(c.messages[2]["text"], "请整理成表格")
+            self.click("assistantStop")
+            self.assertFalse(c.busy or c.queue)
+            self.assertEqual(self.item("assistantSubmit").property("text"), "发送")
 
         def test_personal_tool_confirmation_and_navigation_during_reply(self):
             c = self.ctrl.assistant

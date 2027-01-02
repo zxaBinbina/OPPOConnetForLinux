@@ -10,15 +10,16 @@ ColumnLayout {
     readonly property bool personal: agent.lane === "personal"
     readonly property bool checkRequired: !personal && !agent.allowed
     readonly property string pending: agent.busy ? "请先等待当前请求结束或点击停止" : ""
+    readonly property string composerBusy: agent.preparing ? "正在准备附件…" : agent.canQueue ? "" : pending
     readonly property string endpoint: personal ? agent.model.base || "" : "OPPO 小布 Next"
     signal back()
     signal settings()
     spacing: 9
 
     function submit() {
-        if (!submitButton.enabled || agent.busy || draft.inputMethodComposing) return
+        if (!submitButton.visible || !submitButton.enabled || draft.inputMethodComposing) return
         transcript.follow = true
-        if (agent.send(draft.text)) draft.clear()
+        if (agent.canQueue ? agent.enqueue(draft.text) : agent.send(draft.text)) draft.clear()
     }
     Component.onCompleted: {
         if (agent.stage === "action") approval.show()
@@ -119,13 +120,39 @@ ColumnLayout {
                 Layout.fillWidth: true; visible: !!status.text || review.visible
                 OText {
                     id: status; objectName: "assistantStatus"; color: Theme.muted
-                    Layout.fillWidth: true; text: page.agent.status || page.agent.reason ||
+                    Layout.fillWidth: true; text: page.agent.preparing ? "正在准备附件…" : page.agent.status || page.agent.reason ||
                         (!page.agent.persistent ? "账号信息不完整，本次模型设置和对话仅在内存中保留" : "")
                     wrapMode: Text.Wrap; font.pixelSize: 13; maximumLineCount: 2
                 }
                 OButton {
                     id: review; objectName: "assistantReview"; visible: page.agent.stage === "action"
                     text: "查看请求"; onClicked: approval.show()
+                }
+            }
+
+            ListView {
+                id: queued
+                objectName: "assistantQueue"
+                visible: count > 0
+                Layout.fillWidth: true; Layout.preferredHeight: Math.min(2, count) * 34
+                model: page.agent.queue; clip: true
+                ScrollBar.vertical: ScrollBar {}
+                delegate: RowLayout {
+                    id: waiting
+                    required property int index
+                    required property var modelData
+                    width: queued.width - 12; height: 34
+                    OText { text: "待发送 " + (waiting.index + 1); color: Theme.muted; font.pixelSize: 12 }
+                    OText {
+                        Layout.fillWidth: true; font.pixelSize: 13
+                        text: [waiting.modelData.text, ...waiting.modelData.files].filter(Boolean).join("  ·  ")
+                    }
+                    OButton {
+                        objectName: "assistantUnqueue-" + waiting.index
+                        hint: "从队列移除"; quiet: true; implicitHeight: 28
+                        artwork: Theme.icon("close-line"); iconSize: 14
+                        onClicked: page.agent.unqueue(waiting.modelData.key)
+                    }
                 }
             }
 
@@ -164,7 +191,7 @@ ColumnLayout {
                                 OButton {
                                     objectName: "assistantDetach-" + chip.index; implicitHeight: 28
                                     artwork: Theme.icon("close-line"); quiet: true; iconSize: 13
-                                    hint: "移除附件"; reason: page.pending
+                                    hint: "移除附件"; reason: page.composerBusy
                                     onClicked: page.agent.detach(chip.index)
                                 }
                             }
@@ -175,7 +202,8 @@ ColumnLayout {
                         TextArea {
                             id: draft; objectName: "assistantInput"
                             color: Theme.ink; background: null; font.pixelSize: 15; font.family: appFont
-                            placeholderTextColor: Theme.muted; placeholderText: "输入问题，或拖入文件 · Ctrl+Enter 发送"
+                            placeholderTextColor: Theme.muted
+                            placeholderText: page.agent.canQueue ? "Ctrl+Enter 加入队列，当前回复完成后发送" : "输入问题，或拖入文件 · Ctrl+Enter 发送"
                             textFormat: TextEdit.PlainText; wrapMode: TextEdit.Wrap
                             selectByMouse: true; inputMethodHints: Qt.ImhNoPredictiveText
                             Keys.onPressed: event => {
@@ -192,7 +220,7 @@ ColumnLayout {
                         OButton {
                             objectName: "assistantAttach"; text: "附件"; quiet: true
                             hint: "支持图片、文本、PDF 和 Office 文档，最多 6 个，单个不超过 8 MB"
-                            reason: page.pending || (attachments.count >= 6 ? "最多添加 6 个文件" : "")
+                            reason: page.composerBusy || (attachments.count >= 6 ? "最多添加 6 个文件" : "")
                             onClicked: files.open()
                         }
                         OSwitch {
@@ -204,14 +232,15 @@ ColumnLayout {
                         Item { Layout.fillWidth: true }
                         OText { visible: draft.length > 14000; text: draft.length + "/16000"; color: draft.length > 16000 ? Theme.danger : Theme.muted }
                         OButton {
-                            id: submitButton; objectName: "assistantSubmit"; visible: !page.agent.busy
-                            text: "发送"; primary: true; implicitWidth: 84
-                            reason: page.agent.reason || (draft.length > 16000 ? "最多 16000 字"
+                            id: submitButton; objectName: "assistantSubmit"; visible: !page.agent.busy || page.agent.canQueue
+                            text: page.agent.canQueue ? "加入队列" : "发送"; primary: true; implicitWidth: 92
+                            reason: page.composerBusy || (page.agent.canQueue ? "" : page.agent.reason) || (draft.length > 16000 ? "最多 16000 字"
                                 : !draft.text.trim() && !attachments.count ? "请输入问题或选择文件" : "")
                             onClicked: page.submit()
                         }
                         OButton {
                             objectName: "assistantStop"; text: "停止"; textColor: Theme.danger
+                            hint: queued.count ? "停止当前请求并取消所有排队消息" : "停止当前请求"
                             visible: page.agent.busy; onClicked: page.agent.stop()
                         }
                     }
@@ -220,7 +249,7 @@ ColumnLayout {
         }
 
         DropArea {
-            anchors.fill: parent; enabled: !page.agent.busy
+            anchors.fill: parent; enabled: !page.composerBusy
             onEntered: drag => {
                 drag.accepted = drag.hasUrls && Boolean(drag.supportedActions & Qt.CopyAction)
                 if (drag.accepted) drag.accept(Qt.CopyAction)

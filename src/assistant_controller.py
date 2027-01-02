@@ -1,5 +1,6 @@
 """Explicit user-controlled Xiaobu Next and personal model conversations in Qt."""
 from __future__ import annotations
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import threading
@@ -13,6 +14,20 @@ from assistant_files import attachment, content, export_file, identity, validate
 from assistant_models import (LOCAL, NEXT, TOKEN, ModelError, Transport, completion,
                               official_client, precheck)
 from device_search import local_search
+
+
+@dataclass(frozen=True)
+class QueuedTurn:
+    scope: tuple
+    prompt: str = field(repr=False)
+    files: tuple = field(repr=False)
+    key: str = field(default_factory=new_id)
+
+    def summary(self):
+        return dict(key=self.key, text=clean(self.prompt, 140), files=[f.name for f in self.files])
+
+    def size(self):
+        return sum(len(f.image) + 4 * len(f.text) for f in self.files) + 4 * len(self.prompt)
 
 
 class Assistant(QObject):
@@ -45,6 +60,8 @@ class Assistant(QObject):
         self._tool_enabled = self._allowed = False
         self._chat, self._search = None, ""
         self._files, self._outputs = [], {}
+        self._pending = []
+        self._draft_job = self._draft_stop = None
         self._cancel = None
         self._decisions, self._messages = [], []
         self._rounds = 0
@@ -53,7 +70,10 @@ class Assistant(QObject):
     lane = Property(str, lambda self: self._lane, notify=changed)
     allowed = Property(bool, lambda self: self._allowed, notify=changed)
     available = Property(bool, lambda self: bool(self._client), notify=changed)
-    busy = Property(bool, lambda self: bool(self._tag), notify=changed)
+    busy = Property(bool, lambda self: bool(self._tag or self._draft_job), notify=changed)
+    preparing = Property(bool, lambda self: bool(self._draft_job), notify=changed)
+    canQueue = Property(bool, lambda self: self._stage == "chat" and bool(self._chat), notify=changed)
+    queue = Property("QVariantList", lambda self: [q.summary() for q in self._pending], notify=changed)
     stage = Property(str, lambda self: self._stage, notify=changed)
     status = Property(str, lambda self: self._status, notify=changed)
     tools = Property(bool, lambda self: self._tool_enabled, notify=changed)
@@ -91,6 +111,9 @@ class Assistant(QObject):
     def reason(self):
         if self.busy:
             return "正在处理当前请求"
+        return self._model_reason()
+
+    def _model_reason(self):
         if self.lane == NEXT and not self._allowed:
             return "请先检查小布 Next 账号资格"
         if not self.model:
@@ -107,6 +130,8 @@ class Assistant(QObject):
         self.changed.emit()
 
     def _reset(self, chat=None):
+        self._cancel_draft()
+        self._pending.clear()
         self._chat = chat
         self._status = ""
         self._files.clear()
@@ -277,8 +302,21 @@ class Assistant(QObject):
             return
         chat = self._archive.chats.get(key)
         if chat and chat.lane == self.lane:
+            previous = chat.title
             chat.title = title
-            self._save(chat)
+            if not self._save(chat):
+                chat.title = previous
+            self.changed.emit()
+
+    @Slot(str)
+    def pin(self, key):
+        if self.busy or not self._archive or not self._current():
+            return
+        chat = self._archive.chats.get(key)
+        if chat and chat.lane == self.lane:
+            chat.pinned = not chat.pinned
+            if not self._save(chat):
+                chat.pinned = not chat.pinned
             self.changed.emit()
 
     @Slot(str)
@@ -300,13 +338,18 @@ class Assistant(QObject):
     def _save(self, chat):
         try:
             self._archive.save(chat)
+            return True
         except (ModelError, OSError, UnicodeError) as exc:
             self._status = str(exc) if isinstance(exc, ModelError) else "对话无法保存，请检查可用空间或目录权限"
             self.ui.toast.emit(self._status)
+            return False
 
     def _work(self, kind, task):
-        self._stage, self._tag, self._cancel = kind, new_id(), threading.Event()
-        tag, stop = self._tag, self._cancel
+        tag, stop = new_id(), threading.Event()
+        if kind == "files":
+            self._draft_job, self._draft_stop = tag, stop
+        else:
+            self._stage, self._tag, self._cancel = kind, tag, stop
 
         def run():
             data, error = None, ""
@@ -323,11 +366,20 @@ class Assistant(QObject):
                     pass
 
         threading.Thread(target=run, name="assistant-files", daemon=True).start()
-        self._notify({"files": "正在准备附件", "archive": "正在读取历史会话", "lookup": "正在查找文件"}[kind])
+        if kind == "files":
+            self.changed.emit()
+        else:
+            self._notify({"archive": "正在读取历史会话", "lookup": "正在查找文件"}[kind])
+
+    def _cancel_draft(self):
+        if self._draft_stop:
+            self._draft_stop.set()
+        self._draft_job = self._draft_stop = None
 
     @Slot("QVariantList")
     def attach(self, urls):
-        if self.busy or not self._archive or not self._current() or not urls:
+        if (self.preparing or self.busy and not self.canQueue or not self._archive or not self._current()
+                or not urls):
             return
         if len(urls) + len(self._files) > MAX_ITEMS:
             self._notify("每次最多选择 6 个附件")
@@ -356,9 +408,9 @@ class Assistant(QObject):
 
     @Slot(int)
     def detach(self, index):
-        if not self.busy and 0 <= index < len(self._files):
+        if (not self.busy or self.canQueue) and not self.preparing and 0 <= index < len(self._files):
             del self._files[index]
-            self._notify("")
+            self.changed.emit()
 
     @Slot(int, result="QVariantMap")
     def preview(self, index):
@@ -370,6 +422,19 @@ class Assistant(QObject):
         return dict(name=item.name, text=item.text, image=image)
 
     def _finish_work(self, tag, data, error):
+        if tag == self._draft_job and self._current():
+            self._draft_job = self._draft_stop = None
+            if not error:
+                try:
+                    validate(self._files + data)
+                    self._files.extend(data)
+                except ModelError as exc:
+                    error = str(exc)
+            if error:
+                self._notify(error)
+            else:
+                self.changed.emit()
+            return
         if tag != self._tag or not self._current():
             return
         self._cancel = None
@@ -392,14 +457,6 @@ class Assistant(QObject):
                 self._decisions[0] = Decision(pending.call, "names", "将以下文件名提供给模型？", "仅发送名称", data)
                 self._prompt()
             return
-        self._stage = self._tag = ""
-        if not error:
-            try:
-                validate(self._files + data)
-                self._files.extend(data)
-            except ModelError as exc:
-                error = str(exc)
-        self._notify(error)
 
     def _request(self):
         opts = dict(tools=TOOLS if self._tool_enabled else None)
@@ -421,8 +478,51 @@ class Assistant(QObject):
     def send(self, text):
         if self.reason or not self._archive or not self._current():
             return False
+        if self._dispatch(text, self._files):
+            self._files.clear()
+            self.changed.emit()
+            return True
+        return False
+
+    def _queue_scope(self):
+        return self._owner, self.lane, self.current, self.selected, self._tool_enabled
+
+    @Slot(str, result=bool)
+    def enqueue(self, text):
+        if not self.canQueue or self.preparing or not self._current() or self._model_reason():
+            return False
         text = text.strip()
         if len(text) > MAX_PROMPT or not text and not self._files:
+            self.ui.toast.emit("请输入问题，单次最多 16000 字")
+            return False
+        turn = QueuedTurn(self._queue_scope(), text, tuple(self._files))
+        if len(self._pending) >= 8 or sum(q.size() for q in self._pending) + turn.size() > 16 * 1024 * 1024:
+            self.ui.toast.emit("排队内容最多 8 条，合计不超过 16 MB")
+            return False
+        self._pending.append(turn)
+        self._files.clear()
+        self.changed.emit()
+        return True
+
+    @Slot(str)
+    def unqueue(self, key):
+        self._pending = [turn for turn in self._pending if turn.key != key]
+        self.changed.emit()
+
+    def _next_turn(self):
+        if not self._pending or self._tag:
+            return
+        item = self._pending.pop(0)
+        if (self._current() and self._archive and item.scope == self._queue_scope()
+                and not self._model_reason() and self._dispatch(item.prompt, item.files)):
+            return
+        self._pending.clear()
+        self.ui.toast.emit("后续消息未发送，排队已取消")
+        self.changed.emit()
+
+    def _dispatch(self, text, files):
+        text = text.strip()
+        if len(text) > MAX_PROMPT or not text and not files:
             self._notify("请输入问题，单次最多 16000 字")
             return False
         prompt = text or "请概括附件内容"
@@ -431,7 +531,7 @@ class Assistant(QObject):
             return False
         try:
             self._messages = self._chat.context() if self._chat else []
-            self._messages.append(dict(role="user", content=content(prompt, self._files)))
+            self._messages.append(dict(role="user", content=content(prompt, files)))
             self._rounds = 0
             req = self._request()
             self._submit("chat", req)
@@ -441,9 +541,8 @@ class Assistant(QObject):
             return False
         if self._chat is None:
             self._chat = Chat(self.lane, NEXT if self.lane == NEXT else self.selected, self.model["model"])
-        self._chat.append("user", prompt, files=[f.name for f in self._files])
+        self._chat.append("user", prompt, files=[f.name for f in files])
         self._chat.append("assistant", "", partial=True)
-        self._files.clear()
         self._save(self._chat)
         self.transcriptChanged.emit()
         self.changed.emit()
@@ -555,6 +654,9 @@ class Assistant(QObject):
 
     def _end(self, message):
         write = self._stage in ("chat", "action", "lookup")
+        advance = not message and self._stage == "chat"
+        if not advance:
+            self._pending.clear()
         self._timer.stop()
         self._tag = self._stage = ""
         self._status = message
@@ -566,6 +668,8 @@ class Assistant(QObject):
             if message and len(self._chat.messages) < MAX_TURNS:
                 self._chat.append("system", message)
             self._save(self._chat)
+        if advance and self._pending:
+            self._next_turn()
         self.changed.emit()
         self.transcriptChanged.emit()
 
@@ -573,6 +677,8 @@ class Assistant(QObject):
     def stop(self):
         if not self.busy:
             return
+        self._cancel_draft()
+        self._pending.clear()
         reading = self._stage == "archive"
         if self._cancel:
             self._cancel.set()

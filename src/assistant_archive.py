@@ -74,6 +74,7 @@ class Chat:
     updated: int = 0
     messages: list = field(default_factory=list)
     usage: int = 0
+    pinned: bool = False
 
     def append(self, role, text, **extras):
         if role == "user" and not self.messages and self.title == DEFAULT:
@@ -100,7 +101,7 @@ class Chat:
 
     def as_dict(self):
         return dict(id=self.id, title=self.title, lane=self.lane, profile=self.profile, model=self.model,
-                    updated=self.updated, messages=self.messages, usage=self.usage)
+                    updated=self.updated, messages=self.messages, usage=self.usage, pinned=self.pinned)
 
     @classmethod
     def parse(cls, raw):
@@ -121,7 +122,7 @@ class Chat:
         if not isinstance(rows, list) or len(rows) > MAX_TURNS:
             return None
         chat = cls(lane, raw["profile"], raw["model"], clean(raw["title"], 80) or DEFAULT,
-                   raw["id"], raw["updated"], usage=raw["usage"])
+                   raw["id"], raw["updated"], usage=raw["usage"], pinned=raw.get("pinned") is True)
         for row in rows:
             if (not isinstance(row, dict) or row.get("role") not in ROLES or not isinstance(row.get("text"), str)
                     or len(row["text"]) > MAX_OUTPUT or not isinstance(row.get("files", []), list)):
@@ -218,7 +219,7 @@ class Archive:
 
     def search(self, lane, term):
         needle = clean(term, 128).casefold()
-        for chat in sorted(self.chats.values(), key=lambda c: c.updated, reverse=True):
+        for chat in sorted(self.chats.values(), key=lambda c: (c.pinned, c.updated), reverse=True):
             if chat.lane == lane and (needle in chat.title.casefold()
                     or any(needle in row["text"].casefold() for row in chat.messages)):
-                yield dict(id=chat.id, title=chat.title, model=chat.model, updated=chat.updated)
+                yield dict(id=chat.id, title=chat.title, model=chat.model, updated=chat.updated, pinned=chat.pinned)
