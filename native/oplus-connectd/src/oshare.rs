@@ -201,9 +201,13 @@ impl OShareRouter {
 
     pub async fn fail_transfer(&mut self, ticket: &crate::transfers::Ticket) {
         ticket.finish("failed", None);
-        self.push.cancel(ticket.id()).await;
+        self.remove_upload(ticket.id()).await;
+    }
+
+    pub async fn remove_upload(&mut self,id:&str) {
+        self.push.cancel(id).await;
         if let Some(server) = &self.upload_server {
-            server.cancel(ticket.id()).await;
+            server.cancel(id).await;
         }
     }
 
@@ -211,13 +215,12 @@ impl OShareRouter {
         let Some(ticket) = self.transfers.find(id) else { return; };
         if ticket.stopped() { return; }
         ticket.finish("cancelled", None);
-        self.push.cancel(id).await;
+        self.remove_upload(id).await;
         if self.pending_verified.as_ref().is_some_and(|pending| pending.ticket.id() == id) {
             self.pending_verified = None;
             return;
         }
         self.folder_lookups.retain(|_, lookup| lookup.ticket.id() != id);
-        if let Some(srv) = &self.upload_server { srv.cancel(id).await; }
         self.pending_downloads.retain(|p| !p.contains(&format!(r#""taskId":"{id}""#)));
         if let Some(tx) = &self.ws_client_tx {
             let _ = tx.send(crate::oshare_transfer::cancel_message(id));

@@ -40,6 +40,29 @@ fn claim(p: &Pending) -> Value {
 }
 
 #[test]
+fn keyboard_uses_a_remote_task_and_refuses_early_or_replayed_claims() -> Result<()> {
+    let dir = DownloadStage::new(&std::env::temp_dir())?;
+    let (r, t) = sample(&dir)?;
+    let (mut p, data) = Pending::files(r, t, "Linux".into(), DEFAULT_INBOX.into(), true)?;
+    let g = p.gesture.clone().unwrap();
+    assert_eq!(data["msg_type"], "drag_started");
+    assert_eq!(data["drag_task_id"], g.task());
+    assert!(g.task().starts_with('W'));
+    assert_eq!(data["payload"]["initiator_device_info"]["device_type"], 6);
+    assert_eq!(data["payload"]["caller"], "kms");
+    assert!(data["payload"].get("x").is_none());
+    assert!(!data.to_string().contains(dir.0.to_str().unwrap()));
+    let request = claim(&p);
+    let mut used = HashSet::new();
+    assert!(p.claim(&request, &mut used).is_none() && used.is_empty());
+    assert!(!p.live(None, None, Some(22)));
+    assert!(g.release());
+    assert!(p.claim(&request, &mut used).is_some());
+    assert!(p.claim(&request, &mut used).is_none());
+    Ok(())
+}
+
+#[test]
 fn exact_scoped_aliases_only_and_no_retry_after_expiry() -> Result<()> {
     let dir = DownloadStage::new(&std::env::temp_dir())?;
     let (r, t) = sample(&dir)?;

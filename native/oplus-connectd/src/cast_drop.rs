@@ -2,7 +2,13 @@
 //! The phone then asks for those exact URIs with websocket.request/downloadFile.
 //! They are random aliases, never paths usable to read files on the desktop.
 use super::{folder_stream::Stamp, *};
-use crate::{cast_apps::Launch, databus::DataBusMsg, oshare::OShareRouter, paths, transfers};
+use crate::{
+    cast_apps::Launch,
+    databus::DataBusMsg,
+    key_mouse::{Gesture, Session},
+    oshare::OShareRouter,
+    paths, transfers,
+};
 use anyhow::ensure;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -27,10 +33,15 @@ pub struct Request {
     device: String,
     selection: u64,
     instance: String,
+    #[serde(default)]
     rotation: u32,
+    #[serde(default)]
     x: u32,
+    #[serde(default)]
     y: u32,
+    #[serde(default)]
     width: u32,
+    #[serde(default)]
     height: u32,
     files: Vec<Local>,
 }
@@ -64,9 +75,23 @@ struct Pending {
     created: Instant,
     ticket: Ticket,
     task: Option<UploadTask>,
+    gesture: Option<Gesture>,
 }
 
 impl Pending {
+    fn live(
+        &self,
+        live: Option<&Launch>,
+        keyboard: Option<&Session>,
+        selection: Option<u64>,
+    ) -> bool {
+        if self.gesture.is_some() {
+            return selection == Some(self.epoch)
+                && keyboard.is_some_and(|k| k.live(self.epoch, &self.instance));
+        }
+        self.matches(live, selection, screen())
+    }
+
     fn matches(&self, live: Option<&Launch>, selected: Option<u64>, screen: Option<u32>) -> bool {
         selected == Some(self.epoch)
             && screen == Some(self.rotation)
@@ -88,6 +113,20 @@ impl Pending {
                 && r.x < r.width
                 && r.y < r.height,
             "invalid drop"
+        );
+        Self::files(r, ticket, sender, inbox, false)
+    }
+
+    fn files(
+        r: Request,
+        ticket: Ticket,
+        sender: String,
+        inbox: String,
+        keyboard: bool,
+    ) -> Result<(Self, Value)> {
+        ensure!(
+            (1..=16).contains(&r.files.len()) && r.id == ticket.id(),
+            "invalid file list"
         );
         let token = hex::encode(rand::random::<[u8; 16]>());
         let mut files = vec![];
@@ -156,8 +195,15 @@ impl Pending {
             });
         }
         ticket.set_total(total);
-        let data = json!({"msg_type":"drag_pc_cast_dropped","version":10,"msg_sequence":0,
-            "payload":{"content_type":"file","caller":"pc_cast","x":r.x,"y":r.y,"file_info":info}});
+        let gesture = keyboard.then(|| Gesture::new(ticket.clone()));
+        let data = if let Some(g) = &gesture {
+            json!({"msg_type":"drag_started","version":10,"msg_sequence":0,"drag_task_id":g.task(),
+                "payload":{"content_type":"file","caller":"kms","file_info":info,"thumbnail":"",
+                "initiator_device_info":{"device_type":6,"device_id":paths::device_id(),"device_name":sender}}})
+        } else {
+            json!({"msg_type":"drag_pc_cast_dropped","version":10,"msg_sequence":0,
+                "payload":{"content_type":"file","caller":"pc_cast","x":r.x,"y":r.y,"file_info":info}})
+        };
         let task = UploadTask {
             ticket: Some(ticket.clone()),
             task_id: String::new(),
@@ -173,6 +219,7 @@ impl Pending {
                 created: Instant::now(),
                 ticket,
                 task: Some(task),
+                gesture,
             },
             data,
         ))
@@ -181,6 +228,7 @@ impl Pending {
     fn claim(&mut self, value: &Value, used: &mut HashSet<i64>) -> Option<(UploadTask, String)> {
         let body = &value["body"];
         if self.ticket.stopped()
+            || self.gesture.as_ref().is_some_and(|g| !g.released())
             || self.created.elapsed() >= WAIT
             || value["api"] != "websocket.request"
             || body["method"] != "downloadFile"
@@ -231,16 +279,26 @@ impl Slot {
         sender: &str,
         peer: [u8; 6],
         live: Option<&Launch>,
+        keyboard: Option<&Session>,
         selection: Option<u64>,
     ) -> Result<DataBusMsg> {
         ensure!(
             router.ctrl_sid.is_some()
                 && router.management_ready()
-                && router.usb.is_none()
                 && selection == Some(request.selection)
-                && live.is_some_and(|l| l.instance == request.instance && !l.game)
+                && if let Some(k) = keyboard {
+                    k.live(request.selection, &request.instance)
+                        && request.width == 0
+                        && request.height == 0
+                        && request.x == 0
+                        && request.y == 0
+                        && request.rotation == 0
+                } else {
+                    router.usb.is_none()
+                        && live.is_some_and(|l| l.instance == request.instance && !l.game)
+                }
                 && self.active.as_ref().is_none_or(|p| p.ticket.stopped()),
-            "no active mirror"
+            "no matching screen or keyboard session"
         );
         let sender = sender.to_owned();
         let inbox = router
@@ -249,12 +307,19 @@ impl Slot {
             .map(|info| phone_inbox(&info.default_path))
             .unwrap_or(DEFAULT_INBOX)
             .to_owned();
+        let kms = keyboard.is_some();
         let (pending, value) = tokio::time::timeout(
             Duration::from_secs(2),
-            tokio::task::spawn_blocking(move || Pending::prepare(request, ticket, sender, inbox)),
+            tokio::task::spawn_blocking(move || {
+                if kms {
+                    Pending::files(request, ticket, sender, inbox, true)
+                } else {
+                    Pending::prepare(request, ticket, sender, inbox)
+                }
+            }),
         )
         .await???;
-        ensure!(pending.matches(live, selection, screen()), "stale mirror");
+        ensure!(pending.live(live, keyboard, selection), "stale drop");
         pending.ticket.check()?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -270,10 +335,24 @@ impl Slot {
         ))
     }
 
+    pub fn arm(&self, keyboard: &Session) -> Result<()> {
+        let p = self.active.as_ref().ok_or_else(|| anyhow!("no drop"))?;
+        ensure!(
+            keyboard.live(p.epoch, &p.instance),
+            "keyboard session closed"
+        );
+        keyboard.arm(
+            p.gesture
+                .clone()
+                .ok_or_else(|| anyhow!("wrong drop type"))?,
+        )
+    }
+
     pub async fn sync(
         &mut self,
-        router: &OShareRouter,
+        router: &mut OShareRouter,
         live: Option<&Launch>,
+        keyboard: Option<&Session>,
         selection: Option<u64>,
     ) {
         let Some(p) = self.active.as_ref() else {
@@ -283,13 +362,11 @@ impl Slot {
         if expired
             || p.ticket.stopped()
             || !router.management_ready()
-            || !p.matches(live, selection, screen())
+            || !p.live(live, keyboard, selection)
         {
             p.ticket
                 .finish(if expired { "timeout" } else { "interrupted" }, None);
-            if let Some(server) = &router.upload_server {
-                server.cancel(p.ticket.id()).await;
-            }
+            router.remove_upload(p.ticket.id()).await;
             self.active = None;
         }
     }
@@ -301,10 +378,11 @@ impl Slot {
         local: &str,
         peer: std::net::IpAddr,
         live: Option<&Launch>,
+        keyboard: Option<&Session>,
         selection: Option<u64>,
     ) -> Option<Vec<u8>> {
         let p = self.active.as_mut()?;
-        if raw.len() > 32768 || p.task.is_none() || !p.matches(live, selection, screen()) {
+        if raw.len() > 32768 || p.task.is_none() || !p.live(live, keyboard, selection) {
             return None;
         }
         let value = serde_json::from_slice::<Value>(raw).ok()?;
@@ -317,7 +395,10 @@ impl Slot {
                 router.upload_server = Some(OShareUploadServer::start(info, peer).await?.into());
             }
             let server = router.upload_server.as_ref().unwrap();
-            ensure!(p.matches(live, selection, screen()), "screen changed");
+            if let Some(link) = &router.usb {
+                link.reverse(server.port).await?;
+            }
+            ensure!(p.live(live, keyboard, selection), "screen changed");
             server.enqueue(&task).await?;
             Ok(router.build_ws_serverstart_req(local, server.port, &session))
         }

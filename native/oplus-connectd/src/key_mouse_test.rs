@@ -115,7 +115,8 @@ async fn synthetic_phone_link_and_private_desktop_socket() -> Result<()> {
             width: 1920,
             height: 1080,
         };
-        let (exchange, _events, _replies) = drag::Exchange::channels([0xaa; 6], "desktop");
+        let (exchange, _events, mut replies) = drag::Exchange::channels([0xaa; 6], "desktop");
+        let prompts = exchange.prompts.clone();
         let task = tokio::spawn(async move {
             serve(
                 ui,
@@ -174,6 +175,61 @@ async fn synthetic_phone_link_and_private_desktop_socket() -> Result<()> {
         assert_eq!(next(&decoder, &mut phone).await?, (INPUT, key(65, false)));
         let returned: Value = serde_json::from_str(&rx.next_line().await?.unwrap())?;
         assert_eq!(returned, json!({"event":"returned","fraction":0.16}));
+        let report =
+            std::env::temp_dir().join(format!("kms-test-{:032x}.json", rand::random::<u128>()));
+        for n in 0..4 {
+            let id = format!("123456789012345678{n}");
+            let ticket = crate::transfers::Ticket::new(&id, "AA", report.clone());
+            let g = Gesture::new(ticket.clone());
+            assert!(prompts.try_send(g.clone()).is_ok());
+            assert!(rx.next_line().await?.unwrap().contains("drag_ready"));
+            tx.write_all(
+                b"{\"action\":\"drag_enter\",\"id\":\"wrong\",\"side\":0,\"fraction\":0.1}\n",
+            )
+            .await?;
+            tx.write_all(enter).await?;
+            let drag = json!({"action":"drag_enter","id":id,"side":0,"fraction":0.33});
+            tx.write_all(format!("{drag}\n").as_bytes()).await?;
+            assert_eq!(next(&decoder, &mut phone).await?, (SYNC, wire::layout(0)));
+            let (kind, body) = next(&decoder, &mut phone).await?;
+            assert_eq!(kind, ENTER);
+            assert_eq!(body["left_key"], 1);
+            assert_eq!(body["pctY"], 0.33);
+            assert!(rx.next_line().await?.unwrap().contains("drag_entered"));
+            tx.write_all(b"{\"action\":\"key\",\"vk\":65,\"down\":true}\n")
+                .await?;
+            if n != 1 {
+                tx.write_all(b"{\"action\":\"motion\",\"x\":56,\"y\":87}\n")
+                    .await?;
+                let (kind, body) = next(&decoder, &mut phone).await?;
+                assert_eq!(kind, INPUT);
+                assert_eq!(body["type"], 2);
+                assert_eq!(body["deltaY"], 87);
+            }
+            assert!(!g.released());
+            let end = json!({"action":if n==2{"drag_cancel"}else{"drag_release"},"id":id});
+            if n == 3 {
+                phone
+                    .write_all(&phone_frame(SYNC, wire::resolution(2000, 1000)))
+                    .await?;
+            } else {
+                tx.write_all(format!("{end}\n").as_bytes()).await?;
+            }
+            assert_eq!(next(&decoder, &mut phone).await?, (INPUT, click(0, false)));
+            let event = rx.next_line().await?.unwrap();
+            if n == 0 {
+                assert!(event.contains("drag_released") && g.released());
+                assert!(!g.release() && !ticket.stopped());
+            } else {
+                assert!(event.contains("drag_closed") && !g.released() && ticket.stopped());
+                let reply = replies.recv().await.unwrap().payload_text();
+                assert!(reply.contains("drag_finished") && reply.contains(&g.task()));
+                if n == 3 {
+                    assert!(rx.next_line().await?.unwrap().contains("ready"));
+                }
+            }
+        }
+        std::fs::remove_file(report)?;
         state.send(false)?;
         assert!(rx.next_line().await?.unwrap().contains("locked"));
         task.await??;

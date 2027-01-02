@@ -877,8 +877,9 @@ async fn serve_datatrans(
                             warn!("OShare upload preparation worker stopped");
                             continue;
                         };
-                        cast_drop.sync(&oshare_router, cast_servers.get(&0).map(|s| &s.launch),
-                            peers.selected(&oshare_router.peer_device_id)).await;
+                        let selected = peers.selected(&oshare_router.peer_device_id);
+                        cast_drop.sync(&mut oshare_router, cast_servers.get(&0).map(|s| &s.launch),
+                            keyboard.as_ref(),selected).await;
                         if ticket.stopped() { continue; }
                         let sent: anyhow::Result<()> = async {
                             let msg = prepared?;
@@ -896,8 +897,9 @@ async fn serve_datatrans(
                     _ = account_tick.tick() => {
                         oshare_router.expire_requests();
                         phone_video.sync(&oshare_router, &peers);
-                        cast_drop.sync(&oshare_router, cast_servers.get(&0).map(|s| &s.launch),
-                            peers.selected(&oshare_router.peer_device_id)).await;
+                        let selected = peers.selected(&oshare_router.peer_device_id);
+                        cast_drop.sync(&mut oshare_router, cast_servers.get(&0).map(|s| &s.launch),
+                            keyboard.as_ref(),selected).await;
                         if let Some(s) = expand_session.as_mut() {
                             if peers.selected(&oshare_router.peer_device_id) != Some(s.launch.selection) {
                                 s.stop();
@@ -1482,7 +1484,7 @@ async fn serve_datatrans(
                                     }
                                 }
                             }
-                            "cast_drop" => {
+                            "cast_drop" | "kms_drop" => {
                                 if arg.len() > 32768 { continue; }
                                 let Ok(req) = serde_json::from_str::<oshare_transfer::cast_drop::Request>(arg) else { continue; };
                                 let Ok(ticket) = req.register(&oshare_router) else { continue; };
@@ -1490,11 +1492,15 @@ async fn serve_datatrans(
                                     let cipher = app_cipher.as_mut().ok_or_else(|| anyhow::anyhow!("disconnected"))?;
                                     let peer_id = peer_dev_id.ok_or_else(|| anyhow::anyhow!("no phone"))?;
                                     let selected = peers.selected(&oshare_router.peer_device_id);
+                                    let kms=if verb=="kms_drop" {
+                                        Some(keyboard.as_ref().ok_or_else(||anyhow::anyhow!("keyboard offline"))?)
+                                    } else {None};
                                     let data = cast_drop.begin(req,ticket.clone(),&oshare_router,&friendly_name,
-                                        peer_id,cast_servers.get(&0).map(|s| &s.launch),selected).await?;
+                                        peer_id,cast_servers.get(&0).map(|s| &s.launch),kms,selected).await?;
                                     anyhow::ensure!(peers.selected(&oshare_router.peer_device_id)==selected,"device changed");
                                     let enc = cipher.encrypt_frame(&data.encode()).map_err(|_| anyhow::anyhow!("encode"))?;
                                     stream.write_all(&oaf::frame_tl_data(oaf::session_id::DATABUS_8,&enc)).await?;
+                                    if let Some(kms)=kms {cast_drop.arm(kms)?;}
                                     Ok(())
                                 }.await;
                                 if sent.is_err() {ticket.finish("failed",None);}
@@ -2620,9 +2626,9 @@ async fn serve_datatrans(
                                                             let cast_reply = if decrypted.is_some() && oshare_router.ctrl_sid == Some(sid) {
                                                                 let local = stream.local_addr().map(|a|a.ip().to_string()).unwrap_or_default();
                                                                 let selection = peers.selected(&oshare_router.peer_device_id);
-                                                                cast_drop.sync(&oshare_router,cast_servers.get(&0).map(|s|&s.launch),selection).await;
+                                                                cast_drop.sync(&mut oshare_router,cast_servers.get(&0).map(|s|&s.launch),keyboard.as_ref(),selection).await;
                                                                 cast_drop.receive(&mut oshare_router,payload_for_router,&local,peer.ip(),
-                                                                    cast_servers.get(&0).map(|s|&s.launch),selection).await
+                                                                    cast_servers.get(&0).map(|s|&s.launch),keyboard.as_ref(),selection).await
                                                             } else {None};
                                                             let replies = match cast_reply {
                                                                 Some(reply) => vec![reply],

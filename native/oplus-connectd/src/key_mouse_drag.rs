@@ -6,6 +6,10 @@ use crate::{paths, transfers};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::{
     sync::mpsc,
     time::{Duration, Instant},
@@ -14,6 +18,42 @@ use tokio::{
 const TOPIC: &str = "Oplus_MacConnect";
 const KEY: &str = "drag_drop_service";
 const MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// Both the private input session and the transfer slot hold this exact
+/// grant. An alias request alone can never simulate a desktop release.
+#[derive(Clone)]
+pub(crate) struct Gesture {
+    pub(crate) ticket: transfers::Ticket,
+    released: Arc<AtomicBool>,
+    created: Instant,
+}
+
+impl Gesture {
+    pub(crate) fn new(ticket: transfers::Ticket) -> Self {
+        Self {
+            ticket,
+            released: Arc::new(AtomicBool::new(false)),
+            created: Instant::now(),
+        }
+    }
+
+    pub(crate) fn task(&self) -> String {
+        // ColorOS DragTaskUtils.isRemoteDragTask requires the PC prefix.
+        format!("W{}", self.ticket.id())
+    }
+
+    pub(crate) fn released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        !self.ticket.stopped() && self.created.elapsed() < MAX_WAIT && !self.released()
+    }
+
+    pub(crate) fn release(&self) -> bool {
+        self.pending() && !self.released.swap(true, Ordering::AcqRel)
+    }
+}
 
 pub(crate) fn is_drag(raw: &str) -> bool {
     raw.contains(KEY)
@@ -138,6 +178,8 @@ impl Message {
 
 pub(super) struct Exchange {
     pub incoming: mpsc::Receiver<Message>,
+    pub local: mpsc::Receiver<Gesture>,
+    pub prompts: mpsc::Sender<Gesture>,
     outgoing: mpsc::Sender<DataBusMsg>,
     peer: [u8; 6],
     name: String,
@@ -154,9 +196,12 @@ impl Exchange {
     ) -> (Self, mpsc::Sender<Message>, mpsc::Receiver<DataBusMsg>) {
         let (post, incoming) = mpsc::channel(4);
         let (outgoing, replies) = mpsc::channel(4);
+        let (prompts, local) = mpsc::channel(1);
         (
             Self {
                 incoming,
+                prompts,
+                local,
                 outgoing,
                 peer,
                 name: name.to_owned(),
@@ -168,6 +213,21 @@ impl Exchange {
             post,
             replies,
         )
+    }
+
+    pub(super) fn available(&self) -> bool {
+        self.offer.is_none()
+    }
+
+    pub(super) fn cancel_local(&mut self, prompt: &Gesture) -> Value {
+        prompt.ticket.finish("cancelled", None);
+        self.send(
+            &prompt.task(),
+            "drag_finished",
+            1,
+            json!({"error_code":3001,"error_message":"cancel"}),
+        );
+        json!({"event":"drag_closed","id":prompt.ticket.id()})
     }
 
     fn send(&mut self, id: &str, kind: &str, sequence: u8, payload: Value) -> bool {
@@ -299,6 +359,12 @@ impl Exchange {
             json!({"error_code":code, "error_message":text}),
         );
         Some(json!({"event":"drop_closed","task":task}))
+    }
+}
+
+impl Message {
+    pub(super) fn ends(&self, prompt: &Gesture) -> bool {
+        self.files.is_none() && prompt.task() == self.id
     }
 }
 

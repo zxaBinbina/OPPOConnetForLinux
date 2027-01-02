@@ -169,22 +169,30 @@ class TransferQueue:
 
     def cast_drop(self, device, instance, epoch, point, files):
         """This gesture expires with its window. Never queue up an old drop for retry."""
+        try:
+            self.app_drop(device,instance,epoch,files,point=point)
+            return "已请求投放，请查看手机端提示和传输记录"
+        except ValueError as error:
+            return str(error)
+
+    def app_drop(self, device, instance, epoch, files, *, point=None):
         if self.ui.active_file_device(upload=True).casefold() != device or self.ui._selection != epoch:
             raise ValueError("设备已切换")
         if any(j["device"] == device and j["state"] in ACTIVE | {"queued"} for j in self.jobs):
-            return "请等当前传输结束后重新拖入"
+            raise ValueError("请等当前传输结束后重新拖入")
         ident = make_id()
-        msg = dict(id=ident, device=device, selection=epoch, instance=instance, files=files, **point)
+        msg = dict(id=ident, device=device, selection=epoch, instance=instance, files=files, **(point or {}))
         data = json.dumps(msg, ensure_ascii=False, separators=(",", ":"))
-        if len(data.encode()) > 32768 or not self.ui.command("cast_drop " + data):
-            return "未能提交投放请求"
+        verb = "kms_drop " if point is None else "cast_drop "
+        if len(data.encode()) > 32768 or not self.ui.command(verb + data):
+            raise ValueError("未能提交投放请求")
         path = files[0]["path"]
         self.jobs.insert(0, dict(id=ident, action=CAST_DROP, name=Path(path).name, path=path, target="",
                                  device=device, label=self.ui.deviceName, time=time.strftime("%m-%d %H:%M"),
                                  state="waiting", folder=False, bytes=0, total=sum(i["size"] for i in files)))
         self.activity[ident] = time.monotonic()
         self.publish()
-        return "已请求投放，请查看手机端提示和传输记录"
+        return ident
 
     def pending_writes(self, device):
         return {j["target"] for j in self.jobs if j["device"] == device

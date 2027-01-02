@@ -1020,6 +1020,7 @@ class NativeController(QObject):
 
     def transfer_finished(self, job):
         self._key_mouse.drop.completed(job)
+        self._key_mouse.outbound.completed(job)
         action, state = job["action"], job["state"]
         if state == "done":
             self._support.record("sent" if action in ("回写", "导入", "投放应用") else "received")
@@ -1169,11 +1170,14 @@ class NativeController(QObject):
 
     @Slot("QVariantList", str, result=bool)
     def finishDrop(self, urls, folder):
+        return self.take_drop() and self.uploadTo(urls, folder)
+
+    def take_drop(self):
         target, self._drag_target = self._drag_target, None
         if not target or not self.uploadReady or target != (self._active_device, self._selection):
             self.toast.emit("设备已切换，请重新拖入文件")
             return False
-        return self.uploadTo(urls, folder)
+        return True
 
     @Slot("QVariantList", str, result=bool)
     def uploadTo(self, urls, folder):

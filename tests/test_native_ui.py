@@ -905,6 +905,105 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertEqual(share.sync(state, {}), (False, 0))
             self.assertFalse(share.settings(1)["audio"])
 
+        def test_key_mouse_desktop_drag_sends_only_on_review_and_explicit_release(self):
+            import socket
+            from PySide6.QtCore import QMimeData, QPointF, QPoint
+            from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
+            self.win.resize(880,620)
+            self.device()
+            state = dict(device_id="AA", connected=True, transport="lan", selection=5, multi_device=True,
+                         file_ready=False, management_ready=True, verified_download_api=2, upload_api=1,
+                         key_mouse_api=1,kms_drop_api=1)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            with patch.object(NativePaths, "backend_available", return_value=True):
+                self.ctrl.poll()
+            self.click("card-extend")
+            self.click("mode-0")
+            self.click("beginScreen")
+            options = json.loads(self.command.call_args.args[0].split(" ",1)[-1])
+            path = self.paths.runtime / "图片和文档.txt"
+            path.write_text("contents")
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(str(path))])
+            def stage():
+                for kind in (QDragEnterEvent,QDragMoveEvent,QDropEvent):
+                    event = kind(QPointF(70,30),Qt.CopyAction|Qt.MoveAction,mime,Qt.LeftButton,Qt.NoModifier)
+                    self.app.sendEvent(self.item("kmsDrop"),event)
+                    if kind is QDropEvent:
+                        self.assertTrue(event.isAccepted() and event.dropAction() == Qt.CopyAction)
+                QTest.qWait(90)
+                self.assertEqual(self.ctrl.keyMouse.outbound.phase, "review")
+            with socket.socket(socket.AF_UNIX) as phone:
+                phone.settimeout(.6)
+                phone.connect(str(self.paths.runtime / ("kms-" + options["instance"] + ".sock")))
+                def signal(event,**attrs):
+                    phone.sendall((json.dumps(dict(event=event,**attrs))+"\n").encode())
+                    QTest.qWait(80)
+                signal("ready",width=1080,height=2400)
+                self.command.reset_mock()
+                stage()
+                self.screenshot("keyboard-in")
+                self.click("cancelKmsApp")
+                self.command.assert_not_called()
+                stage()
+                self.click("kmsApp")
+                self.command.assert_called_once()
+                verb,req = self.command.call_args.args[0].split(" ",1)
+                req = json.loads(req)
+                self.assertEqual((verb,req["instance"],req["selection"]),("kms_drop",options["instance"],5))
+                self.assertEqual(req["files"][0]["ino"],path.stat().st_ino)
+                self.assertNotIn("x",req)
+                signal("drag_ready",id=req["id"])
+                self.screenshot("keyboard-steer")
+                pt = self.center("kmsPlace")
+                QTest.mousePress(self.win, Qt.LeftButton, Qt.NoModifier, pt)
+                QTest.qWait(30)
+                enter = json.loads(phone.recv(1024))
+                self.assertEqual((enter["action"],enter["id"],enter["side"]),("drag_enter",req["id"],0))
+                signal("drag_entered",id=req["id"])
+                target = pt + QPoint(44,-30)
+                QTest.mouseMove(self.win,target)
+                QTest.qWait(130)
+                QTest.mouseRelease(self.win,Qt.LeftButton,Qt.NoModifier,target)
+                QTest.qWait(40)
+                actions = [json.loads(l) for l in phone.recv(4096).splitlines()]
+                self.assertEqual([a["action"] for a in actions],["motion","drag_release"])
+                self.assertTrue(actions[0]["x"]>540 and actions[0]["y"]<0)
+                signal("drag_released",id=req["id"])
+                self.assertFalse(self.ctrl.keyMouse.outbound.phase)
+                self.assertFalse(self.ctrl.keyMouse.focused)
+                self.assertEqual(self.ctrl.transfer_queue.jobs[0]["state"],"waiting")
+                self.assertFalse(self.ctrl.transfers[0]["retry"])
+                job = self.ctrl.transfer_queue.jobs[0]
+                report = dict(id=job["id"], device="AA", state="done", bytes=8, total=8)
+                (self.paths.runtime / ("transfer-" + job["id"] + ".json")).write_text(json.dumps(report))
+                self.ctrl.transfer_queue.tick()
+                for method in ("escape", "rotate"):
+                    stage()
+                    self.click("kmsApp")
+                    ident = self.ctrl.transfer_queue.jobs[0]["id"]
+                    signal("drag_ready", id=ident)
+                    if method == "escape":
+                        QTest.keyClick(self.win, Qt.Key_F12)
+                        QTest.qWait(70)
+                    else:
+                        signal("ready",width=2400,height=1080)
+                    self.assertEqual(json.loads(phone.recv(4096)),dict(action="drag_cancel",id=ident))
+                    self.assertFalse(self.ctrl.keyMouse.outbound.phase)
+                    self.command.assert_called_with("peer aa cancel_transfer " + ident)
+                    report.update(id=ident,state="cancelled")
+                    (self.paths.runtime / ("transfer-" + ident + ".json")).write_text(json.dumps(report))
+                    self.ctrl.transfer_queue.tick()
+                mime.setUrls([QUrl.fromLocalFile(str(path.parent))])
+                stage()
+                self.assertFalse(self.item("kmsApp").isEnabled())
+                self.click("cancelKmsApp")
+                mime.setUrls([QUrl.fromLocalFile(str(path))])
+                stage()
+                self.click("kmsInbox")
+                self.assertEqual(self.ctrl.transfer_queue.jobs[0]["action"],"导入")
+                self.assertEqual(json.loads(self.command.call_args.args[0].split(" ",1)[1])["op"],"push")
+
         def test_key_mouse_pad_uses_the_selected_phone_and_releases_focus(self):
             import socket
             self.win.resize(880, 620)

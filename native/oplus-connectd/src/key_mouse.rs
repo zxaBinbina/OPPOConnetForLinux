@@ -5,6 +5,7 @@
 #[path = "key_mouse_drag.rs"]
 mod drag;
 pub(crate) use drag::is_drag;
+pub(crate) use drag::Gesture;
 #[path = "key_mouse_wire.rs"]
 mod wire;
 
@@ -95,6 +96,8 @@ impl Target<'_> {
 
 pub struct Session {
     task: JoinHandle<()>,
+    instance: String,
+    prompts: mpsc::Sender<Gesture>,
     interactive: watch::Sender<bool>,
     selection: u64,
     events: mpsc::Sender<drag::Message>,
@@ -128,6 +131,8 @@ impl Session {
         let (interactive, state) = watch::channel(target.interactive);
         let selection = request.selection;
         let (exchange, events, replies) = drag::Exchange::channels(target.peer, target.name);
+        let prompts = exchange.prompts.clone();
+        let instance = request.instance.clone();
         let id = hex::encode_upper(target.peer);
         let task = tokio::spawn(async move {
             let _mapping = mapping;
@@ -145,6 +150,8 @@ impl Session {
         Ok((
             Self {
                 task,
+                instance,
+                prompts,
                 interactive,
                 selection,
                 events,
@@ -183,6 +190,24 @@ impl Session {
 
     pub fn running(&self) -> bool {
         !self.task.is_finished()
+    }
+
+    pub fn live(&self, epoch: u64, instance: &str) -> bool {
+        self.selection == epoch
+            && self.instance == instance
+            && self.running()
+            && *self.interactive.borrow()
+    }
+
+    pub fn arm(&self, gesture: Gesture) -> Result<()> {
+        ensure!(
+            self.running()
+                && *self.interactive.borrow()
+                && gesture.pending()
+                && self.prompts.try_send(gesture).is_ok(),
+            "keyboard drop unavailable"
+        );
+        Ok(())
     }
 }
 
@@ -224,6 +249,17 @@ pub fn screen(text: &str, device: &str) -> Option<bool> {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    DragEnter {
+        id: String,
+        side: u8,
+        fraction: f64,
+    },
+    DragRelease {
+        id: String,
+    },
+    DragCancel {
+        id: String,
+    },
     Enter {
         side: u8,
         fraction: f64,
@@ -380,6 +416,8 @@ async fn serve(
         .await?;
     let mut size = None;
     let mut focus = Focus::default();
+    let mut gesture: Option<Gesture> = None;
+    let mut moved = false;
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_response = Instant::now();
@@ -392,8 +430,38 @@ async fn serve(
         tokio::pin!(frame);
         loop {
             tokio::select! {
+                Some(g) = exchange.local.recv() => {
+                    if ready && *interactive.borrow() && size.is_some() && !focus.active && g.pending()
+                        && gesture.is_none() && exchange.available() {
+                        exchange.reset_gesture();
+                        notify(&mut desktop,json!({"event":"drag_ready","id":g.ticket.id()})).await?;
+                        gesture=Some(g);
+                        moved=false;
+                    } else {
+                        notify(&mut desktop,exchange.cancel_local(&g)).await?;
+                    }
+                }
+                _ = async {
+                    if let Some(g) = &gesture {
+                        g.ticket.terminated().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if let Some(g) = gesture.take() {
+                        if !*interactive.borrow() {return Ok(());}
+                        notify(&mut desktop,exchange.cancel_local(&g)).await?;
+                        for event in focus.release() {codec.send(&mut phone,INPUT,event).await?;}
+                    }
+                }
                 Some(message) = exchange.incoming.recv() => {
                     if ready && *interactive.borrow() {
+                        if let Some(g)=&gesture {
+                            if message.ends(g) {
+                                g.ticket.finish("rejected",None);
+                            }
+                            continue;
+                        }
                         if let Some(event) = exchange.receive(message, focus.active && focus.buttons.contains(&0)) {
                             notify(&mut desktop,event).await?;
                         }
@@ -417,13 +485,22 @@ async fn serve(
                     match kind {
                         SYNC if body["sync_t"]=="resolution" => {
                             let (width,height) = wire::size(&body).ok_or_else(||anyhow!("bad phone size"))?;
+                            if size.is_some_and(|s|s!=(width,height)) && gesture.is_some() {
+                                if !*interactive.borrow() {return Ok(());}
+                                let g=gesture.take().unwrap();
+                                notify(&mut desktop,exchange.cancel_local(&g)).await?;
+                                for event in focus.release() {codec.send(&mut phone,INPUT,event).await?;}
+                            }
                             size = Some((width,height));
                             notify(&mut desktop,json!({"event":if ready {"ready"}else{"waiting"},
                                 "width":width,"height":height})).await?;
                         }
                         ENTER if focus.active => {
                             if !*interactive.borrow() { return Ok(()); }
-                            let held = body["left_key"] == 1 && focus.buttons.contains(&0);
+                            let held = gesture.is_none() && body["left_key"] == 1 && focus.buttons.contains(&0);
+                            if let Some(g)=gesture.take() {
+                                notify(&mut desktop,exchange.cancel_local(&g)).await?;
+                            }
                             for event in focus.release() { codec.send(&mut phone,INPUT,event).await?; }
                             let fraction = wire::exit_fraction(&body,focus.side,size.unwrap_or((1,1)));
                             notify(&mut desktop,json!({"event":"returned","fraction":fraction})).await?;
@@ -444,6 +521,9 @@ async fn serve(
                     break;
                 }
                 _ = heartbeat.tick() => {
+                    if let Some(g)=&gesture {
+                        if !g.pending() {g.ticket.finish("timeout",None);}
+                    }
                     if let Some(event) = exchange.expire() { notify(&mut desktop,event).await?; }
                     ensure!(last_response.elapsed()<Duration::from_secs(20),"keyboard heartbeat expired");
                     let tag = wire::millis();
@@ -458,9 +538,47 @@ async fn serve(
                     if !*interactive.borrow() && ready { return Ok(()); }
                     match action {
                         Command::Stop | Command::Leave => {
+                            if let Some(g)=gesture.take(){
+                                notify(&mut desktop,exchange.cancel_local(&g)).await?;
+                            }
                             exchange.reset_gesture();
                             for event in focus.release() { codec.send(&mut phone,INPUT,event).await?; }
                             if matches!(action,Command::Stop) {return Ok(());}
+                        }
+                        Command::DragEnter{id,side,fraction} => {
+                            if ready && !focus.active && size.is_some() && request.permits(side)
+                                && (0.0..=1.0).contains(&fraction)
+                                && gesture.as_ref().is_some_and(|g|g.pending() && g.ticket.id()==id) {
+                                let mut enter=wire::enter(side,fraction);
+                                enter["left_key"]=json!(1);
+                                codec.send(&mut phone,SYNC,wire::layout(side)).await?;
+                                codec.send(&mut phone,ENTER,enter).await?;
+                                focus.side=side;
+                                focus.active=true;
+                                // ColorOS handles release without a preceding local
+                                // click when the cursor crossed with left_key=1.
+                                focus.buttons.insert(0);
+                                notify(&mut desktop,json!({"event":"drag_entered","id":id})).await?;
+                            }
+                        }
+                        Command::DragCancel{ref id} | Command::DragRelease{ref id} => {
+                            if gesture.as_ref().is_some_and(|g|g.ticket.id()==id.as_str()) {
+                                let g=gesture.take().unwrap();
+                                if matches!(action,Command::DragRelease{..}) && moved && focus.active && g.release() {
+                                    notify(&mut desktop,json!({"event":"drag_released","id":id})).await?;
+                                } else {
+                                    notify(&mut desktop,exchange.cancel_local(&g)).await?;
+                                }
+                                for event in focus.release() {codec.send(&mut phone,INPUT,event).await?;}
+                            }
+                        }
+                        _ if gesture.is_some() => {
+                            if gesture.as_ref().is_some_and(Gesture::pending) && matches!(action,Command::Motion{..}) {
+                                if let Some(event)=focus.translate(action) {
+                                    codec.send(&mut phone,INPUT,event).await?;
+                                    moved=true;
+                                }
+                            }
                         }
                         Command::Enter {side,fraction} => {
                             if ready && size.is_some() && !focus.active && request.permits(side)
