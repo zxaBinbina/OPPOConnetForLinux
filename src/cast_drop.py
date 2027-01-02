@@ -8,6 +8,8 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QTimer, QUrl
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
+from native_backend import independent_upload
+
 MAX = 32000
 INSTANCE = re.compile("[0-9a-f]{16}")
 
@@ -25,7 +27,8 @@ def owner(paths, cid, instance):
         return
     device, epoch = state.get("device_id"), state.get("selection")
     if (not isinstance(device, str) or not device or type(epoch) is not int
-            or not state.get("connected") or not state.get("file_ready") or state.get("transfer_api") != 1
+            or not state.get("connected") or not (
+                state.get("file_ready") and state.get("transfer_api") == 1 or independent_upload(state))
             or state.get("multi_device") is not True or not isinstance(screen.get("windows"), list)):
         return
     for win in screen["windows"]:
@@ -142,7 +145,7 @@ class DropBridge(QObject):
         ui = self.cast.ui
         selected = owner(ui.paths, cid, key)
         if (key not in self.servers or not isinstance(request, dict) or not selected
-                or request.get("owner") != selected or not ui._tracked
+                or request.get("owner") != selected or not ui.peer_upload_ready(selected["device"])
                 or not any(w["instance"] == key and w["cid"] == cid and not w["game"] for w in self.cast.windows)
                 or type(request.get("sent")) is not int
                 or not 0 <= time.monotonic_ns() - request["sent"] < 3_000_000_000):

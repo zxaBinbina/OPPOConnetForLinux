@@ -233,12 +233,9 @@ impl Slot {
         live: Option<&Launch>,
         selection: Option<u64>,
     ) -> Result<DataBusMsg> {
-        let info = router
-            .init_info
-            .as_ref()
-            .ok_or_else(|| anyhow!("file transfer unavailable"))?;
         ensure!(
             router.ctrl_sid.is_some()
+                && router.management_ready()
                 && router.usb.is_none()
                 && selection == Some(request.selection)
                 && live.is_some_and(|l| l.instance == request.instance && !l.game)
@@ -246,7 +243,12 @@ impl Slot {
             "no active mirror"
         );
         let sender = sender.to_owned();
-        let inbox = phone_inbox(&info.default_path).to_owned();
+        let inbox = router
+            .init_info
+            .as_ref()
+            .map(|info| phone_inbox(&info.default_path))
+            .unwrap_or(DEFAULT_INBOX)
+            .to_owned();
         let (pending, value) = tokio::time::timeout(
             Duration::from_secs(2),
             tokio::task::spawn_blocking(move || Pending::prepare(request, ticket, sender, inbox)),
@@ -280,7 +282,7 @@ impl Slot {
         let expired = p.task.is_some() && p.created.elapsed() >= WAIT;
         if expired
             || p.ticket.stopped()
-            || router.init_info.is_none()
+            || !router.management_ready()
             || !p.matches(live, selection, screen())
         {
             p.ticket
@@ -308,10 +310,9 @@ impl Slot {
         let value = serde_json::from_slice::<Value>(raw).ok()?;
         let (task, session) = p.claim(&value, &mut self.used)?;
         let result: Result<Vec<u8>> = async {
-            let info = router
-                .init_info
-                .as_ref()
-                .ok_or_else(|| anyhow!("no transfer session"))?;
+            let Some(info) = router.init_info.as_ref() else {
+                return router.begin_app_drop(task, session, peer, local);
+            };
             if router.upload_server.is_none() {
                 router.upload_server = Some(OShareUploadServer::start(info, peer).await?.into());
             }
@@ -332,8 +333,35 @@ impl Slot {
 #[path = "cast_drop_test.rs"]
 mod tests;
 
+#[cfg(test)]
+pub(crate) fn synthetic_task(ticket: Ticket, path: &std::path::Path) -> Result<UploadTask> {
+    let m = fs::metadata(path)?;
+    let request = Request {
+        id: ticket.id().into(),
+        device: "02112233AABB".into(),
+        selection: 1,
+        instance: "0123456789abcdef".into(),
+        rotation: 0,
+        x: 10,
+        y: 20,
+        width: 1080,
+        height: 2160,
+        files: vec![Local {
+            path: path.to_str().unwrap().into(),
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.len(),
+            changed: m.ctime() * 1_000_000_000 + m.ctime_nsec(),
+        }],
+    };
+    let (mut pending, _) = Pending::prepare(request, ticket, "PC".into(), DEFAULT_INBOX.into())?;
+    let req = json!({"api":"websocket.request","sessionId":"0123456789","body":{"method":"downloadFile",
+        "taskId":"-733393020324115031","pcFilePaths":pending.aliases}});
+    Ok(pending.claim(&req, &mut HashSet::new()).unwrap().0)
+}
+
 impl OShareUploadServer {
-    pub(super) async fn enqueue(&self, task: &UploadTask) -> Result<()> {
+    pub(crate) async fn enqueue(&self, task: &UploadTask) -> Result<()> {
         let mut tasks = self.tasks.lock().await;
         ensure!(!tasks.contains_key(&task.task_id), "conflicting transfer");
         if let Some(t) = &task.ticket {

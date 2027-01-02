@@ -20,6 +20,22 @@ PHONE_INBOX = f"{PHONE_ROOT}/Download/OPPO Connect"
 DOWNLOAD_SETTING = "download-directory.json"
 
 
+def verified_version(state):
+    """Version 1 allowed one LAN file. V2 can also bind a folder or a USB link."""
+    version = state.get("verified_download_api")
+    if type(version) is not int or state.get("management_ready") is not True or state.get("file_ready") is not False:
+        return 0
+    if state.get("transport") == "lan" and version == 1:
+        return 1
+    return 2 if state.get("transport") in ("lan", "usb") and version == 2 else 0
+
+
+def independent_upload(state):
+    """Available only on sessions advertising a separate desktop listener."""
+    value = state.get("upload_api")
+    return type(value) is int and value == 1 and verified_version(state) == 2
+
+
 def save_private_json(path: Path, data) -> None:
     fd, temporary = tempfile.mkstemp(prefix=path.stem + ".", dir=path.parent)
     try:

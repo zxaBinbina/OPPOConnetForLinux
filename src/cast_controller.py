@@ -16,7 +16,7 @@ import unicodedata
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
-from native_backend import PROJECT_ROOT
+from native_backend import PROJECT_ROOT, independent_upload
 from cast_preferences import CastPreferences
 from cast_drop import DropBridge
 from cast_shortcuts import CastShortcuts
@@ -207,7 +207,8 @@ class CastController(QObject):
         dirty = windows != self._windows
         self._windows = windows
         self._shortcuts.sync()
-        self._drops.sync(windows if state.get("file_ready") and state.get("transfer_api") == 1 else [])
+        can_send = state.get("file_ready") and state.get("transfer_api") == 1 or independent_upload(state)
+        self._drops.sync(windows if can_send else [])
         status = screen.get("adb_audio") if windows else None
         hint = AUDIO_STATUS.get(status, "") if isinstance(status, str) else ""
         if hint != self._audio_status:

@@ -227,6 +227,56 @@ async fn independent_listener_expires_without_a_callback() {
 }
 
 #[tokio::test]
+async fn app_drop_holds_wire_id_and_session_until_fresh_permission() {
+    isolated_transfer(
+        "oshare::push::tests::app_drop_holds_wire_id_and_session_until_fresh_permission".into(),
+        async {
+            let mut r = setup()?;
+            let q = request("push", 1, "sample", "");
+            fs::write(&q.path, "sample")?;
+            let t = r.transfers.register(&q, DEVICE)?;
+            let task = crate::oshare_transfer::cast_drop::synthetic_task(
+                t.clone(),
+                std::path::Path::new(&q.path),
+            )?;
+            let data = r.begin_app_drop(task, "0123456789".into(), LOCAL.parse()?, LOCAL)?;
+            let req: Value = serde_json::from_slice(&data)?;
+            let cross = next(&mut r, &req, 3)?;
+            let cap = next(&mut r, &cross, 1)?;
+            assert!(r.preparing.is_empty() && r.push.listener.is_none());
+            receive(&mut r, &reply(&cap, json!({})));
+            let (_, job) = r.preparing.join_next().await.unwrap()?;
+            let frame: Value = serde_json::from_slice(&job?)?;
+            assert_eq!(frame["sessionId"], "0123456789");
+            assert_eq!(frame["body"]["method"], "serverstart");
+            let port = frame["body"]["port"].as_u64().unwrap() as u16;
+            let tls = transfer_identity::synthetic_phone(port).await?;
+            let manifest = "/bigmessage?taskId=-733393020324115031";
+            let data = https_get_bytes(tls.clone(), LOCAL, port, manifest).await?;
+            let data: Value = serde_json::from_slice(&data)?;
+            assert!(data["file"][0]["filePath"]
+                .as_str()
+                .unwrap()
+                .starts_with("/OPPOConnect/"));
+            assert!(!data.to_string().contains(&q.path));
+            assert!(https_get_bytes(
+                tls.clone(),
+                LOCAL,
+                port,
+                &format!("/bigmessage?taskId={}", t.id())
+            )
+            .await
+            .is_err());
+            r.cancel_transfer(t.id()).await;
+            assert!(https_get_bytes(tls, LOCAL, port, manifest).await.is_err());
+            assert_eq!(state(&t)?, "cancelled");
+            Ok(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn independent_push_folder_edit_and_revocation() {
     isolated_transfer(
         "oshare::push::tests::independent_push_folder_edit_and_revocation".into(),

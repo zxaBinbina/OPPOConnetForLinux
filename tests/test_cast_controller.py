@@ -400,6 +400,33 @@ class CastWindowTest(unittest.TestCase):
         restored.tick(force=True)
         self.command.assert_not_called()
 
+    def test_viewer_drop_can_use_independent_upload_without_enabling_download(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QPushButton
+        viewer = self._mirror_drop()
+        self.state.update(file_ready=False, management_ready=True, verified_download_api=2, upload_api=1)
+        self.state.pop("transfer_api")
+        self.update(json.loads((self.paths.runtime / "oplus-connectd-screen.json").read_text()))
+        self.ui.poll()
+        self.command.reset_mock()
+        path = self.paths.runtime / "示例.txt"
+        path.write_text("local file")
+        self.assertTrue(self.ui.uploadReady and not self.ui.fileReady)
+        self.assertTrue(self._drag(viewer,path))
+        box = viewer._drop_review
+        box.width_box.setValue(1200)
+        box.height_box.setValue(2400)
+        box.findChild(QPushButton,"drop-app").click()
+        QTest.qWait(110)
+        self.assertIn("已请求投放", viewer.status_label.text())
+        self.command.assert_called_once()
+        self.ui.poll()
+        self.assertEqual(self.ui.transfer_queue.jobs[0]["state"],"waiting")
+        save_private_json(self.paths.runtime / "oplus-connectd-state.json",self.state | dict(upload_api=0))
+        self.ui.poll()
+        self.assertEqual(self.ui.transfer_queue.jobs[0]["state"],"interrupted")
+        self.assertFalse(self._drag(viewer,path))
+
     def test_viewer_drop_rechecks_privacy_replacement_epoch_and_folder_mode(self):
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QPushButton

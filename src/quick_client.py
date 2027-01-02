@@ -18,8 +18,8 @@ from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWebEngineQuick import QtWebEngineQuick
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from native_backend import NativePaths, PROJECT_ROOT, command_output, file_command, send_control
-from native_controller import NativeController, independent_upload
+from native_backend import NativePaths, PROJECT_ROOT, command_output, file_command, send_control, independent_upload
+from native_controller import NativeController
 from app_metadata import APP_ID, APP_NAME, APP_NAME_EN, APP_VERSION
 from video_surface import VideoSurface
 

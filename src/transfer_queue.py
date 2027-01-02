@@ -169,7 +169,7 @@ class TransferQueue:
 
     def cast_drop(self, device, instance, epoch, point, files):
         """This gesture expires with its window. Never queue up an old drop for retry."""
-        if self.ui.active_file_device().casefold() != device or self.ui._selection != epoch:
+        if self.ui.active_file_device(upload=True).casefold() != device or self.ui._selection != epoch:
             raise ValueError("设备已切换")
         if any(j["device"] == device and j["state"] in ACTIVE | {"queued"} for j in self.jobs):
             return "请等当前传输结束后重新拖入"
@@ -266,11 +266,11 @@ class TransferQueue:
         def missing(j):
             if j["device"] in full:
                 return False
-            if j["action"] in PUSH:
+            if j["action"] in PUSH or j["action"] == CAST_DROP:
                 return j["device"] not in upload
             # Only an already dispatched single download can still have a
             # valid one-time confirmation. Never promote a queued download.
-            return j["action"] == CAST_DROP or j["state"] == "queued" or j["device"] not in verified
+            return j["state"] == "queued" or j["device"] not in verified
         self._interrupt(missing)
 
     def _interrupt(self, matches):

@@ -5,7 +5,7 @@
 //! are used. Recheck both settings and the v2 capability on that same control
 //! channel before opening the per-peer desktop listener.
 use super::{ManagementCheck, OShareRouter};
-use crate::oshare_transfer::OShareUploadServer;
+use crate::oshare_transfer::{OShareUploadServer, UploadTask};
 use crate::transfers::{Request, Ticket};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
@@ -20,16 +20,22 @@ enum Step {
     Capability,
 }
 
+enum Source {
+    Local(Request, String),
+    // Already validated by a live drag and the phone's exact alias list.
+    Gesture(UploadTask, String),
+}
+
 struct Pending {
     step: Step,
     id: String,
     issued: Instant,
     sid: u16,
-    request: Request,
+    device: String,
+    source: Source,
     ticket: Ticket,
     local: IpAddr,
     peer: IpAddr,
-    sender: String,
 }
 
 impl Pending {
@@ -42,10 +48,10 @@ impl Pending {
             Step::Capability => ("init.capability.sync", json!({"fileMgrVersion":2000})),
         };
         let mut data = json!({
-            "api":api, "body":body, "deviceId":self.request.device, "sessionId":self.id,
+            "api":api, "body":body, "deviceId":self.device, "sessionId":self.id,
             "header":{"clientVersion":"1.0.0","apilevel":"1"}
         });
-        data["body"]["deviceId"] = json!(self.request.device);
+        data["body"]["deviceId"] = json!(self.device);
         data.to_string().into_bytes()
     }
 }
@@ -116,6 +122,39 @@ impl OShareRouter {
         local: &str,
     ) -> Result<Vec<u8>> {
         request.validate(&self.peer_device_id)?;
+        ensure!(
+            matches!(request.op.as_str(), "push" | "push_edit") && ticket.id() == request.id,
+            "invalid upload"
+        );
+        self.begin_upload_check(
+            Source::Local(request.clone(), sender.into()),
+            ticket,
+            peer,
+            local,
+        )
+    }
+
+    pub(crate) fn begin_app_drop(
+        &mut self,
+        task: UploadTask,
+        session: String,
+        peer: IpAddr,
+        local: &str,
+    ) -> Result<Vec<u8>> {
+        let ticket = task
+            .ticket
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("missing drop ticket"))?;
+        self.begin_upload_check(Source::Gesture(task, session), &ticket, peer, local)
+    }
+
+    fn begin_upload_check(
+        &mut self,
+        source: Source,
+        ticket: &Ticket,
+        peer: IpAddr,
+        local: &str,
+    ) -> Result<Vec<u8>> {
         ticket.check()?;
         self.push.expire();
         let device = crate::discovery::normalize_protocol_device_id(&self.peer_device_id)
@@ -125,8 +164,6 @@ impl OShareRouter {
             self.management_ready()
                 && self.init_info.is_none()
                 && self.ctrl_sid.is_some()
-                && matches!(request.op.as_str(), "push" | "push_edit")
-                && ticket.id() == request.id
                 && self.peer_address == Some(peer)
                 && local.is_ipv4()
                 && peer.is_ipv4()
@@ -149,13 +186,12 @@ impl OShareRouter {
             id: String::new(),
             issued: Instant::now(),
             sid: self.ctrl_sid.unwrap(),
-            request: request.clone(),
+            device,
+            source,
             ticket: ticket.clone(),
             local,
             peer,
-            sender: sender.into(),
         };
-        pending.request.device = device;
         let query = pending.query(Step::Permission);
         self.push.pending = Some(pending);
         Ok(query)
@@ -179,9 +215,7 @@ impl OShareRouter {
         };
         if data["statusCode"] != 0
             || self.peer_address != Some(pending.peer)
-            || !self
-                .peer_device_id
-                .eq_ignore_ascii_case(&pending.request.device)
+            || !self.peer_device_id.eq_ignore_ascii_case(&pending.device)
             || self.ctrl_sid != Some(pending.sid)
             || !matches!(self.management_check, ManagementCheck::Ready)
         {
@@ -233,13 +267,30 @@ impl OShareRouter {
         let server = self.push.listener.clone()?;
         self.push.active = Some(pending.ticket.clone());
         self.push.idle_since = None;
-        self.prepare_upload(
-            &pending.request,
-            &pending.ticket,
-            &pending.sender,
-            &pending.local.to_string(),
-            server,
-        );
+        let local = pending.local.to_string();
+        match pending.source {
+            Source::Local(request, sender) => {
+                self.prepare_upload(&request, &pending.ticket, &sender, &local, server);
+            }
+            Source::Gesture(task, session) => {
+                let message = self.build_ws_serverstart_req(&local, server.port, &session);
+                let ticket = pending.ticket;
+                let usb = self.usb.clone();
+                self.preparing.spawn(async move {
+                    let result = async {
+                        ticket.check()?;
+                        if let Some(link) = usb {
+                            server.temporary_reverse(&link).await?;
+                        }
+                        server.enqueue(&task).await?;
+                        ticket.check()?;
+                        Ok(message)
+                    }
+                    .await;
+                    (ticket, result)
+                });
+            }
+        }
         Some(Vec::new())
     }
 }

@@ -199,6 +199,14 @@ impl OShareRouter {
         self.last_list_path.clear();
     }
 
+    pub async fn fail_transfer(&mut self, ticket: &crate::transfers::Ticket) {
+        ticket.finish("failed", None);
+        self.push.cancel(ticket.id()).await;
+        if let Some(server) = &self.upload_server {
+            server.cancel(ticket.id()).await;
+        }
+    }
+
     pub async fn cancel_transfer(&mut self, id: &str) {
         let Some(ticket) = self.transfers.find(id) else { return; };
         if ticket.stopped() { return; }

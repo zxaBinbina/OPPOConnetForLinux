@@ -877,6 +877,8 @@ async fn serve_datatrans(
                             warn!("OShare upload preparation worker stopped");
                             continue;
                         };
+                        cast_drop.sync(&oshare_router, cast_servers.get(&0).map(|s| &s.launch),
+                            peers.selected(&oshare_router.peer_device_id)).await;
                         if ticket.stopped() { continue; }
                         let sent: anyhow::Result<()> = async {
                             let msg = prepared?;
@@ -887,10 +889,7 @@ async fn serve_datatrans(
                             Ok(())
                         }.await;
                         if sent.is_err() {
-                            ticket.finish("failed", None);
-                            if let Some(server) = &oshare_router.upload_server {
-                                server.cancel(ticket.id()).await;
-                            }
+                            oshare_router.fail_transfer(&ticket).await;
                             warn!("Unable to prepare OShare upload {}", ticket.id());
                         }
                     }
@@ -2621,6 +2620,7 @@ async fn serve_datatrans(
                                                             let cast_reply = if decrypted.is_some() && oshare_router.ctrl_sid == Some(sid) {
                                                                 let local = stream.local_addr().map(|a|a.ip().to_string()).unwrap_or_default();
                                                                 let selection = peers.selected(&oshare_router.peer_device_id);
+                                                                cast_drop.sync(&oshare_router,cast_servers.get(&0).map(|s|&s.launch),selection).await;
                                                                 cast_drop.receive(&mut oshare_router,payload_for_router,&local,peer.ip(),
                                                                     cast_servers.get(&0).map(|s|&s.launch),selection).await
                                                             } else {None};
