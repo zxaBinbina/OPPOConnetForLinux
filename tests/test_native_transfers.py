@@ -158,6 +158,97 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.c.activeTransfers, 0)
         self.assertEqual(self.c.transfers[0]["state"], "done")
 
+    def setup_push(self, transport="lan"):
+        state = dict(device_id="AA", connected=True, selection=7, multi_device=True,
+                     file_ready=False, management_ready=True, verified_download_api=2,
+                     transport=transport, upload_api=1)
+        self.enterContext(patch.object(NativePaths, "backend_available", return_value=True))
+        self.state.write_text(json.dumps(state))
+        self.c.poll()
+        self.c.data.update(files=[dict(name="报告.txt", path=PHONE_ROOT + "/报告.txt", is_dir=False)])
+        self.command.reset_mock()
+        return state
+
+    def test_independent_upload_double_checks_device_epoch_transport_and_capabilities(self):
+        state = self.setup_push()
+        c = self.c
+        self.assertFalse(c._tracked or c.fileReady or c.thumbnails.enabled or c.peer_file_ready("aa"))
+        self.assertTrue(c.uploadReady and c.peer_upload_ready("aa"))
+        file = self.paths.config / "报告.txt"
+        file.write_text("content")
+        urls = [QUrl.fromLocalFile(str(file))]
+        for change in (dict(upload_api=True), dict(upload_api=1.0), dict(upload_api=0), dict(transport="usb"),
+                       dict(verified_download_api=1), dict(device_id="bb"), dict(selection=8),
+                       dict(multi_device=False), dict(management_ready=False), dict(file_ready=True)):
+            self.state.write_text(json.dumps(state | change))
+            self.assertFalse(c.uploadTo(urls, ""))
+        self.state.write_text(json.dumps(state))
+        self.assertFalse(c.uploadTo(urls, PHONE_ROOT + "/Android/data"))
+        self.assertFalse(c.uploadTo(urls, "/root"))
+        c.downloadFiles([0])
+        with self.assertRaises(ValueError):
+            self.queue.add("下载", [PHONE_ROOT + "/报告.txt"])
+        self.command.assert_not_called()
+        self.assertTrue(c.beginDrop())
+        self.assertTrue(c.finishDrop(urls, PHONE_ROOT))
+        command = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+        self.assertEqual((command["op"],command["target"],command["device"]),("push",PHONE_ROOT,"aa"))
+        self.assertNotIn("verify_adb", command)
+        self.status(self.queue.jobs[0], "failed")
+        self.queue.act(self.queue.jobs[0]["id"],"retry")
+        self.assertEqual(self.command.call_count, 2)
+        target = PHONE_ROOT + "/Documents"
+        self.assertTrue(c.beginUpload(target))
+        c.finishUpload(urls)
+        self.assertEqual(self.queue.jobs[0]["target"],target)
+        self.state.write_text(json.dumps(state | dict(upload_api=None)))
+        c.poll()
+        self.assertFalse(c.uploadReady)
+        self.assertTrue(c.verifiedDownloadReady)
+        self.assertEqual([j["state"] for j in self.queue.jobs[:2]],["interrupted"]*2)
+        self.state.write_text(json.dumps(state))
+        c.poll()
+        self.assertEqual(self.command.call_count,2)
+
+    def test_one_phone_can_continue_sending_after_another_initializes(self):
+        state = self.setup_push("usb")
+        selected = dict(device_id="BB", file_ready=True, transfer_api=1, transport="lan")
+        self.queue.add("导入", [str(self.state),str(self.state)])
+        second, first = self.queue.jobs
+        self.state.write_text(json.dumps(dict(connected=True, multi_device=True, selection=8,
+                                              devices=[selected,state], **selected)))
+        self.c.poll()
+        self.assertTrue(self.c.fileReady and self.c.uploadReady)
+        self.assertFalse(self.c.peer_file_ready("aa"))
+        self.assertTrue(self.c.peer_upload_ready("aa"))
+        self.queue.add("导入",[str(self.state)])
+        self.status(first,"done")
+        operations = [json.loads(c.args[0].split(" ",1)[1]) for c in self.command.call_args_list]
+        self.assertEqual([(o["op"],o["device"]) for o in operations],[("push","aa"),("put","bb"),("push","aa")])
+        self.assertEqual(second["state"],"waiting")
+
+    def test_dolphin_independent_send_goes_through_selected_ui_queue_only(self):
+        state=self.setup_push()
+        source = self.paths.config / "文件夹"
+        source.mkdir()
+        with socket.socket(socket.AF_UNIX) as sock, ThreadPoolExecutor(1) as pool:
+            sock.settimeout(3)
+            sock.bind(str(self.paths.runtime / "ui.sock"))
+            sock.listen()
+            with patch.object(NativePaths, "connection_state", return_value=state):
+                submitted = pool.submit(send_files, self.paths, [str(source)])
+                client, _ = sock.accept()
+                with client, client.makefile("rb") as stream:
+                    request = json.loads(stream.readline())
+                    self.assertEqual(request["selection"],7)
+                    with self.assertRaises(ValueError):
+                        enqueue_selections(self.c,request | dict(selection=9))
+                    enqueue_selections(self.c,request)
+                    client.sendall(b'{"ok":true}\n')
+                submitted.result(timeout=3)
+        cmd = json.loads(self.command.call_args.args[0].split(" ",1)[1])
+        self.assertEqual((cmd["op"],cmd["path"]),("push",str(source)))
+
     def test_unverified_transfer_stops_and_waits_for_a_manual_retry(self):
         notices = []
         self.c.toast.connect(notices.append)

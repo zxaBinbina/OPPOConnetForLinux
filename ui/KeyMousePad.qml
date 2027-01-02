@@ -53,7 +53,7 @@ Rectangle {
             Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap; color: Theme.muted; font.pixelSize: 12
             text: pad.link.focused ? "按 F12 返回电脑" :
-                backend.fileReady ? "也可以拖入电脑文件发送至手机" : "文件传输就绪后可拖入文件"
+                backend.uploadReady ? "也可以拖入电脑文件发送至手机" : "文件传输就绪后可拖入文件"
         }
     }
 
@@ -87,6 +87,6 @@ Rectangle {
     }
     FileDropArea {
         id: target
-        enabled: backend.fileReady && !pad.link.focused
+        enabled: backend.uploadReady && !pad.link.focused
     }
 }

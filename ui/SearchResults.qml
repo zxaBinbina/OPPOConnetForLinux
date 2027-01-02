@@ -107,7 +107,7 @@ ColumnLayout {
                 OButton { visible: !!row.entry.path; quiet: true; text: "所在目录"; onClicked: row.act("locate") }
                 OButton {
                     visible: pane.local; quiet: true
-                    text: "发送"; reason: !backend.fileReady ? "手机文件传输尚未就绪" : ""
+                    text: "发送"; reason: !backend.uploadReady ? "手机文件传输尚未就绪" : ""
                     onClicked: row.act("send")
                 }
                 OButton {

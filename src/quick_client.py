@@ -19,7 +19,7 @@ from PySide6.QtWebEngineQuick import QtWebEngineQuick
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from native_backend import NativePaths, PROJECT_ROOT, command_output, file_command, send_control
-from native_controller import NativeController
+from native_controller import NativeController, independent_upload
 from app_metadata import APP_ID, APP_NAME, APP_NAME_EN, APP_VERSION
 from video_surface import VideoSurface
 
@@ -72,14 +72,15 @@ def send_files(paths, files):
     if not state.get("connected"):
         raise OSError(f"未连接到手机，请先打开{APP_NAME}并完成连接。")
     capability = state if state.get("multi_device") else paths.read_json("oplus-connectd-capabilities.json", {})
-    if state.get("multi_device") and state.get("management_ready") and not state.get("file_ready"):
+    push = state.get("multi_device") is True and independent_upload(state)
+    if not push and state.get("multi_device") and state.get("management_ready") and not state.get("file_ready"):
         raise OSError("手机文件管理已连接，文件传输服务尚未就绪。请稍后重试。")
-    if (not capability.get("file_ready") or capability.get("device_id") and
+    if (not (push or capability.get("file_ready")) or capability.get("device_id") and
             str(capability.get("device_id")).casefold() != str(state.get("device_id")).casefold()):
         raise OSError("手机文件服务尚未就绪，请确认手机端已授予文件访问权限。")
     if (state.get("multi_device") or capability.get("transfer_api") == 1) and not state.get("device_id"):
         raise ValueError("请重新选择要接收文件的手机")
-    if capability.get("transfer_api") != 1:
+    if not push and capability.get("transfer_api") != 1:
         target = f"peer {state['device_id']} " if state.get("multi_device") else ""
         send_control(paths, target + file_command("put", files))
         return
@@ -103,7 +104,7 @@ def send_files(paths, files):
 
 def enqueue_selections(controller, request):
     files, device = request.get("files"), request.get("device")
-    if (not controller._tracked or not isinstance(device, str) or not device
+    if (not (controller._tracked or controller.data["independentUpload"]) or not isinstance(device, str) or not device
             or "selection" in request and request["selection"] != controller._selection
             or not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files)):
         raise ValueError("设备或文件列表不可用")
@@ -275,6 +276,7 @@ def main():
             image = window.grabWindow()
             result["screenshot_saved"] = not image.isNull() and image.save(str(args.screenshot))
         result.update(running=controller.running, connected=controller.connected, file_ready=controller.fileReady,
+                      upload_ready=controller.uploadReady,
                       file_count=len(controller.files), memory_rss_mib=None)
         try:
             import psutil

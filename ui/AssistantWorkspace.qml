@@ -325,7 +325,7 @@ ColumnLayout {
                 OButton { text: "复制路径"; quiet: true; onClicked: page.agent.outputAction(output.modelData.id, "path") }
                 OButton {
                     text: "发送到设备"; objectName: "assistantDeliver-" + output.index
-                    reason: backend.fileReady ? "" : "请先连接设备并授权文件传输"
+                    reason: backend.uploadReady ? "" : "请先连接设备并授权文件传输"
                     onClicked: { page.agent.outputAction(output.modelData.id, "send"); results.close() }
                 }
             }

@@ -4,7 +4,7 @@ DropArea {
     property string folder: ""
     signal submitted(bool ok)
     anchors.fill: parent
-    enabled: backend.fileReady && !backend.desktopFiles.dragging
+    enabled: backend.uploadReady && !backend.desktopFiles.dragging
     onEntered: drag => {
         drag.accepted = drag.hasUrls && !drag.formats.includes("application/x-oppo-connect-saved-copy") && Boolean(drag.supportedActions & Qt.CopyAction) && backend.beginDrop()
         if (drag.accepted) drag.accept(Qt.CopyAction)

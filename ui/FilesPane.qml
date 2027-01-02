@@ -43,6 +43,7 @@ Item {
     readonly property var entry: selected.length === 1 ? pane.directory[selected[0]] : null
     readonly property string offline: !backend.connected ? "请先连接手机" : !backend.managementReady ? "请在手机上允许文件访问" : ""
     readonly property string transferReason: offline || (!backend.fileReady ? "手机文件传输服务尚未就绪" : "")
+    readonly property string uploadReason: offline || (!backend.uploadReady ? "手机文件发送服务尚未就绪" : "")
     readonly property var categories: [
         [2048, "最近文件", "2048"], [0, "全部文件", "sn"],
         [-1, "类型", "type"], [1, "图片", "1"], [4, "视频", "4"], [2, "音频", "2"],
@@ -367,7 +368,7 @@ Item {
                 visible: !pane.trash && !pane.searching
                 text: "导入文件 ﹀"
                 objectName: "import"
-                reason: pane.transferReason
+                reason: pane.uploadReason
                 primary: true; font.pixelSize: 12; implicitHeight: 30
                 onClicked: importMenu.open()
                 OMenu {
@@ -618,7 +619,7 @@ Item {
             OText {
                 objectName: "transferPendingHint"
                 visible: backend.managementReady && !backend.fileReady
-                text: "文件传输尚未就绪"
+                text: backend.uploadReady ? "可发送，下载需验证" : "文件传输尚未就绪"
                 color: Theme.muted; font.pixelSize: 12
             }
             OButton {
@@ -654,8 +655,8 @@ Item {
         id: blankMenu
         entries: [
             {key:"refresh", label:"刷新"}, {key:"all", label:"全选", reason: pane.results.length ? "" : "暂无可选文件"},
-            {key:"import", label:"导入电脑文件", reason:pane.trash ? "请先退出最近删除" : pane.transferReason},
-            {key:"folder", label:"导入电脑文件夹", reason:pane.trash ? "请先退出最近删除" : pane.transferReason},
+            {key:"import", label:"导入电脑文件", reason:pane.trash ? "请先退出最近删除" : pane.uploadReason},
+            {key:"folder", label:"导入电脑文件夹", reason:pane.trash ? "请先退出最近删除" : pane.uploadReason},
             {key:"paste", label:"粘贴", reason:pane.folderReason || (backend.clipboardLabel ? "" : "请先复制或剪切手机文件")},
             {key:"new", label:"新建文件夹", reason:pane.folderReason}
         ]

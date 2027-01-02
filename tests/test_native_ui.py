@@ -1394,6 +1394,31 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("clearSelection")
             self.assertTrue(self.item("import").isEnabled())
 
+        def test_management_upload_and_drop_independent_of_full_transfer(self):
+            self.win.resize(880, 620)
+            self.device()
+            state = dict(device_id="AA", connected=True, transport="lan", selection=5, multi_device=True,
+                         file_ready=False, management_ready=True, verified_download_api=2, upload_api=1)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            with patch.object(NativePaths, "backend_available", return_value=True):
+                self.ctrl.poll()
+            self.command.reset_mock()
+            self.click("card-files")
+            self.click("category-0")
+            self.assertTrue(self.item("import").isEnabled())
+            self.assertIn("可发送", self.item("transferPendingHint").property("text"))
+            self.assertFalse(self.ctrl.fileReady)
+            self.screenshot("upload-management")
+            src = self.paths.config / "电脑文件.txt"
+            src.write_text("test")
+            self.assertTrue(self.ctrl.beginDrop())
+            self.assertTrue(self.ctrl.finishDrop([QUrl.fromLocalFile(str(src))], self.ctrl.remotePath))
+            self.click("showTransfers", wait=170)
+            self.assertEqual(self.item("transferButton-0").property("text"),"取消")
+            req = json.loads(self.command.call_args.args[0].split(" ",1)[1])
+            self.assertEqual((req["op"],req["device"],req["path"]),("push","aa",str(src)))
+            self.assertNotIn("verify_adb",req)
+
         def test_single_file_verification_binds_the_visible_selection(self):
             self.win.resize(880, 620)
             self.device()

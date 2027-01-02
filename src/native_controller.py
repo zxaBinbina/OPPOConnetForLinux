@@ -69,6 +69,12 @@ def verified_version(state):
     return 2 if state.get("transport") in ("lan", "usb") and version == 2 else 0
 
 
+def independent_upload(state):
+    """Available only on sessions advertising a separate desktop listener."""
+    value = state.get("upload_api")
+    return type(value) is int and value == 1 and verified_version(state) == 2
+
+
 class NativeController(QObject):
     connectionChanged = Signal()
     connectionAdded = Signal()
@@ -116,6 +122,8 @@ class NativeController(QObject):
     hasPaired = value_property("hasPaired", bool, connectionChanged)
     running = value_property("running", bool, connectionChanged)
     fileReady = value_property("fileReady", bool, connectionChanged)
+    uploadReady = Property(bool, lambda self: self.fileReady or self.data["independentUpload"],
+                           notify=connectionChanged)
     verifiedDownloadReady = value_property("verifiedDownloadReady", bool, connectionChanged)
     verifiedFolderReady = value_property("verifiedFolderReady", bool, connectionChanged)
     managementReady = Property(bool, lambda self: self.fileReady or self.data["managementReady"],
@@ -230,7 +238,8 @@ class NativeController(QObject):
         account = self.account_store.public_state(account_session)
         self.data = dict(multiDevice=False, connecting=False, usbChoices=[], connectionHint="", onlineCount=0,
                          transport="", devices=[], connected=False, hasPaired=False, running=False, fileReady=False,
-                         managementReady=False, verifiedDownloadReady=False, verifiedFolderReady=False, deviceName="手机",
+                         managementReady=False, independentUpload=False, verifiedDownloadReady=False,
+                         verifiedFolderReady=False, deviceName="手机",
                          peer="", computerName=socket.gethostname(), networkName=(interface.ssid or interface.name) if interface else "未连接网络",
                          qrUrl="", status="正在启动连接服务", files=[], recentFiles=[], recentHint="暂无文件",
                          transfers=[], activeTransfers=0, remotePath=PHONE_ROOT, loading=False,
@@ -291,6 +300,7 @@ class NativeController(QObject):
         self._phone_video = PhoneVideo(self)
         self._tracked = False
         self._ready_peers = set()
+        self._upload_peers = set()
         self.transfer_queue = TransferQueue(self)
         self.data.update(self._device_list(False, ""))
         self.process = QProcess(self)
@@ -380,6 +390,8 @@ class NativeController(QObject):
 
     def finished(self, code, _status):
         self.transfer_queue.interrupt()
+        self._ready_peers.clear()
+        self._upload_peers.clear()
         self._phone_video.sync({})
         self._incoming_files.reset()
         self._handled_notices.clear()
@@ -390,7 +402,8 @@ class NativeController(QObject):
         self.update(self.screenChanged, expandActive=False, expandMode=0)
         self._clear_files()
         self.update(self.connectionChanged, **self._device_list(False, ""), running=False,
-                    connected=False, fileReady=False, managementReady=False, verifiedDownloadReady=False, verifiedFolderReady=False,
+                    connected=False, fileReady=False, managementReady=False, independentUpload=False,
+                    verifiedDownloadReady=False, verifiedFolderReady=False,
                     qrUrl="", status=f"连接服务已停止（{code}）")
         self.oshare.abort()
         if self.restart_pending:
@@ -481,8 +494,12 @@ class NativeController(QObject):
         self._tracked = file_ready and capability.get("transfer_api") == 1
         self.thumbnails.enabled = file_ready and capability.get("thumbnail_api") == 1
         self._ready_peers = {key for key, p in online.items() if p.get("file_ready") and p.get("transfer_api") == 1}
+        self._upload_peers = {key for key, p in online.items() if multi and key != device_id and independent_upload(p)}
         verified_downloads = {key for key, p in online.items() if verified_version(p)}
         version = verified_version(state) if multi and management_ready and device_id else 0
+        upload = bool(version and independent_upload(state))
+        if upload:
+            self._upload_peers.add(device_id)
         if version:
             verified_downloads.add(device_id)
         if self._tracked:
@@ -490,7 +507,7 @@ class NativeController(QObject):
         selection = state.get("selection") if multi else None
         switched = self.connected and (self._active_device != device_id or self._selection != selection)
         if switched or self.connected and (not connected or self.managementReady and not management_ready
-                                           or self.fileReady and not file_ready):
+                                           or self.fileReady and not file_ready or self.uploadReady and not (file_ready or upload)):
             self._clear_files()
         self._active_device = device_id
         self._selection = selection
@@ -503,7 +520,8 @@ class NativeController(QObject):
         except OSError:
             pass
         self.update(self.connectionChanged, running=running, connected=connected, fileReady=file_ready,
-                    managementReady=management_ready, verifiedDownloadReady=bool(version), verifiedFolderReady=version == 2,
+                    managementReady=management_ready, independentUpload=upload,
+                    verifiedDownloadReady=bool(version), verifiedFolderReady=version == 2,
                     **self._device_list(connected, device_id, online), peer=state.get("peer", ""), qrUrl=qr,
                     multiDevice=multi, onlineCount=len(online) or int(connected), transport=state.get("transport", ""),
                     status="已连接" if connected else "等待手机连接" if running else "连接服务未运行")
@@ -516,8 +534,7 @@ class NativeController(QObject):
             self.connectionAdded.emit()
         self.transfer_queue.tick()
         self.thumbnails.tick()
-        for peer in {j["device"] for j in self.transfer_queue.jobs} - self._ready_peers - verified_downloads:
-            self.transfer_queue.interrupt(peer)
+        self.transfer_queue.disconnect_unavailable(self._ready_peers, self._upload_peers, verified_downloads)
         self._connection_result(running)
         self.maybe_reconnect()
         if running and self.oshare.state() == QLocalSocket.LocalSocketState.UnconnectedState:
@@ -590,11 +607,15 @@ class NativeController(QObject):
         if self.managementReady and not self.initial_listing_requested and self.oshare.state() == QLocalSocket.LocalSocketState.ConnectedState:
             self.initial_listing_requested = self.request_files(1)
 
-    def active_file_device(self, *, management=False, verified_download=False, verified_folder=False):
+    def active_file_device(self, *, management=False, verified_download=False, verified_folder=False, upload=False):
         state = self.paths.read_json("oplus-connectd-state.json", {})
         device = str(state.get("device_id") or "")
         available = self.managementReady if management else self.fileReady
         allowed = state.get("file_ready") or management and state.get("management_ready") is True
+        if upload and not self.fileReady:
+            available = self.multiDevice and self.uploadReady and self._active_device in self._upload_peers
+            allowed = (state.get("multi_device") is True and independent_upload(state)
+                       and state.get("transport") == self.transport)
         if verified_download or verified_folder:
             available = (self.multiDevice and self.verifiedDownloadReady and not self.fileReady
                          and (not verified_folder or self.verifiedFolderReady))
@@ -947,6 +968,9 @@ class NativeController(QObject):
     def peer_file_ready(self, peer):
         return peer in self._ready_peers
 
+    def peer_upload_ready(self, peer):
+        return self.peer_file_ready(peer) or peer in self._upload_peers
+
     @Slot(str, str)
     def transferAction(self, ident, action):
         try:
@@ -1114,7 +1138,7 @@ class NativeController(QObject):
     @Slot(str, result=bool)
     def beginUpload(self, folder):
         self._upload_target = None
-        if not self.fileReady:
+        if not self.uploadReady:
             self.toast.emit("手机文件传输服务尚未就绪")
             return False
         try:
@@ -1136,20 +1160,20 @@ class NativeController(QObject):
 
     @Slot(result=bool)
     def beginDrop(self):
-        self._drag_target = (self._active_device, self._selection) if self.fileReady else None
+        self._drag_target = (self._active_device, self._selection) if self.uploadReady else None
         return self._drag_target is not None
 
     @Slot("QVariantList", str, result=bool)
     def finishDrop(self, urls, folder):
         target, self._drag_target = self._drag_target, None
-        if not target or not self.fileReady or target != (self._active_device, self._selection):
+        if not target or not self.uploadReady or target != (self._active_device, self._selection):
             self.toast.emit("设备已切换，请重新拖入文件")
             return False
         return self.uploadTo(urls, folder)
 
     @Slot("QVariantList", str, result=bool)
     def uploadTo(self, urls, folder):
-        if not self.fileReady:
+        if not self.uploadReady:
             self.toast.emit("手机文件传输服务尚未就绪" if self.managementReady else "请先连接手机并授予文件访问权限")
             return False
         try:
@@ -1163,7 +1187,7 @@ class NativeController(QObject):
                     raise ValueError("请选择实际文件或文件夹，不能直接发送符号链接")
                 filename = filename.resolve(strict=True)
                 filenames.append(str(filename))
-            if self._tracked:
+            if self._tracked or self.data["independentUpload"]:
                 if self.transfer_queue.add("导入", filenames, folder):
                     self.toast.emit("已加入发送队列")
                     return True
@@ -1280,7 +1304,7 @@ class NativeController(QObject):
                 self._refresh_edit_summary()
                 self.toast.emit(f"等待下载 {pending['name']} 超时，请重试")
 
-        if not self.data["fileReady"]:
+        if not self.uploadReady:
             return
         for key, entry in list(self.watched_edits.items()):
             local_path = Path(key)
@@ -1316,7 +1340,7 @@ class NativeController(QObject):
             if new_hash == entry["sha256"]:
                 continue
             try:
-                if self._tracked:
+                if self._tracked or self.data["independentUpload"]:
                     sent = self.transfer_queue.add("回写", [str(local_path)], entry["remote_path"])
                 else:
                     sent = self.command(edit_upload_command(str(local_path), entry["remote_path"]))

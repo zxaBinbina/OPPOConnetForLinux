@@ -17,6 +17,7 @@ STATES = {
 }
 CAST_DROP = "投放应用"
 ACTIONS = {"下载": "get", "导入": "put", "编辑": "get", "回写": "put_edit", "预览": "get"}
+PUSH = {"导入": "push", "回写": "push_edit"}
 ACTIVE = {"waiting", "running", "confirming", "cancelling"}
 RETRYABLE = {"cancelled", "failed", "timeout", "interrupted", "no_space", "rejected", "unverified"}
 
@@ -115,8 +116,13 @@ class TransferQueue:
         single = verify_adb and not self.ui.fileReady and action == "下载"
         if single and storage_path(paths[0]) != paths[0]:
             raise ValueError("传输路径无效")
-        peer = (self.ui.active_file_device(verified_download=True, verified_folder=bool(folders)) if single
-                else self.ui.active_file_device()).casefold()
+        if single:
+            peer = self.ui.active_file_device(verified_download=True, verified_folder=bool(folders))
+        elif action in PUSH:
+            peer = self.ui.active_file_device(upload=True)
+        else:
+            peer = self.ui.active_file_device()
+        peer = peer.casefold()
         if device and peer != device:
             raise ValueError("设备已切换，请重新选择文件")
         if verify_adb:
@@ -221,9 +227,12 @@ class TransferQueue:
         for j in reversed(self.jobs):
             if j["state"] != "queued" or j["device"] in busy:
                 continue
+            operation = ACTIONS[j["action"]]
             if j["id"] != verify_id and not self.ui.peer_file_ready(j["device"]):
-                continue
-            req = dict(id=j["id"], device=j["device"], op=ACTIONS[j["action"]], path=j["path"], target=j["target"])
+                if j["action"] not in PUSH or not self.ui.peer_upload_ready(j["device"]):
+                    continue
+                operation = PUSH[j["action"]]
+            req = dict(id=j["id"], device=j["device"], op=operation, path=j["path"], target=j["target"])
             if j["id"] == verify_id:
                 req["verify_adb"] = True
             if j.get("folder") and j["action"] == "下载":
@@ -244,9 +253,23 @@ class TransferQueue:
         return self.ui.command(prefix + "cancel_transfer " + job["id"])
 
     def interrupt(self, peer=None):
+        self._interrupt(lambda j: peer is None or j["device"] == peer)
+
+    def disconnect_unavailable(self, full, upload, verified):
+        def missing(j):
+            if j["device"] in full:
+                return False
+            if j["action"] in PUSH:
+                return j["device"] not in upload
+            # Only an already dispatched single download can still have a
+            # valid one-time confirmation. Never promote a queued download.
+            return j["action"] == CAST_DROP or j["state"] == "queued" or j["device"] not in verified
+        self._interrupt(missing)
+
+    def _interrupt(self, matches):
         changed = False
         for j in self.jobs:
-            if j["state"] in ACTIVE | {"queued"} and (peer is None or j["device"] == peer):
+            if j["state"] in ACTIVE | {"queued"} and matches(j):
                 j["state"] = "interrupted"
                 self.activity.pop(j["id"], None)
                 changed = True
@@ -293,7 +316,8 @@ class TransferQueue:
             if action == "verify" and (not single and j["state"] != "unverified"
                                        or PurePosixPath(j["path"]).name != j["name"]):
                 raise ValueError("请重新选择下载项目进行验证")
-            if j["device"] != self.ui._active_device or not (single or self.ui.peer_file_ready(j["device"])):
+            ready = self.ui.peer_upload_ready if j["action"] in PUSH else self.ui.peer_file_ready
+            if j["device"] != self.ui._active_device or not (single or ready(j["device"])):
                 raise ValueError("请先连接并选中原来的设备")
             self.add(j["action"], [j["path"]], j["target"], device=j["device"], verify_adb=action == "verify",
                      folders={j["path"]} if j.get("folder") else ())

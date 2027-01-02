@@ -205,7 +205,7 @@ Window {
             text: "正在远程控制本电脑"; Layout.fillWidth: true; onClicked: mini.openMain("remote")
         }
         OText {
-            visible: backend.fileReady || mini.message.length > 0
+            visible: backend.uploadReady || mini.message.length > 0
             text: mini.message || "将电脑本地文件拖动到此处，可快速发送至手机/平板"
             color: Theme.muted; font.pixelSize: 12
             horizontalAlignment: Text.AlignHCenter; Layout.fillWidth: true

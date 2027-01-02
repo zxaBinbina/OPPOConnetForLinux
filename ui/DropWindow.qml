@@ -7,7 +7,7 @@ Window {
     objectName: "dropWindow"
     required property var preferences
     transientParent: null
-    visible: preferences.dropWindow && backend.fileReady
+    visible: preferences.dropWindow && backend.uploadReady
     flags: Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus
     title: "发送到 " + backend.deviceName
     width: 244

@@ -310,7 +310,7 @@ ApplicationWindow {
             }
         }
         FileDropArea {
-            enabled: backend.fileReady && (window.page === "devices" || (window.page === "files" && backend.fileCategory !== 1001))
+            enabled: backend.uploadReady && (window.page === "devices" || (window.page === "files" && backend.fileCategory !== 1001))
             folder: window.page === "files" && fileLoader.pane ? fileLoader.pane.importPath : ""
             Rectangle {
                 anchors.fill: parent; anchors.margins: 14
