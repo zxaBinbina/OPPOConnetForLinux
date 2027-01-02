@@ -59,6 +59,7 @@ from phone_folders import PhoneFolders
 from screen_request import CAPABILITY, ScreenRequest, restriction
 from cast_export import CastExport
 from nearby_devices import NearbyDevices
+from phone_sync import PhoneSync
 from desktop_files import DesktopFiles
 
 
@@ -113,6 +114,7 @@ class NativeController(QObject):
     screenRequest = Property(QObject, lambda self: self._screen_request, constant=True)
     castExport = Property(QObject, lambda self: self._cast_export, constant=True)
     nearby = Property(QObject, lambda self: self._nearby, constant=True)
+    phoneSync = Property(QObject, lambda self: self._phone_sync, constant=True)
     fileMetadata = Property(QObject, lambda self: self._file_metadata, constant=True)
     phoneFolders = Property(QObject, lambda self: self._phone_folders, constant=True)
     remotePaste = Property(QObject, lambda self: self._remote_paste, constant=True)
@@ -304,6 +306,7 @@ class NativeController(QObject):
         self._screen_request = ScreenRequest(self)
         self._cast_export = CastExport(self)
         self._nearby = NearbyDevices(self)
+        self._phone_sync = PhoneSync(self)
         self._assistant = Assistant(self, account_session)
         self._gateway = Gateway(self)
         self._assistant_pair = AssistantPair(self)
@@ -407,6 +410,7 @@ class NativeController(QObject):
 
     def finished(self, code, _status):
         self._nearby.stop()
+        self._phone_sync.sync({})
         self.transfer_queue.interrupt()
         self._ready_peers.clear()
         self._upload_peers.clear()
@@ -585,6 +589,7 @@ class NativeController(QObject):
         self._cast_export.sync(state, screen_state)
         self._key_mouse.sync(state)
         self._screen_request.sync(state)
+        self._phone_sync.sync(state)
         self._sync_account_state()
         seamless = self.paths.read_json("oplus-connectd-seamless.json", {}) if running else {}
         if not self.data["autoConnect"]:

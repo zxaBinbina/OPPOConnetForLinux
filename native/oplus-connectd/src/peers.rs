@@ -126,7 +126,8 @@ impl Peers {
             .push(json!({"device_id":id, "peer":peer.to_string(),
             "transport":if usb {"usb"} else {"lan"}, "file_ready":false, "management_ready":false,
             "key_mouse_api":1,"kms_drop_api":1,"expand_api":2,"notification_api":2,"handoff_api":1,"cast_drop_api":1,
-            "screen_request_api":1,"cast_export_api":1,"device_type":mobile.kind,"device_name":mobile.name}));
+            "screen_request_api":1,"cast_export_api":1,"sync_request_api":1,
+            "device_type":mobile.kind,"device_name":mobile.name}));
         self.publish(&mut state, first);
         Some(Connection {
             peers: self.clone(),
@@ -158,6 +159,14 @@ impl Peers {
             .first()
             .filter(|p| p["device_id"] == id)
             .map(|_| state.epoch)
+    }
+
+    pub fn can_request_sync(&self, id: &str, epoch: u64, name: &str) -> bool {
+        let state = self.lock();
+        state.epoch == epoch && state.devices.first().is_some_and(|p| {
+            p["device_id"] == id && (p["device_type"] != 10 || name == "clipboard")
+                && p["phone_switches"][name] == false
+        })
     }
 
     pub fn select(&self, id: &str) -> bool {

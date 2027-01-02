@@ -6,7 +6,7 @@ OPanel {
     id: panel
     objectName: "syncPanel"
     title: "内容同步"
-    width: 452
+    width: 524
     height: 426
     signal settings()
     signal showNewFiles()
@@ -24,6 +24,11 @@ OPanel {
             delegate: OButton {
                 id: row
                 required property var modelData
+                readonly property string feature: modelData.route
+                readonly property bool localOn: feature === "handoff" ? backend.appRelay : feature === "new"
+                    ? backend.fileReminders : feature === "clipboard" ? backend.clipboardOn : backend.notificationsOn
+                readonly property bool canRequest: backend.phoneSync.available.includes(feature)
+                readonly property bool waiting: backend.phoneSync.pending === feature
                 objectName: "sync-" + modelData.route
                 width: parent.width; height: 74
                 quiet: true
@@ -45,6 +50,7 @@ OPanel {
                         OText { text: row.modelData.info; color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.Wrap }
                     }
                     OText {
+                        visible: row.localOn && !row.canRequest
                         text: row.modelData.route === "handoff" ? (backend.handoff.items.length
                                ? backend.handoff.items.length + " 条待处理" : backend.appRelay ? "电脑端已开启" : "电脑端未开启")
                                : row.modelData.route === "new" && backend.incomingFiles.items.length
@@ -53,6 +59,23 @@ OPanel {
                                row.modelData.route === "clipboard" ? backend.clipboardOn : backend.notificationsOn)
                                ? "电脑端已开启" : "电脑端未开启"
                         font.pixelSize: 12; color: Theme.muted
+                    }
+                    OButton {
+                        objectName: "enableSync-" + row.feature
+                        visible: !row.localOn || row.canRequest
+                        text: !row.localOn ? "开启电脑端" : row.waiting ? "等待设备确认" : "请求设备开启"
+                        textColor: Theme.blue
+                        font.pixelSize: 13
+                        implicitWidth: 110
+                        reason: row.localOn && backend.phoneSync.pending ? "请先在设备上确认" : ""
+                        hint: row.localOn ? "在当前设备上显示开启确认" : "仅开启电脑端的" + row.text
+                        onClicked: {
+                            if (row.localOn) backend.phoneSync.request(row.feature)
+                            else if (row.feature === "handoff") backend.setAppRelay(true)
+                            else if (row.feature === "new") backend.setFileReminders(true)
+                            else backend.setPreferences(backend.clipboardOn || row.feature === "clipboard",
+                                backend.notificationsOn || row.feature === "notifications", backend.hideDetails)
+                        }
                     }
                     Image { source: Qt.resolvedUrl(officialAssets + Theme.icon("arrow-right")); Layout.preferredWidth: 14; Layout.preferredHeight: 14; Layout.rightMargin: 8 }
                 }

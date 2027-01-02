@@ -1382,6 +1382,36 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             data = json.loads(command.split(" ", 4)[-1])
             self.assertEqual((data["mode"], data["primary"], data["control"], data["audio"]), (2, False, True, False))
 
+        def test_content_sync_separates_local_switches_and_phone_requests(self):
+            self.device()
+            c = self.ctrl
+            c._active_device, c._selection = "020304050607", 12
+            state = dict(connected=True, multi_device=True, device_id=c._active_device, selection=12,
+                         sync_request_api=1, phone_switches=dict(clipboard=False, handoff=False, notifications=True))
+            path = self.paths.runtime / "oplus-connectd-state.json"
+            path.write_text(json.dumps(state))
+            c.update(c.connectionChanged, multiDevice=True, **c._device_list(True, c._active_device, {c._active_device: state}))
+            c.update(c.preferencesChanged, appRelay=False, clipboardOn=True)
+            c.phoneSync.sync(state)
+            self.click("card-sync", wait=165)
+            self.assertEqual(self.item("enableSync-handoff").property("text"), "开启电脑端")
+            self.click("enableSync-handoff")
+            self.assertTrue(c.appRelay)
+            self.command.assert_not_called()
+            self.assertEqual(self.item("enableSync-handoff").property("text"), "请求设备开启")
+            self.screenshot("request-sync")
+            self.click("enableSync-clipboard")
+            self.command.assert_called_once_with("sync_request 12 clipboard")
+            self.assertEqual(self.item("enableSync-clipboard").property("text"), "等待设备确认")
+            self.assertFalse(self.item("enableSync-handoff").isEnabled())
+            self.assertIn("未开启", self.item("phoneSwitch-clipboard").property("text"))
+            state["phone_switches"]["clipboard"] = True
+            c.update(c.connectionChanged, **c._device_list(True, c._active_device, {c._active_device: state}))
+            c.phoneSync.sync(state)
+            QTest.qWait(50)
+            self.assertIn("已开启", self.item("phoneSwitch-clipboard").property("text"))
+            self.assertTrue(self.item("enableSync-handoff").isEnabled())
+
         def test_device_battery_and_switches_follow_selection(self):
             self.device()
             c = self.ctrl

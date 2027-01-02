@@ -304,6 +304,57 @@ class StartupReconnectTests(unittest.TestCase):
         self.assertEqual(c.screenRequest.token, token)
         return state, item
 
+    def test_sync_requests_require_a_current_explicit_off_state_and_phone_receipt(self):
+        c = self.controller
+        c.timer.stop()
+        c.data.update(connected=True, multiDevice=True)
+        c._active_device, c._selection = "020304050607", 5
+        state = dict(connected=True, multi_device=True, selection=5, device_id=c._active_device,
+                     sync_request_api=1, device_type=8, phone_switches=dict(
+                         notifications=True, clipboard=False, new=0, handoff=False))
+        path = self.paths.runtime / "oplus-connectd-state.json"
+        path.write_text(json.dumps(state))
+        sync = c.phoneSync
+        sync.sync(state)
+        self.assertEqual(sync.available, ["clipboard", "handoff"])
+        sync.request("new")
+        sync.request("notifications")
+        sync.request("handoff\nother")
+        sync.request("clipboard")
+        sync.request("handoff")
+        with self.listener.accept()[0] as connection:
+            self.assertEqual(connection.recv(1024), b"peer 020304050607 sync_request 5 clipboard\n")
+        self.assertEqual(sync.pending, "clipboard")
+        self.assertIn("clipboard", sync.available)
+        notices = []
+        c.toast.connect(notices.append)
+        sync.sync(state)
+        self.assertEqual(sync.pending, "clipboard")
+        state["phone_switches"]["clipboard"] = True
+        sync.sync(state)
+        self.assertEqual(sync.pending, "")
+        self.assertEqual(notices, ["设备已开启剪贴板同步"])
+        state["selection"] = 6
+        path.write_text(json.dumps(state))
+        sync.request("handoff")
+        with self.assertRaises(TimeoutError):
+            self.listener.accept()
+        self.assertFalse(sync.available)
+        c._selection = 6
+        state.update(device_type=10, phone_switches=dict(clipboard=False, handoff=False))
+        path.write_text(json.dumps(state))
+        sync.sync(state)
+        self.assertEqual(sync.available, ["clipboard"])
+        with patch("phone_sync.monotonic", return_value=20):
+            sync.request("clipboard")
+            self.assertEqual(sync.pending, "clipboard")
+        with patch("phone_sync.monotonic", return_value=50):
+            sync.sync(state)
+        self.assertEqual(sync.pending, "")
+        self.assertIn("尚未收到", notices[-1])
+        sync.sync(dict(state, sync_request_api=True))
+        self.assertFalse(sync.available)
+
     def test_manual_screen_starts_recheck_the_current_devices_reported_limits(self):
         c = self.controller
         state, _ = self._screen_offer("phone")

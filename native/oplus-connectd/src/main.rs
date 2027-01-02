@@ -1,6 +1,7 @@
 mod paths;
 mod peers;
 mod device_status;
+mod sync_request;
 mod screen_request;
 mod desktop_watch;
 #[cfg(test)]
@@ -845,6 +846,7 @@ async fn serve_datatrans(
             let mut new_files = material_flow::Inbox::default();
             let mut handoffs = handoff::Inbox::default();
             let mut screen_requests = screen_request::Inbox::default();
+            let mut sync_requests = sync_request::Requests::default();
             let mut cast_drop = oshare_transfer::cast_drop::Slot::default();
             let mut exports = cast_export::Inbox::default();
             let mut pending_oshare_raw: Vec<String> = Vec::new();
@@ -1757,6 +1759,17 @@ async fn serve_datatrans(
                                     let frame = oaf::frame_tl_data(oaf::session_id::DATABUS_8, &enc);
                                     if stream.write_all(&frame).await.is_err() { return; }
                                     peers.cast_unlock(id, Some(mode));
+                                }
+                            }
+                            "sync_request" => {
+                                let (Some(cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) else { continue; };
+                                let seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64).unwrap_or(1);
+                                let Some(msg) = sync_requests.prepare(arg, &peers, paths::device_id_bytes(),
+                                    peer_id, std::time::Instant::now(), seq) else { continue; };
+                                if let Ok(enc) = cipher.encrypt_frame(&msg.encode()) {
+                                    let frame = oaf::frame_tl_data(oaf::session_id::DATABUS_8, &enc);
+                                    if stream.write_all(&frame).await.is_err() { break; }
                                 }
                             }
                             "push_ability" => {

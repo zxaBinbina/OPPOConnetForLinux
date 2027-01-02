@@ -42,20 +42,22 @@ fn battery(body: &Value) -> Option<(u8, bool)> {
     (level <= 100).then_some((level as u8, toggle(&body["batteryCharging"])?))
 }
 
+pub const SWITCHES: [(&str, &str); 4] = [
+    ("Notice_AppRelay", "handoff"),
+    ("Notice_ClipBoard", "clipboard"),
+    ("Notice_CrossDevice", "notifications"),
+    ("Notice_MaterialFlow", "new"),
+];
+
 fn capabilities(body: &Value, update: &mut Update) {
-    if body["source"] != "phone" {
+    if !matches!(body["source"].as_str(), Some("phone" | "pad")) {
         return;
     }
     let mut result = json!({});
     let mut fields = serde_json::Map::new();
     // The phone reports 1 for enabled. The PC's outbound Notice_*
     // configuration uses a different encoding and must not be echoed back.
-    for (field, key) in [
-        ("Notice_AppRelay", "handoff"),
-        ("Notice_ClipBoard", "clipboard"),
-        ("Notice_CrossDevice", "notifications"),
-        ("Notice_MaterialFlow", "new"),
-    ] {
+    for (field, key) in SWITCHES {
         if let Some(on) = toggle(&body[field]) {
             result[key] = json!(on);
             fields.insert(field.into(), body[field].clone());
@@ -87,6 +89,7 @@ fn capabilities(body: &Value, update: &mut Update) {
         result["expand"] = json!(matches!(mode, 1000 | 3000));
     }
     if !fields.is_empty() {
+        fields.insert("source".into(), body["source"].clone());
         update.switches = Some(result);
         update.wire_switches = Some(fields);
     }
@@ -152,6 +155,50 @@ pub(crate) fn topic(id: &str, outer: &Value) -> Option<(String, Value)> {
     Some((inner["key"].as_str()?.to_owned(), body))
 }
 
+// DialogActivity replies with type 1, changes made in Android settings
+// use 20 (phone) or 30 (tablet). App relay may omit the inner device ID.
+fn switch_change(id: &str, frame: &Value) -> Option<Update> {
+    if !matches!(
+        frame["dbs_msg_topic"]["dbs_topic_name"].as_str(),
+        Some("Oplus_MacConnect" | "Oplus_PcConnect")
+    ) || frame["dbs_msg_type"] != "msg_normal_topic_data"
+        || !frame["dbs_msg_from_device"]
+            .as_str()?
+            .eq_ignore_ascii_case(id)
+        || frame["dbs_msg_topic"]
+            .get("dbs_topic_tag")
+            .is_some_and(|v| v != 0)
+    {
+        return None;
+    }
+    let inner = nested(&frame["dbs_msg_payload"])?;
+    if !matches!(inner["type"].as_u64(), Some(1 | 20 | 30))
+        || inner.get("deviceId").is_some_and(|v| {
+            !v.as_str()
+                .is_some_and(|s| s.is_empty() || s.eq_ignore_ascii_case(id))
+        })
+    {
+        return None;
+    }
+    let key = inner["key"].as_str()?;
+    let mut update = Update::default();
+    let mut body = if matches!(key, "clipboard_state_active" | "clipboard_state_first_time") {
+        let value = nested(&inner["value"])?;
+        if !value["deviceId"].as_str()?.eq_ignore_ascii_case(id) {
+            return None;
+        }
+        json!({"source":value["source"], "crossdeviceClipboardVersion":value["crossdeviceClipboardVersion"],
+            "Notice_ClipBoard":u8::from(toggle(&value["state"])?)})
+    } else {
+        let (field, _) = SWITCHES.into_iter().find(|(field, _)| *field == key)?;
+        json!({"source":if inner["type"] == 30 {"pad"} else {"phone"},
+            field:u8::from(toggle(&inner["value"])?)})
+    };
+    body["deviceId"] = json!(id);
+    capabilities(&body, &mut update);
+    update.switches.is_some().then_some(update)
+}
+
 pub(crate) fn parse(kind: u8, id: &str, text: &str) -> Option<Update> {
     if text.len() > 32768 || id.is_empty() {
         return None;
@@ -175,6 +222,12 @@ pub(crate) fn parse(kind: u8, id: &str, text: &str) -> Option<Update> {
             update.locked = body["device_screen_locked_status"].as_bool();
         }
         DataBusMsg::MSG_TYPE_DBS | DataBusMsg::MSG_TYPE_DBS_BROADCAST => {
+            if text.contains("Notice_") || text.contains("clipboard_state_") {
+                let frame: Value = serde_json::from_str(text).ok()?;
+                if let Some(delta) = switch_change(id, &frame) {
+                    return Some(delta);
+                }
+            }
             if !text.contains("batteryInfo") && !text.contains("switchStatus") {
                 return None;
             }
