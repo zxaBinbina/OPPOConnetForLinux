@@ -423,6 +423,15 @@ def normalize_file_response(message: dict, path: str, *, recycle_bin: bool = Fal
                 timestamp = datetime.fromisoformat(modified.replace("/", "-")).timestamp()
             except (OverflowError, OSError, ValueError):
                 pass
+            # FileManager.WebFileBean carries milliseconds next to a
+            # minute-only phone-local label. Retain the label for display and
+            # use the precise value for ordering, thumbnails and local copies.
+            millis = str(item.get("dataModified") or "")
+            if len(modified) == 16 and timestamp:
+                if millis.isdecimal() and len(millis) in (10, 13):
+                    timestamp = int(millis) / (1000 if len(millis) == 13 else 1)
+                else:
+                    extra["minuteOnly"] = True
         is_dir = bool(item.get("isDir", item.get("isFolder", item.get("folder", False))))
         is_dir |= str(item.get("fileType", "")).lower() in ("files", "folder", "dir", "directory")
         recycle_id = item.get("recycleId", item.get("id"))

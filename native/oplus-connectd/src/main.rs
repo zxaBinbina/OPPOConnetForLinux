@@ -893,6 +893,7 @@ async fn serve_datatrans(
                             keyboard.as_ref(),selected).await;
                         if ticket.stopped() { continue; }
                         let sent: anyhow::Result<()> = async {
+                            anyhow::ensure!(ticket.accepts_selection(selected), "edit device changed");
                             let msg = prepared?;
                             let sid = oshare_router.ctrl_sid.ok_or_else(|| anyhow::anyhow!("file service offline"))?;
                             let cipher = app_cipher.as_mut().ok_or_else(|| anyhow::anyhow!("disconnected"))?;
@@ -909,6 +910,9 @@ async fn serve_datatrans(
                         oshare_router.expire_requests();
                         phone_video.sync(&oshare_router, &peers);
                         let selected = peers.selected(&oshare_router.peer_device_id);
+                        for id in oshare_router.transfers.stale_edits(selected) {
+                            oshare_router.cancel_transfer(&id).await;
+                        }
                         cast_drop.sync(&mut oshare_router, cast_servers.get(&0).map(|s| &s.launch),
                             keyboard.as_ref(),selected).await;
                         if let Some(s) = expand_session.as_mut() {
@@ -1570,6 +1574,8 @@ async fn serve_datatrans(
                                 let Ok(req) = serde_json::from_str::<transfers::Request>(arg) else { continue; };
                                 let Ok(ticket) = oshare_router.transfers.register(&req, &oshare_router.peer_device_id) else { continue; };
                                 let sent: anyhow::Result<()> = async {
+                                    anyhow::ensure!(ticket.accepts_selection(peers.selected(&oshare_router.peer_device_id)),
+                                                    "edit device changed");
                                     let sid = oshare_router.ctrl_sid.ok_or_else(|| anyhow::anyhow!("file service offline"))?;
                                     let cipher = app_cipher.as_mut().ok_or_else(|| anyhow::anyhow!("disconnected"))?;
                                     let local = stream.local_addr()?.ip().to_string();

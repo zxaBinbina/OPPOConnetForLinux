@@ -22,7 +22,11 @@ class FileWatch(QObject):
     def view(self, active, held):
         self._active, self._held = active, held
         if not active:
-            self.reset()
+            if not self.ui.editChecks.observing():
+                self.reset()
+            else:
+                self.refreshed()
+                self._counts = False
 
     def reset(self):
         if self._lease and self.ui.running and self._lease[:2] == (self.ui._active_device, self.ui._selection):
@@ -49,6 +53,9 @@ class FileWatch(QObject):
                 or not all(isinstance(v, str) and v.startswith("/storage/") and len(v) <= 4096 for v in folders)):
             return True
         # No event data ever goes into the actual model, transfer or editor.
+        ui.editChecks.invalidate(folders)
+        if not self._active:
+            return True
         now = monotonic()
         if not self._counts:
             self._since = now
@@ -61,7 +68,7 @@ class FileWatch(QObject):
 
     def tick(self, state):
         ui = self.ui
-        if not (self._active and ui.connected and ui.multiDevice and ui.managementReady and ui._active_device
+        if not ((self._active or ui.editChecks.observing()) and ui.connected and ui.multiDevice and ui.managementReady and ui._active_device
                 and type(ui._selection) is int and type(state.get("file_watch_api")) is int
                 and state["file_watch_api"] == 1 and ui.oshare.state() == QLocalSocket.ConnectedState):
             self.reset()

@@ -61,6 +61,7 @@ class TransferQueue:
                     "id", "action", "state", "path", "target", "device", "time", "name", "label"))
                 and (job["action"] in ACTIONS or job["action"] == CAST_DROP) and job["state"] in STATES
                 and type(job.get("folder", False)) is bool
+                and type(job.get("guarded", False)) is bool and (not job.get("guarded") or job["action"] == "回写")
                 and (job["action"] != ALBUM or job.get("folder") and album_directory(job["target"]) == job["path"])
                 and ("directory" not in job or valid_download_directory(job["directory"]))
                 and len(job["id"]) == 19 and job["id"].isascii() and job["id"].isdigit()
@@ -87,7 +88,8 @@ class TransferQueue:
                              label=job["label"], state=state, status=text, is_dir=job.get("folder", False),
                              progress=min(1., size / total) if total else -1.,
                              cancel=state in {"queued", "running", "waiting", "confirming"},
-                             retry=state in RETRYABLE and job["action"] != CAST_DROP, saved=bool(job.get("saved")),
+                             retry=state in RETRYABLE and job["action"] != CAST_DROP and not job.get("guarded"),
+                             saved=bool(job.get("saved")),
                              exportable=state == "done" and bool(job.get("savedStamp"))))
         self.ui.update(self.ui.transfersChanged, transfers=rows,
                        activeTransfers=sum(j["state"] in ACTIVE | {"queued"} for j in self.jobs))
@@ -104,9 +106,12 @@ class TransferQueue:
         save_private_json(self.path, self.jobs)
 
     def add(self, action, paths, target="", *, device=None, folders=(), verify_adb=False, on_queued=None,
-            buckets=None):
+            buckets=None, edit_guard=None):
         if not paths:
             return False
+        guarded = edit_guard is not None
+        if guarded and (action != "回写" or len(paths) != 1 or not on_queued):
+            raise ValueError("需要重新核对手机版本")
         if action not in ACTIONS or len(paths) > 200:
             raise ValueError("请分批选择文件，每次最多 200 项")
         if action == ALBUM:
@@ -139,6 +144,8 @@ class TransferQueue:
         else:
             peer = self.ui.active_file_device(album=True) if action == ALBUM else self.ui.active_file_device()
         peer = peer.casefold()
+        if guarded and any(j["device"] == peer and j["state"] in ACTIVE | {"queued"} for j in self.jobs):
+            raise ValueError("请等传输结束后重新核对")
         if device and peer != device:
             raise ValueError("设备已切换，请重新选择文件")
         if verify_adb:
@@ -147,7 +154,7 @@ class TransferQueue:
                 raise ValueError("请等当前设备的传输结束后再验证")
         stamp = time.strftime("%m-%d %H:%M")
         jobs = []
-        dates = {row.get("path"): row.get("modified", "") for row in getattr(self.ui, "files", [])} if action in ("下载", ALBUM) else {}
+        rows = {row.get("path"): row for row in getattr(self.ui, "files", [])} if action in ("下载", ALBUM) else {}
         for name in paths:
             name = validate_line(str(name))
             if not Path(name).is_absolute() or not PurePosixPath(name).name or ".." in PurePosixPath(name).parts:
@@ -165,8 +172,13 @@ class TransferQueue:
                              device=peer, label=self.ui.deviceName, time=stamp, path=name,
                              target=buckets[name] if action == ALBUM else target, state="queued",
                              folder=name in folders, bytes=0, total=0))
-            if name in dates:
-                jobs[-1]["remoteDate"] = dates[name]
+            if name in rows:
+                jobs[-1]["remoteDate"] = rows[name].get("modified", "")
+                jobs[-1]["remoteTime"] = rows[name].get("mtime", 0)
+                if action == ALBUM:
+                    jobs[-1]["photoCount"] = rows[name].get("photoCount", -1)
+            if guarded:
+                jobs[-1]["guarded"] = True
         if jobs:
             self.jobs[0:0] = reversed(jobs)
             if on_queued:
@@ -174,7 +186,8 @@ class TransferQueue:
                 on_queued([job["id"] for job in jobs])
             # A single explicit retry may consult paired wireless debugging.
             # Never persist this choice or attach it to a subsequent request.
-            self.tick(force=True, verify_id=jobs[0]["id"] if verify_adb else None)
+            self.tick(force=True, verify_id=jobs[0]["id"] if verify_adb else None,
+                      edit=(jobs[0]["id"], edit_guard) if guarded else None)
         return True
 
     def cast_drop(self, device, instance, epoch, point, files):
@@ -208,7 +221,7 @@ class TransferQueue:
         return {j["target"] for j in self.jobs if j["device"] == device
                 and j["action"] == "回写" and j["state"] in ACTIVE | {"queued"}}
 
-    def tick(self, *, force=False, verify_id=None):
+    def tick(self, *, force=False, verify_id=None, edit=None):
         now = time.monotonic()
         dirty = force
         busy = set()
@@ -250,7 +263,15 @@ class TransferQueue:
             else:
                 busy.add(j["device"])
         for j in reversed(self.jobs):
-            if j["state"] != "queued" or j["device"] in busy:
+            if j["state"] != "queued":
+                continue
+            if j.get("guarded") and (not edit or j["id"] != edit[0] or j["device"] in busy
+                                     or not self.ui.peer_upload_ready(j["device"])):
+                j["state"] = "interrupted"
+                self.ui.transfer_finished(j)
+                dirty = True
+                continue
+            if j["device"] in busy:
                 continue
             operation = ACTIONS[j["action"]]
             if j["action"] == ALBUM and not self.ui.peer_album_ready(j["device"]):
@@ -263,6 +284,8 @@ class TransferQueue:
                     continue
                 operation = PUSH[j["action"]]
             req = dict(id=j["id"], device=j["device"], op=operation, path=j["path"], target=j["target"])
+            if j.get("guarded") and edit[1]:
+                req["edit_guard"] = edit[1]
             if j["id"] == verify_id:
                 req["verify_adb"] = True
             if j.get("folder") and j["action"] in ("下载", ALBUM):
@@ -346,6 +369,8 @@ class TransferQueue:
                 self.activity[ident] = time.monotonic()
             self.publish()
         if action in ("retry", "verify") and j["state"] in RETRYABLE and j["action"] != CAST_DROP:
+            if j.get("guarded"):
+                raise ValueError("请在文件管理中重新核对手机版本")
             if j["action"] == ALBUM:
                 if action != "retry" or not self.ui.peer_album_ready(j["device"]):
                     raise ValueError("请先恢复原设备的完整传输服务")

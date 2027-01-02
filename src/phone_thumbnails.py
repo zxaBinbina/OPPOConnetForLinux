@@ -51,7 +51,7 @@ def embedded_image(value):
 
 def _key(peer, item):
     path = item.get("cover") if item.get("bucket") else item["path"]
-    return peer, path, item.get("file_id"), item.get("modified"), item.get("size")
+    return peer, path, item.get("file_id"), item.get("modified"), item.get("size"), item.get("mtime")
 
 
 class InlineThumbnails:
@@ -203,7 +203,7 @@ class PhoneThumbnails:
         self.pending = {s: p for s, p in self.pending.items() if p[-1] > now}
         while self.waiting and len(self.pending) < 3:
             key, (index, revision) = self.waiting.popitem(last=False)
-            peer, path, file_id, _, _ = key
+            peer, path, file_id = key[:3]
             if peer != self.ui._active_device or revision != self.ui.fileRevision or not self.enabled:
                 continue
             session = uuid.uuid4().hex

@@ -62,6 +62,7 @@ from cast_export import CastExport
 from nearby_devices import NearbyDevices
 from phone_sync import PhoneSync
 from phone_watch import FileWatch
+from edit_checks import EditChecks, source_time
 from desktop_files import DesktopFiles
 
 
@@ -117,6 +118,7 @@ class NativeController(QObject):
     castExport = Property(QObject, lambda self: self._cast_export, constant=True)
     nearby = Property(QObject, lambda self: self._nearby, constant=True)
     phoneSync = Property(QObject, lambda self: self._phone_sync, constant=True)
+    editChecks = Property(QObject, lambda self: self._edit_checks, constant=True)
     fileWatch = Property(QObject, lambda self: self._file_watch, constant=True)
     fileMetadata = Property(QObject, lambda self: self._file_metadata, constant=True)
     phoneFolders = Property(QObject, lambda self: self._phone_folders, constant=True)
@@ -348,6 +350,7 @@ class NativeController(QObject):
         self.startup_reconnect_attempted = False
         self.pending_edits = {}
         self.watched_edits = {}
+        self._edit_checks = EditChecks(self)
         self.last_remote_check = 0.0
         self.timer = QTimer(self)
         self.timer.setInterval(800)
@@ -516,6 +519,7 @@ class NativeController(QObject):
         self._recent_timeout.stop()
         self._recent_session = None
         self.update(self.recentChanged, recentFiles=[], recentHint="暂无文件")
+        self._edit_checks.reset()
         self.pending_edits.clear()
         self.watched_edits.clear()
         self._refresh_edit_summary()
@@ -563,6 +567,8 @@ class NativeController(QObject):
             self._clear_files()
         self._active_device = device_id
         self._selection = selection
+        if multi and connected:
+            self._edit_checks.observe(state)
         self._phone_video.sync(state)
         qr = ""
         qr_file = self.paths.runtime / "oplus-connectd-qr.svg"
@@ -790,7 +796,7 @@ class NativeController(QObject):
                 continue
             if (self.thumbnails.handle(session, message) or self.workspace.handle(session, message)
                     or self._file_metadata.handle(session, message) or self._cast_export.handle(session, message)
-                    or self._phone_folders.handle(session, message)):
+                    or self._phone_folders.handle(session, message) or self._edit_checks.handle(session, message)):
                 continue
             if session == self._recent_session:
                 if message.get("api", "file.category.query") != "file.category.query":
@@ -1119,6 +1125,8 @@ class NativeController(QObject):
         self._key_mouse.drop.completed(job)
         self._key_mouse.outbound.completed(job)
         action, state = job["action"], job["state"]
+        if job.get("guarded"):
+            self._edit_checks.finished(job)
         if state == "interrupted":
             if action == "编辑" and self.pending_edits.get(job["path"], {}).get("id") == job["id"]:
                 del self.pending_edits[job["path"]]
@@ -1128,7 +1136,7 @@ class NativeController(QObject):
             self._support.record("sent" if action in ("回写", "导入", "投放应用") else "received")
         elif state != "cancelled":
             self._support.record("failed")
-        if job["device"] != self._active_device:
+        if job["device"] != self._active_device or job.get("guarded") and state != "done":
             return
         if state == "done" and action in ("导入", "回写", "投放应用"):
             self._file_metadata.refresh()
@@ -1178,12 +1186,13 @@ class NativeController(QObject):
                     if len(raw) > 262144:
                         text += "\n…（仅预览前 256 KB）"
                 self.previewReady.emit(kind, path.name, QUrl.fromLocalFile(str(path)).toString(), text)
-            elif action == "编辑" and self.canOpenFile(path.name) and self.watch_local_edit(path, job["path"], job["name"]):
+            elif action == "编辑" and self.canOpenFile(path.name) and self.watch_local_edit(
+                    path, job["path"], job["name"], pending.get("sourceTime"), pending.get("editPolicy")):
                 if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
                     self.watched_edits.pop(str(path), None)
                     self._refresh_edit_summary()
                     self.toast.emit("无法打开编辑器，请检查默认应用")
-        except OSError as error:
+        except (OSError, ValueError) as error:
             self.toast.emit(str(error))
 
     @Slot(int)
@@ -1403,10 +1412,13 @@ class NativeController(QObject):
         return digest.hexdigest()
 
     def _refresh_edit_summary(self):
+        self._edit_checks.refresh()
         count = len(self.watched_edits)
         names = [entry["name"] for entry in self.watched_edits.values()]
         label = ""
-        if count == 1:
+        if self._edit_checks.issues:
+            label = f"{len(self._edit_checks.issues)} 个文件已暂停自动回写"
+        elif count == 1:
             label = f"正在监听编辑回写：{names[0]}（保存后自动同步回手机）"
         elif count > 1:
             label = f"正在监听 {count} 个文件的编辑回写：{names[0]} 等"
@@ -1415,18 +1427,25 @@ class NativeController(QObject):
             label = f"正在下载待编辑文件：{first}"
         self.update(self.editsChanged, watchedEditCount=count, watchedEditLabel=label)
 
-    def watch_local_edit(self, local_path: Path, remote_path: str, name: str | None = None) -> bool:
+    def watch_local_edit(self, local_path: Path, remote_path: str, name: str | None = None,
+                         source_time=None, policy=None) -> bool:
         if local_path.is_symlink() or not local_path.is_file() or not self.canOpenFile(local_path.name):
             return False
+        required = self._edit_checks.policy() if policy is None else policy
         stat = local_path.stat()
-        self.watched_edits[str(local_path)] = {
+        entry = {
             "remote_path": remote_path,
             "name": name or PurePosixPath(remote_path).name or local_path.name,
             "mtime_ns": stat.st_mtime_ns,
+            "ctime_ns": stat.st_ctime_ns,
             "size": stat.st_size,
-            "sha256": self.file_digest(local_path),
+            "sha256": None if required else self.file_digest(local_path),
         }
+        self._edit_checks.start(local_path, entry, source_time, required)
+        self.watched_edits[str(local_path)] = entry
         self._refresh_edit_summary()
+        if entry.get("check"):
+            self._edit_checks.tick()
         return True
 
     def check_edit_watches(self):
@@ -1453,7 +1472,10 @@ class NativeController(QObject):
 
         if not self.uploadReady:
             return
+        self._edit_checks.tick()
         for key, entry in list(self.watched_edits.items()):
+            if entry.get("check"):
+                continue
             local_path = Path(key)
             if local_path.is_symlink():
                 self.watched_edits.pop(key, None)
@@ -1507,9 +1529,12 @@ class NativeController(QObject):
                 return
         if remote_path in self.pending_edits:
             return
+        policy = self._edit_checks.policy()
 
         def registered(ids):
-            self.pending_edits[remote_path] = {"tracked": True, "name": PurePosixPath(remote_path).name, "id": ids[0]}
+            mtime = next((source_time(row) for row in self.files if row.get("path") == remote_path), None)
+            self.pending_edits[remote_path] = {"tracked": True, "name": PurePosixPath(remote_path).name,
+                                               "id": ids[0], "sourceTime": mtime, "editPolicy": policy}
             self._refresh_edit_summary()
 
         self.transfer_queue.add("编辑", [remote_path], verify_adb=verify, on_queued=registered)
@@ -1559,8 +1584,9 @@ class NativeController(QObject):
 
     @Slot()
     def stopEditWatches(self):
+        self._edit_checks.reset()
         for job in self.transfer_queue.jobs:
-            if job["action"] == "编辑" and job["device"] == self._active_device:
+            if (job["action"] == "编辑" or job.get("guarded")) and job["device"] == self._active_device:
                 self.transfer_queue.act(job["id"], "cancel")
         self.pending_edits.clear()
         self.watched_edits.clear()
@@ -1919,6 +1945,7 @@ class NativeController(QObject):
 
     def shutdown(self):
         self.timer.stop()
+        self._edit_checks.shutdown()
         self._file_watch.reset()
         self._nearby.stop()
         self._phone_video.stop()

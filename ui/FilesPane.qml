@@ -56,7 +56,7 @@ Item {
     readonly property bool observing: visible && !searching && !!Window.window && Window.window.visible
         && Window.window.visibility !== Window.Minimized
     readonly property bool deferUpdates: selected.length > 0 || editingPath || phoneDialog.visible ||
-        destination.visible || view.dragging || !view.atYBeginning
+        destination.visible || editReview.visible || view.dragging || !view.atYBeginning
     function updateWatch() { if (backend) backend.fileWatch.view(observing, deferUpdates) }
     onObservingChanged: updateWatch()
     onDeferUpdatesChanged: updateWatch()
@@ -169,6 +169,7 @@ Item {
     Shortcut { sequence: "F2"; enabled: pane.actionKeys && !!pane.entry && !pane.trash; onActivated: pane.operate("rename") }
     Shortcut { sequence: "Delete"; enabled: pane.actionKeys; onActivated: pane.operate(pane.trash ? "purge" : "delete") }
     PhoneFileDialog { id: phoneDialog }
+    EditReview { id: editReview }
     PhoneFolders { id: destination }
     onSearchingChanged: if (!searching) {
         scope = "phone"
@@ -502,6 +503,12 @@ Item {
             visible: backend.watchedEditLabel.length > 0
             Layout.fillWidth: true; Layout.leftMargin: 16; Layout.rightMargin: 12
             OText { Layout.fillWidth: true; text: backend.watchedEditLabel; font.pixelSize: 12; color: Theme.blue }
+            OButton {
+                visible: backend.editChecks.issues.length > 0
+                objectName: "editResolve"
+                text: "核对版本"; quiet: true; textColor: Theme.blue
+                onClicked: editReview.open()
+            }
             OButton { text: "停止监听"; quiet: true; onClicked: backend.stopEditWatches() }
         }
         RowLayout {

@@ -139,6 +139,8 @@ class DesktopFiles(QObject):
                 continue
             path = local_copy(queue, job)
             if (path and job.get("remoteDate", "") == item.get("modified", "")
+                    and job.get("remoteTime", 0) == item.get("mtime", 0)
+                    and (action != ALBUM_DOWNLOAD or job.get("photoCount", -1) == item.get("photoCount", -1))
                     and (item["is_dir"] or not item.get("size") or job["savedStamp"][3] == item["size"])):
                 found[remote] = path
             else:

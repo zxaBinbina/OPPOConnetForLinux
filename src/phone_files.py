@@ -257,6 +257,8 @@ class FileWorkspace:
                 hit["searchSource"] |= item["searchSource"]
                 if not hit["mtime"] and item["mtime"]:
                     hit["mtime"], hit["modified"] = item["mtime"], item["modified"]
+                    if item.get("minuteOnly"):
+                        hit["minuteOnly"] = True
                 if hit["file_id"] == "thum":
                     hit["file_id"] = item["file_id"]
         except ValueError as error:

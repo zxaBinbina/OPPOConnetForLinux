@@ -18,7 +18,7 @@ class NativeUiTests(unittest.TestCase):
         # Initialize the WebEngine and software scene graph before Qt startup
         # in a dedicated process, independent of the controller test order.
         result = subprocess.run([sys.executable, __file__, "--qt"], cwd=ROOT,
-                                capture_output=True, text=True, timeout=150)
+                                capture_output=True, text=True, timeout=210)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
@@ -1512,6 +1512,87 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("menu-delete", wait=170)
             self.click("confirmAction")
             self.command.assert_called_with("forget BB")
+
+        def test_edit_review_keeps_conflicting_versions_and_revokes_old_confirmation(self):
+            self.device()
+            c = self.ctrl
+            c._active_device, c._selection, c._tracked = "aa", 3, True
+            c._ready_peers = {"aa"}
+            c.update(c.connectionChanged, managementReady=True, multiDevice=True)
+            state = dict(device_id="AA", connected=True, file_ready=True, selection=3, multi_device=True,
+                         transfer_api=1, file_watch_api=1)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            self.click("card-files")
+            path = self.paths.downloads / "项目说明 (1).txt"
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"local")
+            remote = "/storage/emulated/0/Documents/项目说明.txt"
+            sender = self.enterContext(patch.object(c, "write_file_request", return_value=True))
+            self.command.reset_mock()
+            self.assertTrue(c.watch_local_edit(path, remote))
+            def update(size):
+                req = sender.call_args.args[0]
+                info = dict(filePath=remote, fileType="unknown", fileSize=size, lastModifyDate="2027/01/01 17:11:00")
+                c.editChecks.handle(req["sessionId"], dict(api=req["api"], deviceId="AA", statusCode=200,
+                                                          result={"result":[info]}))
+                QTest.qWait(110)
+            update(37)
+            self.click("editResolve",wait=180)
+            self.screenshot("edit-review")
+            self.click("editReplace")
+            self.assertEqual(self.item("editReplace").property("text"), "确认覆盖")
+            self.assertFalse(self.item("editReplace").isEnabled())
+            self.click("editReplace", wait=720)
+            self.assertTrue(self.item("editReplace").isEnabled())
+            self.screenshot("edit-confirm")
+            self.assertEqual(sender.call_count, 1)
+            self.command.assert_not_called()
+            self.click("editReplace",wait=170)
+            self.command.assert_not_called()
+            update(38)
+            self.click("editResolve",wait=180)
+            self.assertEqual(self.item("editReplace").property("text"), "使用电脑版本")
+            self.click("editKeepLocal",wait=180)
+            self.command.assert_not_called()
+            self.assertFalse(c.watched_edits)
+            self.assertEqual(path.read_bytes(),b"local")
+
+        def test_edit_conflict_on_independent_channel_requires_new_single_download_consent(self):
+            self.device()
+            c = self.ctrl
+            c._active_device, c._selection, c._tracked = "aa", 3, False
+            c._ready_peers = set()
+            c._upload_peers = {"aa"}
+            c.update(c.connectionChanged, fileReady=False, managementReady=True, multiDevice=True,
+                     independentUpload=True, verifiedDownloadReady=True, transport="lan")
+            state = dict(device_id="AA", connected=True, file_ready=False, selection=3, multi_device=True,
+                         transport="lan", upload_api=1, verified_download_api=2, management_ready=True,
+                         file_watch_api=1, edit_guard_api=1)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            self.click("card-files")
+            path = self.paths.downloads / "说明.txt"
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"local")
+            remote = "/storage/emulated/0/Documents/说明.txt"
+            sender = self.enterContext(patch.object(c, "write_file_request", return_value=True))
+            self.command.reset_mock()
+            self.assertTrue(c.watch_local_edit(path, remote))
+            req = sender.call_args.args[0]
+            info = dict(filePath=remote, fileType="unknown", fileSize=16, lastModifyDate="2027/01/01 17:11:00")
+            c.editChecks.handle(req["sessionId"], dict(api=req["api"], deviceId="AA", statusCode=0,
+                                                      result={"result":[info]}))
+            QTest.qWait(100)
+            self.click("editResolve", wait=180)
+            self.click("editKeepPhone", wait=180)
+            self.assertIn("仅限本次", self.item("verifiedDescription").property("text"))
+            self.assertEqual(self.item("verifiedName").property("text"), "说明.txt")
+            self.command.assert_not_called()
+            self.click("verifyAndRetry", wait=150)
+            body = json.loads(self.command.call_args.args[0].removeprefix("transfer "))
+            self.assertEqual((body["path"], body["op"], body["verify_adb"]), (remote, "get", True))
+            self.assertNotIn("verify_adb", c.transfer_queue.path.read_text())
+            self.assertTrue(c.editChecks.issues)
+            self.assertEqual(path.read_bytes(), b"local")
 
         def test_save_album_never_targets_a_cover_or_a_whole_directory(self):
             from native_backend import normalize_file_response, PHONE_ROOT

@@ -149,6 +149,9 @@ class QueueTests(unittest.TestCase):
             files.selection(None, [0], self.c.fileRevision, "copy")
             send.assert_called_once_with(None, [saved], "copy")
             send.reset_mock()
+            self.c.data["files"][0]["mtime"] = 1800000000.5
+            self.assertFalse(files._copies("aa", self.c.files[:1])[0])
+            self.c.data["files"][0].pop("mtime")
             self.c.data["files"][0]["modified"] = "later"
             files.selection(None, [0], self.c.fileRevision, "copy")
             self.c.data["files"][0]["modified"] = ""
@@ -553,6 +556,285 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(self.c.transfers[0]["status"], hint)
             self.assertTrue(self.c.transfers[0]["retry"])
         self.assertEqual(self.c.activeTransfers, 0)
+
+    def guard_fixture(self, *, guarded_upload=True):
+        self.remote = PHONE_ROOT + "/报告.txt"
+        self.local = self.paths.downloads / "报告 (1).txt"
+        self.local.write_text("original")
+        self.c._selection = 8
+        self.c.data.update(managementReady=True, multiDevice=True)
+        state = dict(connected=True, multi_device=True, device_id="AA", selection=8, file_watch_api=1,
+                     file_ready=True, management_ready=True, transfer_api=1)
+        if guarded_upload:
+            state["edit_guard_api"] = 1
+        self.state.write_text(json.dumps(state))
+        self.queries = []
+        self.enterContext(patch.object(self.c, "write_file_request", side_effect=lambda q: self.queries.append(q) or True))
+        self.now = 10
+        self.enterContext(patch("edit_checks.time.monotonic", side_effect=lambda: self.now))
+        self.assertTrue(self.c.watch_local_edit(self.local,self.remote))
+        self.assertEqual(self.queries[0]["body"], dict(deviceId="AA",list=[self.remote]))
+        self.assertEqual(self.queries[0]["api"], "file.info.search")
+        self.checks = self.c.editChecks
+        return state
+
+    def guard_reply(self, size=8, seconds=1, **changes):
+        req = self.queries.pop(0)
+        data = [dict(filePath=self.remote, fileType="unknown", fileSize=size,
+                     lastModifyDate=f"2026/12/31 23:10:{seconds:02d}")]
+        reply = dict(api=req["api"], sessionId=req["sessionId"], deviceId="aa", statusCode=200,
+                     result={"result":json.dumps(data)}) | changes
+        self.c.oshare.readAll = lambda: (json.dumps(reply)+"\n").encode()
+        self.c.read_oshare()
+        return reply
+
+    def guard_save(self, content="local edit"):
+        self.local.write_text(content)
+        self.c.check_edit_watches()
+        self.assertFalse(self.queries)
+        self.now += 2
+        self.c.check_edit_watches()
+
+    def test_phone_list_minute_labels_and_numeric_millis_match_oshare_detail_seconds(self):
+        from native_backend import normalize_file_response
+        from edit_checks import source_time
+        self.guard_fixture()
+        for timestamp, seconds, conflict in [(None, 37, False), (1_800_000_037_123, 37, False),
+                                             (1_800_000_037_123, 38, True)]:
+            self.c.stopEditWatches()
+            self.queries.clear()
+            row = dict(filePath=self.remote, fileSize=8, lastModifyDate="2026/12/31 23:10", dataModified=timestamp)
+            item, = normalize_file_response({"result": [row]}, PHONE_ROOT)
+            if timestamp:
+                self.assertEqual(item["mtime"], timestamp / 1000)
+            self.assertTrue(self.c.watch_local_edit(self.local, self.remote, source_time=source_time(item)))
+            self.guard_reply(seconds=seconds)
+            self.assertEqual(bool(self.checks.issues), conflict)
+        self.command.assert_not_called()
+
+    def test_edited_versions_are_checked_before_each_save_and_after_mobile_confirmation(self):
+        self.guard_fixture()
+        self.guard_reply()
+        self.guard_save()
+        self.command.assert_not_called()
+        reply = self.guard_reply()
+        self.assertEqual(self.command.call_count,1)
+        body = json.loads(self.command.call_args.args[0].removeprefix("transfer "))
+        st = self.local.stat()
+        self.assertEqual(body["edit_guard"], dict(selection=8, dev=st.st_dev, ino=st.st_ino,
+            ctime=list(divmod(st.st_ctime_ns,10**9)), mtime=list(divmod(st.st_mtime_ns,10**9)), size=st.st_size))
+        self.assertNotIn("edit_guard", self.queue.path.read_text())
+        self.c.read_oshare()
+        self.assertEqual(self.command.call_count,1)
+        first = self.queue.jobs[0]
+        self.assertTrue(first["guarded"])
+        self.assertEqual(first["target"],self.remote)
+        self.guard_save("newer")
+        self.assertFalse(self.queries)
+        self.status(first,"done",10)
+        self.now += 2
+        self.checks.tick()
+        self.guard_reply(size=10,seconds=2)
+        self.now += 2
+        self.checks.tick()
+        self.guard_reply(size=10,seconds=2)
+        self.assertEqual(self.command.call_count,2)
+        self.assertFalse(self.checks.issues)
+        second = self.queue.jobs[0]
+        self.status(second,"failed")
+        self.assertTrue(self.checks.issues)
+        self.assertFalse(self.c.transfers[0]["retry"])
+        with self.assertRaises(ValueError):
+            self.queue.act(second["id"],"retry")
+        self.assertNotEqual(reply["sessionId"],second["id"])
+
+    def test_edit_conflict_requires_fresh_both_sides_before_explicit_overwrite(self):
+        self.guard_fixture()
+        self.guard_reply()
+        self.guard_save()
+        self.guard_reply(size=12, seconds=2)
+        self.assertIn("暂停",self.c.watchedEditLabel)
+        first = self.checks.issues[0]
+        self.assertTrue(first["canReplace"])
+        self.assertTrue(self.checks.resolve(first["id"], "replace"))
+        self.assertFalse(self.checks.resolve(first["id"], "replace"))
+        self.guard_reply(size=12, seconds=3)
+        self.command.assert_not_called()
+        second = self.checks.issues[0]
+        self.assertNotEqual(first["id"],second["id"])
+        self.assertTrue(self.checks.resolve(second["id"],"replace"))
+        self.guard_reply(size=12, seconds=3)
+        self.command.assert_called_once()
+        self.assertEqual(self.queue.jobs[0]["action"], "回写")
+
+    def test_editor_keeps_local_file_if_issue_skipped_or_target_changes(self):
+        self.guard_fixture()
+        self.guard_reply()
+        self.checks.invalidate([PHONE_ROOT])
+        self.now+=2
+        self.checks.tick()
+        self.guard_reply(size=9)
+        token = self.checks.issues[0]["id"]
+        self.local.write_text("more changes")
+        self.assertFalse(self.checks.resolve(token, "replace"))
+        self.command.assert_not_called()
+        item = self.checks.issues[0]
+        self.assertFalse(item["canReplace"])
+        self.assertTrue(self.checks.resolve(item["id"],"download"))
+        self.assertEqual(self.queue.jobs[0]["action"],"下载")
+        self.assertTrue(self.checks.resolve(item["id"],"keep"))
+        self.assertFalse(self.checks.issues)
+        self.assertFalse(self.c.watched_edits)
+        self.assertEqual(self.local.read_text(),"more changes")
+
+    def test_failed_timed_out_and_wrong_device_lookups_never_resume_a_write(self):
+        state = self.guard_fixture()
+        wrong = self.guard_reply(deviceId="bb")
+        self.assertFalse(self.checks.issues)
+        self.now += 13
+        self.checks.tick()
+        token = self.checks.issues[0]["id"]
+        self.assertFalse(self.checks.resolve(token,"replace"))
+        self.assertTrue(self.checks.resolve(token,"check"))
+        self.assertNotEqual(wrong["sessionId"], self.queries[0]["sessionId"])
+        self.guard_reply(result={"result":[]})
+        self.assertFalse(self.checks.issues[0]["canReplace"])
+        self.assertTrue(self.checks.resolve(self.checks.issues[0]["id"],"check"))
+        self.state.write_text(json.dumps(state|dict(selection=9)))
+        self.guard_reply()
+        self.assertTrue(self.checks.issues)
+        self.command.assert_not_called()
+        self.c._clear_files()
+        self.assertFalse(self.checks.issues)
+        self.assertFalse(self.c.watched_edits)
+
+    def test_late_detail_after_stopping_or_cancelling_is_not_an_upload(self):
+        self.guard_fixture()
+        self.guard_reply()
+        self.guard_save("new text")
+        self.assertTrue(self.queries)
+        self.c.stopEditWatches()
+        self.guard_reply()
+        self.command.assert_not_called()
+        self.assertFalse(self.c.watched_edits)
+
+    def test_editor_download_cannot_lose_protection_on_an_unreadable_backend_snapshot(self):
+        state = self.guard_fixture()
+        self.c.stopEditWatches()
+        self.queries.clear()
+        self.c.editFile(0)
+        job = self.queue.jobs[0]
+        self.assertEqual(self.c.pending_edits[self.remote]["editPolicy"], 2)
+        self.state.write_text("{}")
+        with patch("native_controller.QDesktopServices.openUrl", return_value=True):
+            self.status(job, "done", saved=self.local.name)
+        self.assertTrue(self.checks.issues)
+        self.assertFalse(self.queries)
+        self.command.reset_mock()
+        for change in (dict(selection=True), dict(connected=1), dict(edit_guard_api=0),
+                       dict(multi_device=False), dict(transfer_api=True)):
+            self.state.write_text(json.dumps(state | change))
+            self.assertFalse(self.checks.resolve(self.checks.issues[0]["id"], "check"))
+        self.state.write_text(json.dumps(state))
+        self.assertTrue(self.checks.resolve(self.checks.issues[0]["id"], "check"))
+        self.guard_reply()
+        self.assertFalse(self.checks.issues)
+        self.command.assert_not_called()
+
+    def test_guarded_editor_waits_for_atomic_saves_but_pauses_on_disappearance_or_links(self):
+        self.guard_fixture()
+        self.guard_reply()
+        self.local.unlink()
+        self.checks.tick()
+        self.now += 1
+        self.local.write_bytes(b"original")
+        self.checks.tick()
+        self.now += 1
+        self.checks.tick()
+        self.guard_reply()
+        self.assertFalse(self.checks.issues)
+        self.local.unlink()
+        self.checks.tick()
+        self.now += 4
+        self.checks.tick()
+        self.assertIn("删除", self.checks.issues[0]["reason"])
+        other = self.paths.downloads / "not-selected.txt"
+        other.write_text("unrelated")
+        self.local.symlink_to(other)
+        self.assertTrue(self.checks.resolve(self.checks.issues[0]["id"],"check"))
+        self.assertFalse(self.checks.issues[0]["canReplace"])
+        self.assertFalse(self.queries)
+        self.command.assert_not_called()
+
+    def test_guarded_upload_cannot_be_deferred_until_phone_returns(self):
+        self.guard_fixture()
+        self.guard_reply()
+        self.guard_save()
+        with patch.object(self.c, "peer_upload_ready", return_value=False):
+            self.guard_reply()
+        self.assertEqual(self.queue.jobs[0]["state"], "interrupted")
+        self.assertTrue(self.checks.issues)
+        self.queue.tick()
+        self.command.assert_not_called()
+
+    def test_empty_guarded_edit_is_debounced_even_with_directory_changes(self):
+        self.guard_fixture(guarded_upload=False)
+        self.guard_reply()
+        self.local.write_bytes(b"")
+        self.checks.tick()
+        for _ in range(3):
+            self.checks.invalidate([PHONE_ROOT])
+            self.now += .4
+            self.checks.tick()
+        self.assertFalse(self.queries)
+        self.now += .5
+        self.checks.invalidate([PHONE_ROOT])
+        self.checks.tick()
+        self.guard_reply()
+        self.assertNotIn("edit_guard", self.command.call_args.args[0])
+        self.assertEqual(self.queue.jobs[0]["state"], "waiting")
+
+    def test_mobile_change_checks_survive_leaving_the_file_page_only_for_active_edits(self):
+        from PySide6.QtNetwork import QLocalSocket
+        state = self.guard_fixture()
+        self.guard_reply()
+        w = self.c.fileWatch
+        self.c.data["running"] = True
+        self.c.oshare.state = lambda: QLocalSocket.ConnectedState
+        w.view(True, False)
+        w.tick(state)
+        w.view(False, False)
+        w.tick(state)
+        self.assertEqual(self.command.call_count, 1)
+        start = self.command.call_args.args[0]
+        self.assertTrue(start.endswith(" on"))
+        event = dict(api="file.recently.list", changedFolders=[PHONE_ROOT], selection=8, deviceId="aa")
+        self.assertTrue(w.handle(event))
+        self.assertFalse(w.dirty)
+        self.now += 1
+        self.checks.tick()
+        self.guard_reply(size=10)
+        self.assertEqual(len(self.checks.issues),1)
+        w.tick(state)
+        self.command.assert_called_with(start.removesuffix("on")+"off")
+
+    def test_large_replacement_is_compared_off_thread_before_phone_lookup(self):
+        self.guard_fixture()
+        self.guard_reply()
+        self.local.write_bytes(b"A" * (2**20))
+        self.checks.tick()
+        self.now += 2
+        self.checks.tick()
+        g = self.c.watched_edits[str(self.local)]["check"]
+        self.assertFalse(self.queries)
+        self.assertTrue(g.hashing)
+        digest = g.hashing[1].result(timeout=8)
+        self.checks.tick()
+        self.assertEqual(g.pending[-1], digest)
+        self.local.write_bytes(b"B" * (2**20))
+        self.guard_reply()
+        self.command.assert_not_called()
+        self.assertIsNone(g.sending)
 
     def test_edit_duplicate_name_uses_committed_copy_and_writeback_target(self):
         original = self.paths.downloads / "报告.txt"

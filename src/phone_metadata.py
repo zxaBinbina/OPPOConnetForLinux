@@ -79,7 +79,7 @@ def read_details(message, path, folder):
     # Android File reports size 0 and modification time 0 for missing files.
     if folder != info["is_dir"] or info["mtime"] <= 0:
         raise ValueError("文件已改变")
-    result = dict(modified=info["modified"], size=info["size"])
+    result = dict(modified=info["modified"], size=info["size"], mtime=info["mtime"])
     count = row.get("folderItem")
     if folder and type(count) is int and 0 <= count < 2**31:
         result["children"] = count

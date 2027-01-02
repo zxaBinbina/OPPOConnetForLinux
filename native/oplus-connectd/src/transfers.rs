@@ -23,6 +23,31 @@ pub struct Request {
     pub folder: bool,
     #[serde(default)]
     pub verify_adb: bool,
+    #[serde(default)]
+    pub edit_guard: Option<EditGuard>,
+}
+
+/// Local-only identity of the copy compared in the editor. It never goes
+/// into a phone request, the status JSON or the persistent history.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditGuard {
+    selection: u64,
+    dev: u64,
+    ino: u64,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+    size: u64,
+}
+
+impl EditGuard {
+    fn matches(self, st: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        st.is_file() && st.nlink() == 1
+            && (st.dev(), st.ino(), st.len()) == (self.dev, self.ino, self.size)
+            && (st.ctime(), st.ctime_nsec()) == self.ctime
+            && (st.mtime(), st.mtime_nsec()) == self.mtime
+    }
 }
 
 // One confirmation can cover the entire subtree. Match the shared-volume
@@ -73,6 +98,10 @@ impl Request {
                 && !p.components().any(|c| c == Component::ParentDir)
         };
         ensure!(valid_path(&self.path), "invalid path");
+        if self.edit_guard.is_some() {
+            ensure!(matches!(self.op.as_str(), "put_edit" | "push_edit")
+                    && shared_item(&self.target), "invalid guarded edit");
+        }
         ensure!(!self.folder || matches!(self.op.as_str(), "get" | "get_album"), "invalid folder request");
         ensure!(!self.verify_adb || self.op == "get", "not a download");
         ensure!(
@@ -115,6 +144,7 @@ struct Inner {
     output: PathBuf,
     verify_adb: bool,
     folder: bool,
+    edit_guard: Option<EditGuard>,
     state: Mutex<Progress>,
     stopped: watch::Sender<bool>,
 }
@@ -133,21 +163,23 @@ struct Progress {
 impl Ticket {
     #[cfg(test)]
     pub(crate) fn new(id: &str, device: &str, output: PathBuf) -> Self {
-        Self::create(id, device, output, false, false)
+        Self::create(id, device, output, false, false, None)
     }
 
     #[cfg(test)]
     pub(crate) fn verified(id: &str, device: &str, output: PathBuf) -> Self {
-        Self::create(id, device, output, true, false)
+        Self::create(id, device, output, true, false, None)
     }
 
-    fn create(id: &str, device: &str, output: PathBuf, verify_adb: bool, folder: bool) -> Self {
+    fn create(id: &str, device: &str, output: PathBuf, verify_adb: bool, folder: bool,
+              edit_guard: Option<EditGuard>) -> Self {
         let t = Self(Arc::new(Inner {
             id: id.into(),
             device: device.into(),
             output,
             verify_adb,
             folder,
+            edit_guard,
             state: Mutex::new(Progress {
                 phase: "waiting",
                 total: 0,
@@ -165,6 +197,15 @@ impl Ticket {
 
     pub fn id(&self) -> &str {
         &self.0.id
+    }
+
+    pub fn accepts_selection(&self, selected: Option<u64>) -> bool {
+        self.0.edit_guard.is_none_or(|g| selected == Some(g.selection))
+    }
+
+    pub fn check_edit_source(&self, st: &std::fs::Metadata) -> Result<()> {
+        ensure!(self.0.edit_guard.is_none_or(|g| g.matches(st)), "edited copy changed");
+        Ok(())
     }
 
     pub(crate) fn verify_adb(&self) -> bool {
@@ -274,13 +315,19 @@ impl Book {
         }
         ensure!(jobs.len() < 256, "too many transfers");
         let output = crate::paths::runtime_file(&format!("transfer-{}.json", req.id));
-        let t = Ticket::create(&req.id, device, output, req.verify_adb, req.folder);
+        let t = Ticket::create(&req.id, device, output, req.verify_adb, req.folder, req.edit_guard);
         jobs.insert(req.id.clone(), t.clone());
         Ok(t)
     }
 
     pub fn find(&self, id: &str) -> Option<Ticket> {
         self.0.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn stale_edits(&self, selection: Option<u64>) -> Vec<String> {
+        self.0.lock().unwrap().values()
+            .filter(|t| !t.accepts_selection(selection) && !t.stopped())
+            .map(|t| t.id().to_owned()).collect()
     }
 
     pub fn close(&self) {
@@ -340,6 +387,7 @@ mod tests {
     fn validate_peer_id_and_destination() {
         let mut r = Request {
             id: "1234567890123456789".into(),
+            edit_guard: None,
             device: "AA".into(),
             folder: false,
             verify_adb: false,

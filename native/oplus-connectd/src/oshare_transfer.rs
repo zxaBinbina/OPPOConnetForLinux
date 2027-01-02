@@ -404,6 +404,7 @@ impl OShareUploadServer {
         ticket: Option<Ticket>,
     ) -> Result<UploadTask> {
         let meta = fs::symlink_metadata(&local_path)?;
+        if let Some(t) = &ticket { t.check_edit_source(&meta)?; }
         if !meta.is_file() {
             bail!("Not a regular file: {:?}", local_path);
         }
@@ -2091,6 +2092,7 @@ pub(crate) mod tests {
         router.init_info = Some(test_identity()?);
         let ip = "127.0.0.1".parse()?;
         let mut request = crate::transfers::Request {
+            edit_guard: None,
             id: "1000000000000000001".into(), device: "mock".into(), op: "put".into(),
             path: dir.to_str().unwrap().into(), target: String::new(), folder: false, verify_adb: false,
         };

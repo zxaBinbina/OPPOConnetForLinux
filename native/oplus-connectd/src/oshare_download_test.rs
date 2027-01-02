@@ -69,6 +69,7 @@ async fn unmarked_folder_cannot_publish_a_plain_body() {
             target: String::new(),
             folder: true,
             verify_adb: true,
+            edit_guard: None,
         };
         let ticket = Book::default().register(&request, "AA")?;
         let server = tokio::spawn(async move {
@@ -124,6 +125,7 @@ async fn single_verified(folder: bool) -> Result<()> {
         target: String::new(),
         folder,
         verify_adb: true,
+        edit_guard: None,
     };
     let book = router.transfers.clone();
     let ticket = book.register(&request, &request.device)?;
@@ -451,6 +453,7 @@ async fn run() -> Result<()> {
             target: String::new(),
             folder: false,
             verify_adb: false,
+            edit_guard: None,
         };
         let ticket = book.register(&req, "PHONE")?;
         tx.send(crate::oshare::OShareRouter::build_download_request_ws_msg(
@@ -635,6 +638,7 @@ async fn early_close() -> Result<()> {
         target: String::new(),
         folder: false,
         verify_adb: false,
+        edit_guard: None,
     };
     let initial = request(1, "get");
     let queued = request(2, "get");
@@ -741,6 +745,7 @@ async fn listed_folders(album: bool) -> Result<()> {
             target: String::new(),
             folder: true,
             verify_adb: false,
+            edit_guard: None,
         };
         if album {
             request.op = "get_album".into();

@@ -52,6 +52,7 @@ fn request(op: &str, index: u8, path: &str, target: &str) -> Request {
         target: target.into(),
         folder: false,
         verify_adb: false,
+        edit_guard: None,
     }
 }
 
@@ -111,6 +112,49 @@ async fn authorize(r: &mut OShareRouter, q: &Request) -> Result<(Ticket, u16)> {
     assert_eq!(start["body"]["ip"], LOCAL);
     assert!(r.init_info.is_none());
     Ok((t, start["body"]["port"].as_u64().unwrap().try_into()?))
+}
+
+fn bind_editor_copy(q: &mut Request, selection: u64) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let st = fs::symlink_metadata(&q.path)?;
+    q.edit_guard = Some(serde_json::from_value(json!({
+        "selection":selection, "dev":st.dev(), "ino":st.ino(), "size":st.len(),
+        "ctime":[st.ctime(),st.ctime_nsec()], "mtime":[st.mtime(),st.mtime_nsec()]
+    }))?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_edit_rechecks_the_same_copy_after_async_permission_reply() {
+    isolated_transfer(
+        "oshare::push::tests::guarded_edit_rechecks_the_same_copy_after_async_permission_reply".into(),
+        async {
+            let mut r = setup()?;
+            let mut q = request("push_edit", 1, "copy", "/storage/emulated/0/报告.txt");
+            fs::write(&q.path, b"confirmed")?;
+            bind_editor_copy(&mut q, 8)?;
+            for op in ["push", "put", "get", "get_album"] {
+                assert!(Request { op: op.into(), ..q.clone() }.validate(DEVICE).is_err());
+            }
+            let (t, ask) = begin(&mut r, &q).await?;
+            assert!(t.accepts_selection(Some(8)) && r.transfers.stale_edits(Some(8)).is_empty());
+            assert_eq!(r.transfers.stale_edits(Some(9)), vec![t.id()]);
+            assert!(!t.accepts_selection(None));
+            t.check_edit_source(&fs::symlink_metadata(&q.path)?)?;
+            let replacement = crate::paths::runtime_file("other");
+            fs::write(&replacement, b"different")?;
+            fs::rename(&replacement, &q.path)?;
+            let cross = next(&mut r, &ask, 3)?;
+            let cap = next(&mut r, &cross, 1)?;
+            assert!(receive(&mut r, &reply(&cap, json!({}))).is_empty());
+            let (ticket, prepared) = r.preparing.join_next().await.unwrap()?;
+            assert!(prepared.is_err());
+            r.fail_transfer(&ticket).await;
+            assert_eq!(state(&t)?, "failed");
+            assert!(r.transfers.stale_edits(None).is_empty());
+            Ok(())
+        },
+    ).await;
 }
 
 #[tokio::test]
@@ -317,7 +361,8 @@ async fn exercise() -> Result<()> {
         let (t, name) = if index == 1 {
             (ticket.clone(), "中文 文件夹")
         } else {
-            let edit = request("push_edit", index, "edited.tmp", remote);
+            let mut edit = request("push_edit", index, "edited.tmp", remote);
+            bind_editor_copy(&mut edit, 2)?;
             let (t, again) = authorize(&mut r, &edit).await?;
             assert_eq!(port, again);
             (t, "已编辑.txt")

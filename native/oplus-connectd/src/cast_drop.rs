@@ -62,6 +62,7 @@ impl Request {
             target: String::new(),
             folder: false,
             verify_adb: false,
+            edit_guard: None,
         };
         router.transfers.register(&req, &router.peer_device_id)
     }
