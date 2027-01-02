@@ -157,3 +157,13 @@ def summary(record, kind):
     return dict(name=name, detail=title or body.split("\n")[0] or "无标题便签",
                 downloadable=bool(filename), meta="  ·  ".join(item for item in meta if item),
                 fileName=filename)
+
+
+def highlighted(value, term):
+    """Only our own emphasis delimiters can reach the Qt styled text parser."""
+    value = " ".join(value.split())
+    if not term:
+        return html.escape(value)
+    pieces = re.split("(" + re.escape(term) + ")", value, flags=re.IGNORECASE)
+    return "".join("<b>" + html.escape(part) + "</b>" if i % 2 else html.escape(part)
+                   for i, part in enumerate(pieces))

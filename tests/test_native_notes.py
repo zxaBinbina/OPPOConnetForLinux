@@ -139,3 +139,46 @@ class AttachmentTests(unittest.TestCase):
         record["dataTypeExtra"]["attachmentId"] = 5
         other["dataTypeExtra"]["attachmentId"] = "5"
         self.assertEqual(identity(record, "attachments"), identity(other, "attachments"))
+
+    def test_thumbnail_picker_avoids_linked_contacts_voice_art_and_unrelated_images(self):
+        from note_thumbnails import source_for
+        note = dict(attachmentExtra='[{"fileMediaType":"2","fileMetaData":{"relatedId":[1,2]}}]',
+                    speechLog='{"audioPicId":3}',
+                    extra=dict(speechLogExtra=dict(entityGroup=dict(contact=[dict(picId=4)], schedule=[dict(picId=5)]))),
+                    attachments=[dict(id=str(i), url=f"/{i}.jpg") for i in range(1, 6)])
+        self.assertIsNone(source_for(note))
+        note["attachments"].append(dict(url="../x.jpg"))
+        self.assertIsNone(source_for(note))
+        note["attachments"].append(dict(url="folder/6", fileMediaType=13))
+        self.assertEqual(source_for(note), ("folder/6", "png"))
+        note["attachments"][-1] = dict(url="folder/7", mimeType="image/jpeg")
+        self.assertEqual(source_for(note), ("folder/7", "jpg"))
+
+    def test_thumbnail_only_accepts_bounded_raster_responses_and_uses_headers(self):
+        from note_thumbnails import fetch
+        from PySide6.QtGui import QImage
+        from PySide6.QtCore import QBuffer, QIODevice
+        out = QBuffer()
+        out.open(QIODevice.WriteOnly)
+        image = QImage(40, 40, QImage.Format_RGB32)
+        image.fill(0x3377bb)
+        self.assertTrue(image.save(out, "PNG"))
+        with patch("note_thumbnails.build_opener") as opener:
+            for data in (b"<svg />", b"x"*300000, bytes(out.data())):
+                stream = BytesIO(data)
+                stream.headers = Message()
+                stream.status = 200
+                opener.return_value.open.return_value = stream
+                url = fetch(dict(token="test-private"), ("image/1", "png"))
+                self.assertEqual(url.startswith("data:image/png;base64,"), data == bytes(out.data()))
+                req = opener.return_value.open.call_args.args[0]
+                self.assertTrue(req.full_url.startswith(HOST + "file-thumbnail/image/1?x-kit-process="))
+                self.assertNotIn("test-private", req.full_url)
+                self.assertIn("test-private", req.headers.values())
+
+    def test_marked_text_escapes_server_markup_and_preserves_plain_matches(self):
+        from note_cards import highlighted
+        value = highlighted('<img src="https://local.invalid"> A+B a+b & 甲', "a+b")
+        self.assertNotIn("<img", value)
+        self.assertIn("<b>A+B</b> <b>a+b</b>", value)
+        self.assertIn("&amp;", value)

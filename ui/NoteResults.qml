@@ -145,16 +145,37 @@ ColumnLayout {
                     }
                 }
                 Image {
-                    Layout.preferredWidth: 32; Layout.preferredHeight: 32
-                    source: officialAssets + (pane.attachments ? Theme.fileIcon(row.entry) : "sidebar_sticky_notes.png")
+                    id: picture
+                    objectName: "noteIcon-" + row.modelData.idx
+                    property string thumb: ""
+                    Layout.preferredWidth: 36; Layout.preferredHeight: 36
+                    fillMode: Image.PreserveAspectFit
+                    source: thumb || (officialAssets + (pane.attachments ? Theme.fileIcon(row.entry) : "sidebar_sticky_notes.png"))
+                    cache: !thumb
+                    function request() {
+                        thumb = pane.attachments || !visible ? "" :
+                                pane.search.thumbnails.want(row.modelData.rev, row.modelData.idx)
+                    }
+                    Component.onCompleted: request()
+                    onVisibleChanged: if (row.modelData) request()
+                    Connections {
+                        target: pane.search.thumbnails
+                        function onReady(revision, index, url) {
+                            if (row.modelData.rev === revision && row.modelData.idx === index) picture.thumb = url
+                        }
+                    }
                 }
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 2
-                    OText { Layout.fillWidth: true; font.weight: Font.Medium; text: row.entry.name }
+                    OText {
+                        Layout.fillWidth: true; font.weight: Font.Medium
+                        textFormat: Text.StyledText; text: row.entry.markedName
+                    }
                     OText {
                         Layout.fillWidth: true; color: Theme.muted; font.pixelSize: 13
                         visible: !!row.entry.detail
-                        text: (pane.attachments ? "来自 " : "") + row.entry.detail.replace(/\s+/g, " ")
+                        textFormat: Text.StyledText
+                        text: (pane.attachments ? "来自 " : "") + row.entry.markedDetail
                     }
                     OText {
                         Layout.fillWidth: true; color: Theme.muted; font.pixelSize: 12

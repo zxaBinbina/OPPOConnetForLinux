@@ -11,7 +11,8 @@ from PySide6.QtCore import QObject, Property, QUrl, Signal, Slot
 
 from native_backend import PROJECT_ROOT
 from search_filters import cutoff
-from note_cards import identity, summary
+from note_cards import highlighted, identity, summary
+from note_thumbnails import NoteThumbnails
 from note_downloads import HOST, NoRedirect, NoteDownloads, headers
 
 SEARCH = {"notes": "search", "attachments": "attachment/search"}
@@ -76,6 +77,7 @@ class NotesSearch(QObject):
         self._records = []
         self._seen = set()
         self._downloads = NoteDownloads(owner)
+        self._thumbs = NoteThumbnails(self)
         self._rows = []
         self._hint = ""
         self._more = False
@@ -83,6 +85,7 @@ class NotesSearch(QObject):
         self._account = None
         self._result.connect(self._finish)
 
+    thumbnails = Property(QObject, lambda self: self._thumbs, constant=True)
     downloads = Property(QObject, lambda self: self._downloads, constant=True)
     hint = Property(str, lambda self: self._hint, notify=changed)
     results = Property("QVariantList", lambda self: self._rows, notify=changed)
@@ -97,6 +100,7 @@ class NotesSearch(QObject):
         self._job = self._account = None
         self._records, self._rows = [], []
         self._seen.clear()
+        self._thumbs.clear()
         self._hint = ""
         self._more = False
         self._version += 1
@@ -210,6 +214,8 @@ class NotesSearch(QObject):
                     continue
                 row = summary(record, self._kind)
                 if row:
+                    row["markedName"] = highlighted(row["name"], self._term)
+                    row["markedDetail"] = highlighted(row["detail"], self._term)
                     self._seen.add(key)
                     self._records.append(record)
                     self._rows.append(row)

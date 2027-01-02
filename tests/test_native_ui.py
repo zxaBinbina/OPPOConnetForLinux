@@ -2168,6 +2168,63 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.ctrl._sync_account_state()
                 self.assertFalse(self.ctrl.noteSearch.results)
 
+        def test_note_thumbnail_displays_only_for_current_query_and_clears_on_logout(self):
+            import time
+            import threading
+            from PySide6.QtGui import QImage
+            from PySide6.QtCore import QBuffer, QIODevice
+            self.ctrl.account_store.save_session(dict(token="test", expirationDate=time.time() + 1000))
+            self.ctrl._sync_account_state()
+            def record(n):
+                return dict(note=dict(recordId=str(n), rawTitle="旅行照片", rawText="旅行计划",
+                                      attachments=[dict(url=f"photo/{n}.jpg")]))
+            def image_data(color):
+                buffer = QBuffer()
+                buffer.open(QIODevice.WriteOnly)
+                image = QImage(40, 40, QImage.Format_RGB32)
+                image.fill(color)
+                image.save(buffer, "PNG")
+                return "data:image/png;base64," + bytes(buffer.data().toBase64()).decode()
+            old, new = image_data(0xcc5040), image_data(0x258bba)
+            released = threading.Event()
+            started = threading.Event()
+            self.addCleanup(released.set)
+            def fetch(session, source):
+                if source[0] == "photo/1.jpg":
+                    started.set()
+                    released.wait(5)
+                    return old
+                return new
+            search = self.ctrl.noteSearch
+            with patch("notes_search.search_page", side_effect=[([record(1)], False), ([record(2)], False)]), \
+                    patch("note_thumbnails.fetch", side_effect=fetch) as load:
+                self.click("openSearch")
+                self.item("sideQuery").setProperty("text", "旅行")
+                self.click("side-notes")
+                for _ in range(100):
+                    QTest.qWait(15)
+                    if started.is_set():
+                        break
+                self.assertTrue(started.is_set())
+                search.start("notes", "计划")
+                for _ in range(100):
+                    QTest.qWait(15)
+                    if search.results:
+                        break
+                self.assertIn("<b>计划</b>", search.results[0]["markedDetail"])
+                released.set()
+                for _ in range(100):
+                    QTest.qWait(15)
+                    if self.item("noteIcon-0").property("thumb") == new:
+                        break
+                self.assertEqual(self.item("noteIcon-0").property("thumb"), new)
+                self.assertEqual(load.call_count, 2)
+                self.screenshot("note-thumbnail")
+                self.ctrl.account_store.clear_session()
+                self.ctrl._sync_account_state()
+                self.assertFalse(search.thumbnails.cache)
+                self.assertFalse(search.results)
+
         def test_note_batch_selection_pagination_and_retry_failed_only(self):
             from email.message import Message
             from io import BytesIO
