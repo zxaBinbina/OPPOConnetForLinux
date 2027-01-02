@@ -56,7 +56,7 @@ import phone_notifications
 from phone_handoff import PhoneHandoff
 from phone_metadata import FileMetadata
 from phone_folders import PhoneFolders
-from screen_request import ScreenRequest
+from screen_request import CAPABILITY, ScreenRequest, restriction
 from cast_export import CastExport
 from nearby_devices import NearbyDevices
 from desktop_files import DesktopFiles
@@ -94,6 +94,13 @@ class NativeController(QObject):
     accountLoginFinished = Signal()
 
     connected = value_property("connected", bool, connectionChanged)
+
+    @Property("QVariantMap", notify=connectionChanged)
+    def screenRestrictions(self):
+        switches = self.devices[0].get("switches") if self.connected and self.devices else None
+        forwarded = self.transport == "usb" and self.peer == "127.0.0.1"
+        return {mode: restriction(mode, switches, forwarded) for mode in CAPABILITY}
+
     autostart = Property(bool, lambda self: self._autostart[0], notify=autostartChanged)
     autostartConflict = Property(bool, lambda self: self._autostart[1], notify=autostartChanged)
     search = Property(QObject, lambda self: self._search, constant=True)

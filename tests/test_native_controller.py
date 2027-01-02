@@ -304,6 +304,31 @@ class StartupReconnectTests(unittest.TestCase):
         self.assertEqual(c.screenRequest.token, token)
         return state, item
 
+    def test_manual_screen_starts_recheck_the_current_devices_reported_limits(self):
+        c = self.controller
+        state, _ = self._screen_offer("phone")
+        switches = dict(cast=False, game=False, keyboard=False, expand=False)
+        c.update(c.connectionChanged, devices=[dict(name="手机", connected=True, switches=switches)])
+        self.assertTrue(all(c.screenRestrictions.values()))
+        state.update(phone_switches=switches)
+        (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+        c.screenRequest.sync(state)
+        self.assertEqual(c.screenRequest.blocked, c.screenRestrictions["phone"])
+        with patch.object(c, "command") as command:
+            c.cast.start("", False)
+            c.cast.start("", True)
+            c.keyMouse.start()
+            c.share.start(1)
+            c.share.start(2)
+            command.assert_not_called()
+            self.assertFalse(c.keyMouse.running)
+            self.assertFalse(c.share.pending)
+        c.update(c.connectionChanged, transport="usb", peer="127.0.0.1")
+        self.assertFalse(c.screenRestrictions["phone"])
+        self.assertTrue(c.screenRestrictions["game"])
+        c.update(c.connectionChanged, transport="lan", devices=[dict(name="手机", connected=True)])
+        self.assertFalse(any(c.screenRestrictions.values()))
+
     def _screen_command(self, token, verb):
         with self.listener.accept()[0] as connection:
             command = connection.recv(4096).decode().strip()

@@ -10,6 +10,15 @@ LABELS = {"phone": "手机投屏", "game": "电竞投屏", "keyboard": "键鼠�
 CAPABILITY = {"phone": "cast", "game": "game", "keyboard": "keyboard", "extend": "expand", "mirror": "expand"}
 
 
+def restriction(mode, switches, usb_forward=False):
+    # The loopback USB mirror uses scrcpy, independent of native CastAbility.
+    if usb_forward and mode == "phone":
+        return ""
+    if isinstance(switches, dict) and switches.get(CAPABILITY[mode]) is False:
+        return "设备报告当前不支持" + LABELS[mode]
+    return ""
+
+
 def offer(state, item, owner, selection, now):
     if not (isinstance(state, dict) and state.get("connected") is True and state.get("multi_device") is True
             and type(state.get("screen_request_api")) is int and state["screen_request_api"] == 1
@@ -54,10 +63,7 @@ class ScreenRequest(QObject):
             return "请通过局域网连接后再接受设备请求"
         if mode in ("extend", "mirror") and not ui.share.modern or mode == "keyboard" and not ui.keyMouse.available:
             return "当前连接服务暂不支持此请求"
-        caps = state.get("phone_switches")
-        if isinstance(caps, dict) and caps.get(CAPABILITY[mode]) is False:
-            return "设备报告当前不支持" + LABELS[mode]
-        return ""
+        return restriction(mode, state.get("phone_switches"))
 
     def sync(self, state):
         ui = self.ui

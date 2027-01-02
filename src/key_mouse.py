@@ -17,6 +17,7 @@ from key_mouse_keys import qt_vk
 from key_mouse_drop import PhoneDrop
 from key_mouse_send import DesktopDrop
 from native_backend import save_private_json
+from screen_request import restriction
 
 PREFERENCES = "key-mouse.json"
 EDGES = ("右侧", "左侧", "上方", "下方", "左右两侧")
@@ -130,8 +131,9 @@ class KeyMouse(QObject):
             self._drop.sync(state)
         self._outbound.sync(state)
 
-    def current(self):
-        state = self.ui.paths.read_json("oplus-connectd-state.json", {})
+    def current(self, state=None):
+        if state is None:
+            state = self.ui.paths.read_json("oplus-connectd-state.json", {})
         return (self.available and self._owner == owner(state)
                 and self._owner[:2] == (self.ui._active_device, self.ui._selection))
 
@@ -142,8 +144,12 @@ class KeyMouse(QObject):
         if self.ui.castActive or self.ui.expandActive or self.ui.cast.pending:
             self.ui.toast.emit("请先结束投屏或屏幕协同")
             return
-        if not self.current():
+        state = self.ui.paths.read_json("oplus-connectd-state.json", {})
+        if not self.current(state):
             self.ui.toast.emit("设备已切换或后端不支持键鼠共享")
+            return
+        if reason := restriction("keyboard", state.get("phone_switches")):
+            self.ui.toast.emit(reason)
             return
         ident = self._instance = secrets.token_hex(8)
         if not self.server.listen(str(self.ui.paths.runtime / f"kms-{ident}.sock")):

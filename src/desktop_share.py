@@ -7,6 +7,7 @@ import time
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from native_backend import save_private_json
+from screen_request import restriction
 
 PREFERENCES = "desktop-sharing.json"
 SIDES = ("right", "left", "top", "bottom")
@@ -90,8 +91,9 @@ class DesktopShare(QObject):
                           audio=self.sound in ("on", "pending"), portrait=self._session["portrait"])
         return result
 
-    def _current(self):
-        state = self.ui.paths.read_json("oplus-connectd-state.json", {})
+    def _current(self, state=None):
+        if state is None:
+            state = self.ui.paths.read_json("oplus-connectd-state.json", {})
         return (self._owner and self._owner == target(state) and self.ui.connected
                 and self._owner[:2] == (self.ui._active_device.upper(), self.ui._selection))
 
@@ -137,8 +139,12 @@ class DesktopShare(QObject):
             if self.ui.command(f"expand start {mode}"):
                 self.ui.toast.emit("已发送协同请求，请确认系统共享弹窗")
             return
-        if not self._current() or self._owner[2] != "lan":
+        state = self.ui.paths.read_json("oplus-connectd-state.json", {})
+        if not self._current(state) or self._owner[2] != "lan":
             self.ui.toast.emit("当前设备或连接已变化，请重新选择")
+            return
+        if reason := restriction("extend" if mode == 1 else "mirror", state.get("phone_switches")):
+            self.ui.toast.emit(reason)
             return
         instance = secrets.token_hex(8)
         request = dict(device=self._owner[0], selection=self._owner[1], mode=mode,

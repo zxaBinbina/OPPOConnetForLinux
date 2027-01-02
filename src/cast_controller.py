@@ -21,6 +21,7 @@ from cast_preferences import CastPreferences
 from cast_drop import DropBridge
 from cast_shortcuts import CastShortcuts
 from phone_thumbnails import safe_image
+from screen_request import restriction
 
 CATALOG_LIMIT = 16 * 1024 * 1024
 PACKAGE = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+")
@@ -376,6 +377,9 @@ class CastController(QObject):
             self.ui.toast.emit("电竞投屏需要手机原生投屏通道")
             return
         usb = state.get("transport") == "usb" and state.get("peer") == "127.0.0.1"
+        if reason := restriction("game" if game else "phone", state.get("phone_switches"), usb):
+            self.ui.toast.emit(reason)
+            return
         if usb and not server_available(self.ui.paths):
             self.ui.toast.emit("USB 投屏需要先运行 python3 tools/prepare_cast_server.py")
             return

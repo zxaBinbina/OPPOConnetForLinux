@@ -6,7 +6,9 @@ import "."
 Item {
     id: pane
     property bool sharing: false
-    property int mode: backend.keyMouse.running ? 0 : backend.expandActive ? backend.expandMode : 2
+    readonly property var limits: backend.screenRestrictions
+    property int mode: backend.keyMouse.running ? 0 : backend.expandActive ? backend.expandMode
+        : limits.mirror && !limits.keyboard && backend.keyMouse.available ? 0 : 2
     readonly property bool keys: pane.sharing && (mode === 0 || backend.keyMouse.running)
     readonly property string offline: backend.connected ? "" : "请先连接手机"
     readonly property bool active: sharing ? backend.expandActive || backend.keyMouse.running : backend.cast.mirror
@@ -16,11 +18,13 @@ Item {
     readonly property string deviceType: pane.tablet ? "平板" : "手机"
     readonly property bool canPlace: pane.sharing && pane.mode === 1 && !pane.active && share.modern
     readonly property bool tablet: !!(backend.devices.length && backend.devices[0].tablet)
+    readonly property string unsupported: sharing ? (keys ? limits.keyboard : mode === 1 ? limits.extend : limits.mirror)
+        : (gaming ? limits.game : limits.phone)
     readonly property string blocked: offline || (backend.cast.pending ? "正在建立投屏窗口" :
         sharing && backend.castActive ? "请先结束手机投屏" :
         sharing && !keys && backend.transport === "usb" ? "请通过局域网连接后再协同" :
         !sharing && (backend.expandActive || backend.keyMouse.running) ? "请先结束屏幕协同" :
-        keys && !backend.keyMouse.available ? "当前连接服务暂不支持键鼠共享" : "")
+        keys && !backend.keyMouse.available ? "当前连接服务暂不支持键鼠共享" : unsupported)
     Connections {
         target: backend.keyMouse
         function onChanged() { if (backend.keyMouse.running) pane.mode = 0 }
@@ -73,7 +77,8 @@ Item {
             text: pane.gaming ? "手机投屏" : "电竞投屏"
             quiet: true
             reason: backend.castActive || backend.cast.pending ? "请先结束当前投屏" :
-                backend.transport === "usb" && backend.peer === "127.0.0.1" ? "电竞投屏需要手机原生投屏通道" : ""
+                pane.gaming ? "" : backend.transport === "usb" && backend.peer === "127.0.0.1"
+                    ? "电竞投屏需要手机原生投屏通道" : pane.limits.game
             onClicked: pane.gaming = !pane.gaming
         }
     }
@@ -94,7 +99,8 @@ Item {
                 wrapMode: Text.Wrap; lineHeight: 1.45; color: Theme.muted
                 font.pixelSize: pane.sharing ? 12 : 14
                 objectName: "screenDescription"
-                text: pane.keys ? backend.keyMouse.status : pane.sharing ? (pane.share.message ||
+                text: !pane.active && pane.unsupported ? pane.unsupported :
+                    pane.keys ? backend.keyMouse.status : pane.sharing ? (pane.share.message ||
                     (pane.mode === 1 ? "将" + pane.deviceType + "用作扩展屏幕" + (pane.canPlace ? "，拖动设备调整相对位置。" : "。")
                      : "将电脑画面同步到" + pane.deviceType + "。") +
                     (pane.share.modern ? (pane.settingsForMode.control ? "允许反控" : "仅观看") +
@@ -113,7 +119,7 @@ Item {
                     text: pane.keys ? pane.active ? "结束共享" : "开始共享" :
                         pane.sharing ? pane.active ? "结束协同" : "开始协同" : pane.active ? "结束投屏" : "开始投屏"
                     primary: !pane.active
-                    reason: pane.blocked
+                    reason: pane.active ? "" : pane.blocked
                     onClicked: {
                         if (pane.sharing) {
                             if (pane.active) backend.stopExpand()
@@ -293,7 +299,8 @@ Item {
                 objectName: "mode-" + index
                 text: modelData.name
                 reason: !index && !backend.keyMouse.available ? "请先连接设备并使用支持键鼠共享的服务" :
-                    pane.active ? "请先结束当前协同再切换模式" : ""
+                    pane.active ? "请先结束当前协同再切换模式" :
+                    [pane.limits.keyboard, pane.limits.extend, pane.limits.mirror][index]
                 width: (modes.width - 16) / 3
                 height: modes.height
                 active: pane.mode === index
@@ -304,7 +311,7 @@ Item {
                     border.color: modeButton.active ? "#770080ff" : modeButton.hovered ? Theme.hover : "transparent"
                 }
                 contentItem: ColumnLayout {
-                    opacity: modeButton.index || backend.keyMouse.available ? 1 : 0.4
+                    opacity: modeButton.enabled || modeButton.active ? 1 : 0.4
                     spacing: 6
                     RowLayout {
                         Layout.topMargin: 16; Layout.leftMargin: 16; Layout.rightMargin: 16

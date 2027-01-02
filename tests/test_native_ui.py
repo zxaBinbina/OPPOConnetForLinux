@@ -1224,6 +1224,38 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.click("displaySettings")
                 run.assert_called_once_with("settings", ["display"])
 
+        def test_screen_abilities_follow_only_the_active_device_and_allow_stopping(self):
+            self.device()
+            self.ctrl._active_device = "aa0102030405"
+            self.ctrl._selection = 8
+            state = dict(connected=True, device_id="aa0102030405", selection=8, key_mouse_api=1,
+                         multi_device=True, expand_api=2, transport="lan", peer="192.0.2.1")
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            self.ctrl.keyMouse.sync(state)
+            self.ctrl.share.sync(state, {})
+            def caps(**switches):
+                self.ctrl.update(self.ctrl.connectionChanged,
+                                 devices=[dict(name="手机", connected=True, switches=switches)])
+                QTest.qWait(60)
+            caps(keyboard=True, expand=False, cast=False, game=False)
+            self.click("nav-mirror", wait=170)
+            self.assertFalse(self.item("gameCast").isEnabled())
+            self.assertFalse(self.item("beginScreen").isEnabled())
+            self.assertFalse(self.item("castAppPicker").isEnabled())
+            self.assertIn("不支持", self.item("screenDescription").property("text"))
+            self.click("nav-extend", wait=180)
+            self.assertTrue(self.item("mode-0").property("active"))
+            self.assertTrue(self.item("beginScreen").isEnabled())
+            self.assertFalse(self.item("mode-2").isEnabled())
+            caps(keyboard=False, expand=True)
+            self.assertFalse(self.item("mode-0").isEnabled())
+            self.click("mode-1")
+            self.assertTrue(self.item("beginScreen").isEnabled())
+            self.ctrl.update(self.ctrl.screenChanged, expandActive=True, expandMode=1)
+            caps(keyboard=False, expand=False)
+            self.assertTrue(self.item("beginScreen").isEnabled())
+            self.assertEqual(self.item("beginScreen").property("text"), "结束协同")
+
         def test_application_cast_and_game_modes(self):
             self.win.resize(880, 620)
             self.device()
