@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from collections import Counter
 import argparse
+import asyncio
 import json
 import queue
 import secrets
@@ -13,13 +14,14 @@ import threading
 import time
 
 # Use the project dependencies even on systems that already provide only a
-# subset of them (e.g. cryptography but no websockets.sync or Pillow).
+# subset of them (e.g. cryptography but no websockets.asyncio or Pillow).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "work/remote-python"))
 
 from native_backend import NativePaths, detect_interfaces
 from oppo_account import AccountSessionStore
 from remote_capture import NativeDesktopCapture
-from remote_cloud import CloudConfig, RemoteCloudClient, compact_json, decode_forward, private_json, response_message
+from remote_cloud import (MAX_CLOUD_MESSAGE, CloudConfig, RemoteCloudClient, compact_json,
+                          decode_forward, private_json, response_message)
 from remote_control import RemoteSettingsStore
 from remote_clipboard import LinuxClipboard
 from remote_desktop_services import DesktopServices, lock_action
@@ -29,7 +31,7 @@ from remote_sdk_backend import SdkReceiverBackend
 from remote_sdk_sound import MonitorAudio
 from remote_library import BROWSE_COMMANDS, BrowseQueue
 from remote_session import ReceiverSession, START_COMMANDS, STOP_COMMANDS
-from websockets.sync.client import connect
+from direct_websocket import direct_connection
 
 
 class Worker:
@@ -43,7 +45,6 @@ class Worker:
         self.receiver = ReceiverSession(backend=self.sdk, history_path=paths.config / "remote-history.json")
         self.actions = queue.Queue(maxsize=64)
         self.shutdown = False
-        self.connection = None
         self.registration = {}
         self.account_revision = None
         self.stage = "idle"
@@ -141,7 +142,8 @@ class Worker:
 
     def revision(self):
         try:
-            return self.account_store.session_path.stat().st_mtime_ns
+            state = self.account_store.session_path.stat()
+            return state.st_dev, state.st_ino, state.st_mtime_ns, state.st_size
         except OSError:
             return None
 
@@ -156,7 +158,10 @@ class Worker:
         self.receiver.enabled = settings["enabled"]
         if not self.receiver.enabled:
             return None
+        self.account_revision = self.revision()
         account = self.account_store.load_session()
+        if self.revision() != self.account_revision:
+            raise ProtocolError("account changed during load")
         if self.account_store.is_expired(account):
             account = None
         if not account and not settings["allow_password"]:
@@ -183,15 +188,20 @@ class Worker:
         private_json(identity_path, identity)
         self.receiver.remote_id = self.registration["remote_id"]
         self.receiver.registration = self.registration
-        self.account_revision = self.revision()
         return client
 
+    def interrupted(self):
+        return (self.shutdown or self.revision() != self.account_revision
+                or self.action() in ("shutdown", "reload"))
+
     def register_sdk(self):
+        if self.interrupted():
+            return False
         self.stage = "sdk-registration"
         self.sdk.open(self.registration, lan_addresses=tuple(item.address for item in detect_interfaces()))
         timeout = time.monotonic() + 35
         while not self.sdk.ready:
-            if self.shutdown or self.action() in ("reload", "shutdown") or self.revision() != self.account_revision:
+            if self.interrupted():
                 return False
             if time.monotonic() >= timeout:
                 raise TimeoutError("SDK registration did not provide a usable route")
@@ -200,25 +210,55 @@ class Worker:
         return True
 
     def connected(self, client):
-        if not self.register_sdk():
+        if not self.register_sdk() or self.interrupted():
             return
         url, key = client.websocket(self.registration)
         self.stage = "cloud-websocket"
-        # URL contains account material; it never enters a log or exception.
-        with connect(url, open_timeout=15, close_timeout=2, max_size=2 * 1024 * 1024) as connection:
-            self.connection = connection
+        asyncio.run(self._signal(client, url, key))
+
+    async def _dial(self, url):
+        # The socket and TLS handshake belong to the same event loop. Do
+        # not advertise availability if the user stopped during the handshake.
+        opening = asyncio.ensure_future(direct_connection(
+            url, proxy=None, open_timeout=15, close_timeout=2, max_size=MAX_CLOUD_MESSAGE,
+            max_queue=16, ping_interval=20, ping_timeout=20))
+        try:
+            while not opening.done():
+                done, _ = await asyncio.wait({opening}, timeout=.05)
+                if not done and self.interrupted():
+                    return None
+            return opening.result()
+        finally:
+            if not opening.done():
+                opening.cancel()
+                await asyncio.gather(opening, return_exceptions=True)
+
+    async def _send(self, connection, message):
+        self.stage = "cloud-websocket"
+        await asyncio.wait_for(connection.send(message), timeout=5)
+        self.stage = "online"
+
+    async def _signal(self, client, url, key):
+        connection = await self._dial(url)
+        if connection is None:
+            return
+        try:
+            if self.interrupted():
+                return
             self.stage = "cloud-availability"
             client.set_receiver_ready(True)
+            if self.interrupted():
+                return
             self.stage = "online"
             self.last_failure = ""
             self.publish("ready")
             last_heartbeat = time.monotonic()
             was_active = False
             while not self.shutdown:
+                if self.revision() != self.account_revision:
+                    return
                 action = self.action()
                 if action in ("shutdown", "reload"):
-                    return
-                if self.revision() != self.account_revision:
                     return
                 self.stage = "sdk-control"
                 events_before = self.sdk.events.total()
@@ -233,7 +273,7 @@ class Worker:
                     self.session = secrets.token_hex(16) if self.sdk.active else ""
                 for reply in self.browse_replies():
                     encrypted, _ = client.crypto.envelope(reply, key=key, include_realkey=True)
-                    connection.send(compact_json(encrypted))
+                    await self._send(connection, compact_json(encrypted))
                 transfer = (self.sdk.sender.status(), self.sdk.incoming_status(), self.sdk.clipboard_interval())
                 progress = transfer != self.last_transfer and time.monotonic() - self.last_progress >= .25
                 if action or progress or was_active != self.sdk.active or events_before != self.sdk.events.total():
@@ -243,12 +283,22 @@ class Worker:
                 was_active = self.sdk.active
                 now = time.monotonic()
                 if now - last_heartbeat >= 7:
-                    connection.send("healthy")
+                    await self._send(connection, "healthy")
                     last_heartbeat = now
                 try:
                     self.stage = "cloud-websocket"
-                    raw = connection.recv(timeout=.015 if self.sdk.request_pending else .1)
-                except TimeoutError:
+                    raw = await asyncio.wait_for(connection.recv(), .015 if self.sdk.request_pending else .1)
+                except asyncio.TimeoutError:
+                    continue
+                # A disconnect queued while waiting takes priority over a
+                # simultaneously arriving request from the old connection.
+                if self.shutdown or self.revision() != self.account_revision:
+                    return
+                control = self.action()
+                if control in ("shutdown", "reload"):
+                    return
+                if control == "disconnect":
+                    self.publish("ready")
                     continue
                 self.stage = "online"
                 if raw in ("healthy", "HEALTHY"):
@@ -276,11 +326,13 @@ class Worker:
                     if str(command.get("command")) in START_COMMANDS:
                         self.cloud_events["desktop_reply_" + reply["clientCode"]] += 1
                     encrypted, _ = client.crypto.envelope(reply, key=key, include_realkey=True)
-                    connection.send(compact_json(encrypted))
+                    await self._send(connection, compact_json(encrypted))
                     self.publish("active" if self.sdk.active else "connecting" if self.sdk.request_pending else "ready")
                 except (ProtocolError, ValueError, TypeError):
                     self.cloud_events["cloud_message_rejected"] += 1
                     print("RejectedInvalidRemoteCommand", file=sys.stderr, flush=True)
+        finally:
+            await connection.close()
 
     def run(self):
         threading.Thread(target=self.stdin_reader, daemon=True).start()
@@ -309,7 +361,6 @@ class Worker:
                     self.publish("error", message)
                     attempt += 1
                 finally:
-                    self.connection = None
                     self.session = ""
                     list(self.browsing.ready("", None))
                     try:

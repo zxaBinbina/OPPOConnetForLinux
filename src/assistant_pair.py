@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
 import json
-import logging
 import re
 import threading
 import time
@@ -23,7 +22,8 @@ from PySide6.QtGui import QImage
 
 from assistant_archive import new_id, scope
 from assistant_models import ModelError, NEXT, TOKEN
-from native_backend import PROJECT_ROOT, save_private_json
+from direct_websocket import direct_connection as _direct_connection
+from native_backend import save_private_json
 
 
 PAIR = "https://cpe-cloud-cn.heytapmobi.com/generic-agent/pair?"
@@ -177,23 +177,6 @@ def control(raw, pc):
     return ("bound" if cmd in BIND else "unbound"), phone
 
 
-def _direct_connection(url, **options):
-    try:
-        from websockets.asyncio.client import connect
-    except ImportError:
-        import sys
-        sys.path.insert(0, str(PROJECT_ROOT / "work/remote-python"))
-        from websockets.asyncio.client import connect
-
-    # The asyncio client normally follows HTTP redirects. The bearer must
-    # only be transmitted to the original endpoint, including on a 307.
-    class Direct(connect):
-        def process_redirect(self, exc):
-            return exc
-
-    return Direct(url, **options)
-
-
 def listen(address, token, stop, report):
     """One worker event loop owns TLS reads, writes and the opening handshake."""
     if stop.is_set():
@@ -218,12 +201,10 @@ async def _listen_until_stopped(address, token, stop, report):
 
 
 async def _listen(address, token, stop, report):
-    log = logging.Logger("pair", level=logging.CRITICAL + 1)
-    log.disabled = True
     async with _direct_connection(
             address.uplink, additional_headers={"Authorization": "Bearer " + token},
             compression=None, proxy=None, open_timeout=10, close_timeout=2, max_size=MAX_FRAME,
-            max_queue=8, ping_interval=20, ping_timeout=15, logger=log) as ws:
+            max_queue=8, ping_interval=20, ping_timeout=15) as ws:
         while not stop.is_set():
             raw = await ws.recv()
             if stop.is_set():

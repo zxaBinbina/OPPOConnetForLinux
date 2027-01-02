@@ -159,9 +159,15 @@ class CloudCrypto:
         return headers, serialized.encode(), key
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
 def fetch_cloud(url: str, headers: dict, body: bytes) -> dict:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=15) as response:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    with opener.open(request, timeout=15) as response:
         data = response.read(MAX_CLOUD_MESSAGE + 1)
     if len(data) > MAX_CLOUD_MESSAGE:
         raise ProtocolError("remote API response too large")
