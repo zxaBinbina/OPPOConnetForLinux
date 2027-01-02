@@ -334,6 +334,9 @@ class SearchController(QObject):
                 if action == "download":
                     self.ui.active_file_device()
                     self.ui._download_items([row])
+                elif action == "verified" and self.ui.verifiedDownloadReady and not self.ui.fileReady:
+                    if self.ui.transfer_queue.add("下载", [row["path"]], device=self._phone.device, verify_adb=True):
+                        self.ui.toast.emit("正在验证手机传输证书")
                 elif action == "locate":
                     self.ui.goPath(str(PurePosixPath(row["path"]).parent))
                     self.ui.navigate.emit("files")

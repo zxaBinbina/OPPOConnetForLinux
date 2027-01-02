@@ -102,8 +102,13 @@ Item {
         if (result === "verify" && pane.entry) verification.verifyFile(selected[0], entry.name, entry.is_dir)
     }
     function openEntry(index) {
-        if (index === undefined || !backend.managementReady) return
+        if (index === undefined || !backend.managementReady || !pane.directory[index]) return
         if (trash) { pane.selected = [index]; operate("restore"); return }
+        const item = pane.directory[index]
+        if (verifyDownload && !item.is_dir && !item.bucket && !backend.phoneVideo.playable(index, backend.fileRevision)) {
+            verification.verifyFile(index, item.name, false, backend.canPreview(item.name) ? "预览" : "下载")
+            return
+        }
         const folder = searching && pane.directory[index].is_dir
         backend.openEntry(index)
         if (folder) backend.navigate("files")
@@ -433,7 +438,7 @@ Item {
             spacing: 6
             OText { text: "已选择 " + pane.selected.length + " 项"; font.pixelSize: 12; Layout.fillWidth: true }
             OButton { visible: !pane.trash; objectName: "download"; text: pane.downloadLabel; quiet: true; textColor: Theme.blue; reason: pane.downloadReason; onClicked: pane.saveSelection() }
-            OButton { visible: !pane.trash; text: "编辑并回写"; quiet: true; reason: pane.editReason; onClicked: backend.editFile(pane.selected[0]) }
+            OButton { visible: !pane.trash; objectName: "editSelection"; text: "编辑并回写"; quiet: true; reason: pane.editReason; onClicked: pane.editSelection() }
             OButton { visible: pane.trash; text: "恢复"; quiet: true; textColor: Theme.blue; reason: pane.selectionReason; onClicked: pane.operate("restore") }
             OButton { text: pane.trash ? "彻底删除" : "删除"; quiet: true; textColor: Theme.danger; reason: pane.selectionReason; onClicked: pane.operate(pane.trash ? "purge" : "delete") }
             Tool { artwork: "transfer_record.svg"; hint: "传输记录"; onClicked: transfers.open() }
@@ -637,8 +642,14 @@ Item {
             Tool { artwork: Theme.icon("panel-path-folder"); hint: "打开接收目录"; onClicked: backend.openDownloads() }
         }
     }
-    readonly property string editReason: !entry || entry.is_dir ? "请选择单个文件"
-        : !backend.canOpenFile(entry.name || "") ? "请下载后在接收目录查看此类型的文件" : transferReason
+    readonly property string copyReason: !entry || entry.is_dir || entry.bucket ? "请选择单个文件"
+        : !backend.canOpenFile(entry.name || "") ? "请下载后在接收目录查看此类型的文件" : ""
+    readonly property string editReason: copyReason || actionReason || uploadReason || (verifyDownload ? "" : transferReason)
+    function editSelection() {
+        if (editReason || trash) return
+        if (verifyDownload) verification.verifyFile(selected[0], entry.name, false, "编辑")
+        else backend.editFile(selected[0])
+    }
     readonly property bool verifyDownload: backend.verifiedDownloadReady && !backend.fileReady
     readonly property bool streamVideo: !!entry && !trash && backend.phoneVideo.available &&
         backend.phoneVideo.playable(selected[0], backend.fileRevision)
@@ -676,12 +687,12 @@ Item {
             {key:"details", label:"详细信息", reason: !pane.entry ? "请选择单个项目" : ""}
         ] : [
             {key:"open", label:pane.entry?.is_dir ? "打开" : pane.streamVideo ? "直接播放视频" : "预览或下载",
-             reason: !pane.entry ? "请选择单个项目" : pane.entry.is_dir || pane.streamVideo ? "" : pane.transferReason},
+             reason: !pane.entry ? "请选择单个项目" : pane.entry.is_dir || pane.streamVideo ? "" : pane.downloadReason},
             {key:"download", label:pane.downloadLabel, reason:pane.downloadReason},
             {key:"duplicate", label:"复制", reason:pane.selectionReason},
             {key:"cut", label:"剪切", reason:pane.selectionReason},
             {key:"edit", label:"编辑并回写", reason:pane.editReason},
-            {key:"copy", label:"打开下载副本", reason:pane.editReason},
+            {key:"copy", label:"打开下载副本", reason:pane.copyReason},
             {key:"copyLocal", label:"复制电脑副本", reason:pane.selectionReason},
             {key:"rename", label:"重命名", reason:pane.selectionReason || (!pane.entry ? "请选择单个项目" : "")},
             {key:"move", label:"移动到…", reason:pane.selectionReason},
@@ -691,7 +702,7 @@ Item {
         onPicked: key => {
             if (key === "open") pane.openEntry(pane.selected[0])
             if (key === "download") pane.saveSelection()
-            if (key === "edit") backend.editFile(pane.selected[0])
+            if (key === "edit") pane.editSelection()
             if (key === "copy") backend.openCopy(pane.selected[0])
             if (key === "copyLocal") pane.exportCopies("copy")
             if (key === "details") details.open()

@@ -20,7 +20,8 @@ OPanel {
     Connections {
         target: panel.inbox
         function onChanged() {
-            if (verification.visible && !panel.inbox.items.some(v => v.id === verification.incomingId))
+            if (verification.visible && !panel.inbox.items.some(v => v.id === verification.incomingId &&
+                    v.path === verification.incomingPath && v.name === verification.fileName))
                 verification.close()
         }
     }
@@ -71,8 +72,12 @@ OPanel {
                     OButton {
                         objectName: "newFilePreview-" + row.index; text: "预览"; quiet: true
                         visible: row.ready && row.modelData.preview &&
-                            (backend.fileReady || (row.modelData.video && backend.phoneVideo.available))
-                        onClicked: if (panel.inbox.act(row.modelData.id, "preview")) panel.close()
+                            (backend.fileReady || backend.verifiedDownloadReady || (row.modelData.video && backend.phoneVideo.available))
+                        onClicked: {
+                            if (!backend.fileReady && !(row.modelData.video && backend.phoneVideo.available))
+                                verification.verifyIncoming(row.modelData, "预览")
+                            else if (panel.inbox.act(row.modelData.id, "preview")) panel.close()
+                        }
                     }
                     OButton {
                         objectName: "newFileDownload-" + row.index; visible: row.ready

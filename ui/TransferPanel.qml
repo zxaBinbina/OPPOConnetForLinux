@@ -76,7 +76,7 @@ OPanel {
                 OButton {
                     objectName: "transferButton-" + row.index
                     readonly property bool verify: row.modelData.state === "unverified"
-                        || (row.modelData.action === "下载" && backend.verifiedDownloadReady
+                        || (["下载", "编辑", "预览"].includes(row.modelData.action) && backend.verifiedDownloadReady
                             && (!row.modelData.is_dir || backend.verifiedFolderReady))
                     visible: row.modelData.cancel || row.modelData.retry
                     text: row.modelData.cancel ? "取消" : verify ? "验证并重试" : "重试"

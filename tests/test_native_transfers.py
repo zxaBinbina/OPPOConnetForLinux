@@ -227,6 +227,79 @@ class QueueTests(unittest.TestCase):
         self.assertEqual([(o["op"],o["device"]) for o in operations],[("push","aa"),("put","bb"),("push","aa")])
         self.assertEqual(second["state"],"waiting")
 
+    def test_confirmed_preview_and_writeback_do_not_reuse_adb_grant(self):
+        self.setup_push()
+        c = self.c
+        path = self.paths.downloads / "报告 (2).txt"
+        path.write_text("只预览")
+        seen = []
+        c.previewReady.connect(lambda *args: seen.append(args))
+        for action in ("预览", "编辑"):
+            c.receiveVerified(0,c.fileRevision + 1,action)
+        c.receiveVerified(0,c.fileRevision,"回写")
+        self.command.assert_not_called()
+        c.receiveVerified(0,c.fileRevision,"预览")
+        self.assertEqual(self.queue.jobs[0]["action"],"预览")
+        self.status(self.queue.jobs[0],"done",saved=path.name)
+        self.assertEqual(seen[0][-1],"只预览")
+        self.assertFalse(c.watchedEditCount)
+        c.receiveVerified(0,c.fileRevision,"编辑")
+        job=self.queue.jobs[0]
+        self.assertEqual(job["action"],"编辑")
+        self.assertIn(job["path"],c.pending_edits)
+        self.status(job,"unverified")
+        self.assertFalse(c.pending_edits)
+        with self.assertRaises(ValueError):
+            self.queue.act(job["id"],"retry")
+        self.queue.act(job["id"],"verify")
+        with patch("native_controller.QDesktopServices.openUrl", return_value=True) as launch:
+            self.status(self.queue.jobs[0],"done",saved=path.name)
+            launch.assert_called_once_with(QUrl.fromLocalFile(str(path)))
+        self.assertTrue(c.watchedEditCount)
+        path.write_text("更新")
+        c.check_edit_watches()
+        commands = [json.loads(a.args[0].split(" ",1)[1]) for a in self.command.call_args_list]
+        self.assertEqual([(q["op"], q.get("verify_adb")) for q in commands],
+                         [("get", True)]*3 + [("push_edit", None)])
+        self.assertEqual(commands[-1]["target"],job["path"])
+        self.assertNotIn("verify_adb", self.queue.path.read_text())
+
+    def test_one_shot_editor_rejects_unsupported_type_and_stale_actions(self):
+        state = self.setup_push()
+        c = self.c
+        for key in ("目标.desktop", "文档.sh", "照片.apk"):
+            for action in ("编辑", "预览"):
+                with self.assertRaises(ValueError):
+                    self.queue.add(action,[PHONE_ROOT + "/" + key],verify_adb=True)
+        self.state.write_text(json.dumps(state | dict(upload_api=0)))
+        c.receiveVerified(0,c.fileRevision,"编辑")
+        self.command.assert_not_called()
+        self.state.write_text(json.dumps(state))
+        c.receiveVerified(0,c.fileRevision,"编辑")
+        self.assertTrue(c.pending_edits)
+        c.stopEditWatches()
+        self.assertFalse(c.pending_edits)
+        (self.paths.downloads / "报告.txt").write_text("旧副本")
+        with patch("native_controller.QDesktopServices.openUrl") as launch:
+            self.status(self.queue.jobs[0],"done",saved="报告.txt")
+            launch.assert_not_called()
+        self.assertFalse(c.watchedEditCount)
+
+    def test_stream_fallback_requires_same_video_at_confirmation(self):
+        state = self.setup_push() | dict(video_preview_api=1)
+        self.state.write_text(json.dumps(state))
+        video = self.c.phoneVideo
+        video.sync(state)
+        item = dict(name="测试.mp4",path=PHONE_ROOT+"/测试.mp4",size=5678)
+        self.assertTrue(video.start(item))
+        first = video.revision
+        self.assertTrue(video.start(item))
+        self.assertFalse(video.downloadVerified(first))
+        self.assertFalse(self.queue.jobs)
+        self.assertTrue(video.downloadVerified(video.revision))
+        self.assertEqual(self.queue.jobs[0]["action"],"预览")
+        self.assertIs(json.loads(self.command.call_args.args[0].split(" ",1)[1])["verify_adb"], True)
+
     def test_dolphin_independent_send_goes_through_selected_ui_queue_only(self):
         state=self.setup_push()
         source = self.paths.config / "文件夹"

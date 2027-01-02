@@ -12,7 +12,16 @@ OPanel {
     readonly property var video: backend.phoneVideo
     width: Math.min(850, parent.width - 72)
     height: Math.min(650, parent.height - 64)
-    onAboutToHide: if (streaming) video.stop()
+    onAboutToHide: {
+        verification.close()
+        if (streaming) video.stop()
+    }
+    DownloadVerification {
+        id: verification
+        onExternalConfirmed: (revision, index) => {
+            if (pane.video.downloadVerified(revision)) pane.close()
+        }
+    }
     onClosed: { source = ""; kind = ""; content = "" }
     Connections {
         target: pane.video
@@ -106,8 +115,12 @@ OPanel {
             }
             OButton {
                 objectName: "downloadPhoneVideo"
-                text: "下载后预览"; visible: backend.fileReady
-                onClicked: if (pane.video.download()) pane.close()
+                text: backend.fileReady ? "下载后预览" : "验证并下载预览"
+                visible: backend.fileReady || backend.verifiedDownloadReady
+                onClicked: {
+                    if (!backend.fileReady) verification.verifyResult(pane.title, "预览", pane.video.revision, -1)
+                    else if (pane.video.download()) pane.close()
+                }
             }
         }
         RowLayout {

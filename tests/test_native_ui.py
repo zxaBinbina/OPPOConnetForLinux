@@ -512,6 +512,11 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.screenshot("new-files")
             self.assertFalse(any(i.objectName() == "newFileDownload-0" for i in self.items(self.win.contentItem())))
             self.assertEqual(self.item("newFileDownload-1").property("text"), "验证并下载")
+            self.click("newFilePreview-1", wait=170)
+            self.assertEqual(self.item("verifyAndRetry").property("text"), "允许并预览")
+            publish([pending,ready | dict(path="/storage/emulated/0/other/IMG_2026.jpg")])
+            self.assertFalse(any(i.objectName() == "verifyAndRetry" for i in self.items(self.win.contentItem())))
+            publish([pending,ready])
             self.click("newFileDownload-1", wait=200)
             self.assertEqual(self.item("verifiedName").property("text"), ready["name"])
             download.assert_not_called()
@@ -1418,6 +1423,69 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             req = json.loads(self.command.call_args.args[0].split(" ",1)[1])
             self.assertEqual((req["op"],req["device"],req["path"]),("push","aa",str(src)))
             self.assertNotIn("verify_adb",req)
+
+        def test_single_file_editor_and_preview_confirm_purpose_before_dispatch(self):
+            self.win.resize(880,620)
+            self.device()
+            state = dict(device_id="AA", connected=True, transport="lan", selection=5, multi_device=True,
+                         file_ready=False, management_ready=True, verified_download_api=2, upload_api=1)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            with patch.object(NativePaths, "backend_available", return_value=True):
+                self.ctrl.poll()
+            self.command.reset_mock()
+            self.click("card-files")
+            self.click("category-0")
+            file = dict(name="小组计划.txt", path="/storage/emulated/0/小组计划.txt", is_dir=False,
+                        typeLabel="TXT", modified="", bucket="", sizeLabel="16 B")
+            self.ctrl.update(self.ctrl.filesChanged, files=[file], loading=False)
+            QTest.qWait(90)
+            self.click("entry-0")
+            QTest.mouseDClick(self.win, Qt.LeftButton, Qt.NoModifier, self.center("entry-0"))
+            QTest.qWait(200)
+            self.assertEqual(self.item("verifyAndRetry").property("text"), "允许并预览")
+            self.assertIn("副本", self.item("verifiedDescription").property("text"))
+            self.escape()
+            self.click("entry-0")
+            self.click("editSelection", wait=200)
+            self.assertIn("自动覆盖", self.item("verifiedDescription").property("text"))
+            self.assertEqual(self.item("verifyAndRetry").property("text"), "允许并编辑")
+            self.screenshot("verified-edit")
+            self.command.assert_not_called()
+            self.click("verifyAndRetry")
+            self.command.assert_called_once()
+            req = json.loads(self.command.call_args.args[0].split(" ",1)[1])
+            self.assertEqual((req["op"],req["verify_adb"],req["path"]),("get",True,file["path"]))
+            self.assertEqual(self.ctrl.transfer_queue.jobs[0]["action"],"编辑")
+
+        def test_search_single_verification_rejects_result_replacement(self):
+            self.device()
+            state = dict(device_id="AA", connected=True, transport="lan", selection=5, multi_device=True,
+                         file_ready=False, management_ready=True, verified_download_api=2)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            with patch.object(NativePaths, "backend_available", return_value=True):
+                self.ctrl.poll()
+            self.command.reset_mock()
+            self.click("openSearch")
+            self.item("sideQuery").setProperty("text", "上次旅行的照片")
+            with patch.object(self.ctrl, "write_file_request", return_value=True) as wire:
+                self.click("side-ai")
+            req = wire.call_args.args[0]
+            def feed(name):
+                path = "/storage/emulated/0/DCIM/" + name
+                self.ctrl.search.handle(dict(api="push.ai.search",deviceId="aa",
+                    result=dict(queryId=req["body"]["queryId"],flag=2,result=[
+                        dict(dataType="PICTURE", originMetadata=dict(absolutePath=path))])))
+                QTest.qWait(95)
+            feed("一.jpg")
+            self.click("searchResult-0",wait=180)
+            self.assertEqual(self.item("verifiedName").property("text"),"一.jpg")
+            feed("二.jpg")
+            self.click("verifyAndRetry")
+            self.command.assert_not_called()
+            self.click("searchResult-0",wait=180)
+            self.click("verifyAndRetry")
+            command = json.loads(self.command.call_args.args[0].split(" ",1)[1])
+            self.assertTrue(command["verify_adb"] and command["path"].endswith("/二.jpg"))
 
         def test_single_file_verification_binds_the_visible_selection(self):
             self.win.resize(880, 620)

@@ -104,8 +104,10 @@ class IncomingFiles(QObject):
             video = dict(path=path, name=item["name"], size=item["bytes"])
             if operation == "preview" and ui.phoneVideo.eligible(video):
                 return ui.phoneVideo.start(video)
-            if operation == "verified" and not ui.fileReady and ui.verifiedDownloadReady:
-                action, verified = "下载", True
+            if operation in ("verified", "verifiedPreview") and not ui.fileReady and ui.verifiedDownloadReady:
+                if operation == "verifiedPreview" and not item["preview"]:
+                    return False
+                action, verified = ("预览" if operation == "verifiedPreview" else "下载"), True
             elif operation == "preview" and ui._tracked and ui.fileReady and item["preview"]:
                 action, verified = "预览", False
             elif operation == "download" and ui._tracked and ui.fileReady:

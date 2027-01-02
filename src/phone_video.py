@@ -30,12 +30,14 @@ class PhoneVideo(QObject):
         super().__init__(ui)
         self.ui = ui
         self._owner = self._item = self._listener = self._control = None
+        self._revision = 0
         self._url = self._error = ""
         self.timeout = QTimer(self)
         self.timeout.setSingleShot(True)
         self.timeout.timeout.connect(lambda: self._failed("等待手机返回视频超时，请重试"))
 
     available = Property(bool, lambda self: bool(self._owner), notify=changed)
+    revision = Property(int, lambda self: self._revision, notify=changed)
     url = Property(str, lambda self: self._url, notify=changed)
     error = Property(str, lambda self: self._error, notify=changed)
 
@@ -161,17 +163,29 @@ class PhoneVideo(QObject):
 
     @Slot()
     def stop(self):
+        self._revision += 1
         self._item = None
         self._close()
         self.changed.emit()
 
     @Slot(result=bool)
     def download(self):
-        if not self._item or not self._current() or not self.ui._tracked:
+        return self._download(False)
+
+    @Slot(int, result=bool)
+    def downloadVerified(self, revision):
+        if revision != self._revision or not self.ui.verifiedDownloadReady or self.ui.fileReady:
+            self.ui.toast.emit("手机或视频已变化，请重新选择")
+            return False
+        return self._download(True)
+
+    def _download(self, verified):
+        if not self._item or not self._current() or not (verified or self.ui._tracked):
             self.ui.toast.emit("完整传输未就绪，请在文件管理中选择下载方式")
             return False
         try:
-            self.ui.transfer_queue.add("预览", [self._item["path"]], device=self.ui._active_device)
+            self.ui.transfer_queue.add("预览", [self._item["path"]], device=self.ui._active_device,
+                                       verify_adb=verified)
             self.ui.toast.emit("已请求下载预览副本，可在传输记录中查看进度")
             self.stop()
             return True

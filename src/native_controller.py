@@ -1005,6 +1005,10 @@ class NativeController(QObject):
         return bool(self.preview_kind(name) or Path(name).suffix.lower() in (
             ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".rtf"))
 
+    @Slot(str, result=bool)
+    def canPreview(self, name):
+        return bool(self.preview_kind(name))
+
     @Slot(int)
     def previewFile(self, index):
         if self.fileCategory == 1001 or not 0 <= index < len(self.files):
@@ -1044,8 +1048,15 @@ class NativeController(QObject):
                 self.toast.emit("投放未完成，请在手机支持的应用中重新拖入")
             return
         if action == "编辑":
-            self.pending_edits.pop(job["path"], None)
+            # Returning to the same phone after a device switch does not
+            # restore a pending editor launch or an old write-back watch.
+            pending = self.pending_edits.get(job["path"], {})
+            if pending.get("id") != job["id"]:
+                return
+            del self.pending_edits[job["path"]]
             self._refresh_edit_summary()
+            if not self.uploadReady:
+                return
         if state != "done":
             if state == "unverified":
                 self.toast.emit("未能验证手机传输证书，请在传输记录中选择“验证并重试”")
@@ -1100,19 +1111,26 @@ class NativeController(QObject):
 
     @Slot(int, int)
     def downloadVerified(self, index, revision):
+        self.receiveVerified(index, revision, "下载")
+
+    @Slot(int, int, str)
+    def receiveVerified(self, index, revision, action):
         if (not self.verifiedDownloadReady or self.fileReady or self.loading or self.fileBusy
                 or self.fileRevision != revision or not 0 <= index < len(self.files)
+                or action not in ("下载", "预览", "编辑")
                 or self.fileCategory == 1001 and not self.searchWord):
             self.toast.emit("文件列表或设备状态已变化，请重新选择文件")
             return
         item = self.files[index]
         folder = item.get("is_dir")
-        if (type(folder) is not bool or folder and not self.verifiedFolderReady or item.get("bucket")
+        if (type(folder) is not bool or folder and (action != "下载" or not self.verifiedFolderReady) or item.get("bucket")
                 or not item.get("path") or PurePosixPath(item["path"]).name != item.get("name")):
             self.toast.emit("请重新选择一个可下载的项目")
             return
         try:
-            if self.transfer_queue.add("下载", [item["path"]], folders={item["path"]} if folder else (), verify_adb=True):
+            if action == "编辑":
+                self.queue_edit(item["path"], verify=True)
+            elif self.transfer_queue.add(action, [item["path"]], folders={item["path"]} if folder else (), verify_adb=True):
                 self.toast.emit("正在验证手机传输证书")
         except (OSError, ValueError) as error:
             self.toast.emit(str(error))
@@ -1350,6 +1368,23 @@ class NativeController(QObject):
             except (OSError, ValueError) as error:
                 self.toast.emit(str(error))
 
+    def queue_edit(self, remote_path, *, verify=False):
+        self.active_file_device(upload=True)
+        if not self.canOpenFile(remote_path):
+            raise ValueError("此类型不支持自动打开，请下载后在接收目录查看")
+        for local, entry in self.watched_edits.items():
+            if entry["remote_path"] == remote_path and not Path(local).is_symlink() and Path(local).is_file():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(local))
+                return
+        if remote_path in self.pending_edits:
+            return
+
+        def registered(ids):
+            self.pending_edits[remote_path] = {"tracked": True, "name": PurePosixPath(remote_path).name, "id": ids[0]}
+            self._refresh_edit_summary()
+
+        self.transfer_queue.add("编辑", [remote_path], verify_adb=verify, on_queued=registered)
+
     @Slot(int)
     def editFile(self, index):
         if not self.fileReady:
@@ -1367,19 +1402,10 @@ class NativeController(QObject):
             self.toast.emit("此类型不支持自动打开，请下载后在接收目录查看")
             return
         if self._tracked:
-            for local, entry in self.watched_edits.items():
-                if entry["remote_path"] == remote_path and not Path(local).is_symlink() and Path(local).is_file():
-                    QDesktopServices.openUrl(QUrl.fromLocalFile(local))
-                    return
-            if remote_path in self.pending_edits:
-                return
-            self.pending_edits[remote_path] = {"tracked": True, "name": name}
             try:
-                self.transfer_queue.add("编辑", [remote_path])
+                self.queue_edit(remote_path)
             except (OSError, ValueError) as error:
-                self.pending_edits.pop(remote_path, None)
                 self.toast.emit(str(error))
-            self._refresh_edit_summary()
             return
         local_path = self.paths.downloads / name
         if local_path.is_file() and not local_path.is_symlink():
@@ -1416,7 +1442,8 @@ class NativeController(QObject):
     def openCopy(self, index):
         if 0 <= index < len(self.data["files"]):
             path = self.files[index]["path"]
-            filename = self.transfer_queue.lookup(path) if self._tracked else self.paths.downloads / PurePosixPath(path).name
+            filename = (self.transfer_queue.lookup(path) if self._tracked or self.multiDevice
+                        else self.paths.downloads / PurePosixPath(path).name)
             if filename and not self.canOpenFile(filename.name):
                 self.toast.emit("此类型不支持自动打开，请前往接收目录查看")
             elif filename and not filename.is_symlink() and filename.is_file():

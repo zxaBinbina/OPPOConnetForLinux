@@ -10,6 +10,10 @@ ColumnLayout {
     signal run()
     readonly property var search: backend.search
     spacing: 10
+    DownloadVerification {
+        id: verification
+        onExternalConfirmed: (revision, index) => pane.search.act(revision, index, "verified")
+    }
 
     FolderDialog {
         id: choose
@@ -111,9 +115,14 @@ ColumnLayout {
                     onClicked: row.act("send")
                 }
                 OButton {
-                    text: pane.local ? "打开" : row.entry.path ? "下载" : "复制"
-                    reason: !pane.local && row.entry.path && !backend.fileReady ? "手机文件传输尚未就绪" : ""
-                    onClicked: row.act(pane.local ? "open" : row.entry.path ? "download" : "copy")
+                    objectName: "searchResult-" + row.modelData.idx
+                    readonly property bool verify: !pane.local && !!row.entry.path && !backend.fileReady && backend.verifiedDownloadReady
+                    text: pane.local ? "打开" : verify ? "验证并下载" : row.entry.path ? "下载" : "复制"
+                    reason: !verify && !pane.local && row.entry.path && !backend.fileReady ? "手机文件传输尚未就绪" : ""
+                    onClicked: {
+                        if (verify) verification.verifyResult(row.entry.name, "下载", row.modelData.rev, row.modelData.idx)
+                        else row.act(pane.local ? "open" : row.entry.path ? "download" : "copy")
+                    }
                 }
             }
         }
