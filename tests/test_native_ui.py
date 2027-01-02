@@ -239,6 +239,58 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertFalse(g.connected)
             self.assertTrue(self.item("assistantGateway").isVisible())
 
+        def test_assistant_pair_after_precheck_then_stop_and_bind(self):
+            import time
+            from assistant_models import Client
+            from assistant_pair import encoder
+            try:
+                encoder()
+            except OSError:
+                self.skipTest("libqrencode unavailable")
+            self.win.resize(880, 620)
+            s = dict(token="test-qr", user=dict(ssoId="123456789"), brand="Heytap",
+                     countryCode="CN", expirationDate=time.time() + 900)
+            self.ctrl.account_store.save_session(s)
+            self.ctrl._sync_account_state()
+            self.ctrl.data["computerName"] = "测试电脑 + 窗口"
+            (self.paths.config / "device-id.txt").write_text("A2150000ABCD")
+            c, p = self.ctrl.assistant, self.ctrl.assistantPair
+            self.enterContext(patch("assistant_controller.official_client",
+                                    return_value=Client("test-ui", (("mock", "小布模型"),))))
+            submit = self.enterContext(patch.object(c.transport, "submit"))
+
+            def fake(address, token, stop, emit):
+                emit("ready")
+                stop.wait(6)
+
+            listen = self.enterContext(patch("assistant_pair.listen", side_effect=fake))
+            self.click("nav-assistant")
+            self.click("assistantNext")
+            self.click("assistantCheck")
+            submit.assert_called_once()
+            c.transport.completed.emit(c.turn, 0, [])
+            QTest.qWait(70)
+            self.assertTrue(c.allowed)
+            self.click("assistantPhonePair", wait=200)
+            listen.assert_not_called()
+            self.screenshot("assistant-before-pair")
+            self.click("pairConnect", wait=160)
+            self.assertTrue(p.active and p.qr)
+            self.assert_image_rendered("assistantPairCode")
+            self.screenshot("assistant-pair-qr")
+            self.click("pairClose", wait=180)
+            self.assertFalse(p.active or p.qr)
+            self.click("assistantPhonePair", wait=180)
+            self.click("pairConnect", wait=180)
+            p._handle(p._tag, "bound", "phone-1234")
+            QTest.qWait(100)
+            self.assertFalse(p.active or p.qr)
+            self.assertEqual(p.paired, "…1234")
+            self.screenshot("assistant-pair-bound")
+            self.click("pairForget")
+            self.assertFalse(p.paired)
+            self.escape()
+
         def enter_personal_model(self):
             self.win.resize(880, 620)
             self.click("nav-assistant")

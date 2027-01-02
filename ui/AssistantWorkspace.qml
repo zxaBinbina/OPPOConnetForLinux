@@ -89,6 +89,11 @@ ColumnLayout {
                 }
                 Item { Layout.fillWidth: true; visible: page.checkRequired }
                 OButton {
+                    objectName: "assistantPhonePair"; visible: !page.personal && page.agent.allowed
+                    text: "手机配对"; reason: page.pending
+                    onClicked: pairing.open()
+                }
+                OButton {
                     objectName: "assistantCheck"; visible: page.checkRequired
                     reason: page.pending || (backend.accountLoggedIn && !page.agent.available ? "请先准备本地 Windows 参考包" : "")
                     text: backend.accountLoggedIn ? "检查使用资格" : "登录 OPPO 账号"
@@ -273,6 +278,7 @@ ColumnLayout {
     }
     AssistantModels { id: models }
     AssistantHistory { id: history }
+    AssistantPairPanel { id: pairing }
     AssistantApproval { id: approval }
     OPanel {
         id: preview
