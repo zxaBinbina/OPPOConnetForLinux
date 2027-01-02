@@ -39,11 +39,10 @@ Item {
         }
         query.forceActiveFocus()
     }
-    property bool grid: true
+    readonly property bool grid: backend.fileGrid
     property bool typesOpen: true
     property bool sourcesOpen: false
     property bool editingPath: false
-    property bool reverse: false
     readonly property var directory: backend.files
     property var selected: []
     property int startIndex: -1
@@ -72,7 +71,7 @@ Item {
         let items = pane.directory
         const indices = []
         for (let i = 0; i < items.length; ++i) indices.push(i)
-        return reverse ? indices.reverse() : indices
+        return indices
     }
     readonly property string categoryTitle: {
         let current = categories.find(c => c.key === backend.fileCategory)
@@ -129,17 +128,31 @@ Item {
         if (category === -1) typesOpen = !typesOpen
         else if (category === -2) sourcesOpen = !sourcesOpen
         else {
-            reverse = false
             editingPath = false
             query.clear()
             backend.selectCategory(category)
             if (searching) backend.navigate("files")
         }
     }
-    function sortBy(key) {
-        let order = Number(key)
-        if (order === backend.fileSort) reverse = !reverse
-        else { reverse = false; backend.sortFiles(order) }
+    function sortArrow(order) {
+        if (pane.searching || order !== backend.fileSort) return ""
+        return (order === 0 || order === 2) !== backend.fileReverse ? "  ↑" : "  ↓"
+    }
+    component FileHeading: AbstractButton {
+        required property int order
+        objectName: "heading-" + order
+        implicitHeight: 36
+        enabled: !pane.searching && !pane.actionReason
+        hoverEnabled: true
+        Accessible.name: text + pane.sortArrow(order)
+        contentItem: OText {
+            text: parent.text + pane.sortArrow(parent.order)
+            font.pixelSize: 12
+            color: parent.hovered && parent.enabled || parent.visualFocus ? Theme.blue : Theme.muted
+            verticalAlignment: Text.AlignVCenter
+        }
+        HoverHandler { cursorShape: parent.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+        onClicked: backend.sortFiles(order)
     }
     Shortcut { sequence: "Ctrl+A"; enabled: view.activeFocus; onActivated: pane.selected = pane.results.slice() }
     Shortcut { sequence: "Ctrl+L"; enabled: !pane.searching && !pane.offline; onActivated: pane.editPath() }
@@ -450,25 +463,27 @@ Item {
                 onClicked: pane.operate("new")
             }
             Tool {
+                objectName: "showFileSort"
                 artwork: "menu_header_sort.svg"; hint: "排序"
                 visible: !pane.searching
-                reason: pane.offline
+                reason: pane.actionReason
                 onClicked: sortMenu.open()
                 OMenu {
                     id: sortMenu
                     y: parent.height + 4; x: parent.width - width
                     entries: [[9,"修改时间"],[0,"名称"],[7,"大小"],[2,"类型"]].map(pair => ({
                         key: String(pair[0]), active: backend.fileSort === pair[0],
-                        label: pair[1] + (backend.fileSort !== pair[0] ? "" : pane.reverse ? "  ↑" : "  ↓")
+                        label: pair[1] + pane.sortArrow(pair[0])
                     }))
-                    onPicked: key => pane.sortBy(key)
+                    onPicked: key => backend.sortFiles(Number(key))
                 }
             }
             Tool {
                 objectName: "switchView"
                 artwork: pane.grid ? "menu_header_list_view.svg" : "menu_header_view.svg"
                 hint: pane.grid ? "列表视图" : "宫格视图"
-                onClicked: pane.grid = !pane.grid
+                reason: pane.offline
+                onClicked: backend.toggleFileView()
             }
             Tool {
                 artwork: "more_menu_header.svg"; hint: "更多"
@@ -514,11 +529,11 @@ Item {
         RowLayout {
             visible: !pane.grid && !pane.offline
             Layout.fillWidth: true; Layout.leftMargin: 24; Layout.rightMargin: 24
-            Layout.preferredHeight: 36
-            OText { text: "名称"; Layout.fillWidth: true; font.pixelSize: 12; color: Theme.muted }
-            OText { text: "修改时间"; Layout.preferredWidth: 138; font.pixelSize: 12; color: Theme.muted }
-            OText { text: "类型"; Layout.preferredWidth: 65; font.pixelSize: 12; color: Theme.muted }
-            OText { text: "大小"; Layout.preferredWidth: 76; font.pixelSize: 12; color: Theme.muted }
+            Layout.preferredHeight: 36; Layout.maximumHeight: 36
+            FileHeading { text: "名称"; order: 0; Layout.fillWidth: true }
+            FileHeading { text: "修改时间"; order: 9; Layout.preferredWidth: 138 }
+            FileHeading { text: "类型"; order: 2; Layout.preferredWidth: 65 }
+            FileHeading { text: "大小"; order: 7; Layout.preferredWidth: 76 }
         }
         GridView {
             id: view
@@ -699,7 +714,10 @@ Item {
                 Connections { target: backend; function onDeviceSwitched() { fileRetry.stop() } }
             }
             OButton { text: "上一页"; quiet: true; visible: backend.pageNumber > 1; enabled: !backend.loading; onClicked: backend.nextPage(-1) }
-            OText { text: "第 " + backend.pageNumber + " 页"; font.pixelSize: 12; visible: backend.hasNextPage || backend.pageNumber > 1 }
+            OText {
+                text: backend.filePages > 1 ? backend.pageNumber + " / " + backend.filePages : "第 " + backend.pageNumber + " 页"
+                font.pixelSize: 12; visible: backend.hasNextPage || backend.pageNumber > 1
+            }
             OButton { text: "下一页"; quiet: true; visible: backend.hasNextPage; enabled: !backend.loading; onClicked: backend.nextPage(1) }
             Tool { artwork: Theme.icon("panel-path-folder"); hint: "打开接收目录"; onClicked: backend.openDownloads() }
         }

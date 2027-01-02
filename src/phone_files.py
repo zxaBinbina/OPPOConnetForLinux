@@ -299,11 +299,11 @@ class FileWorkspace:
             ui.update(ui.filesChanged, loading=False)
             return
         if self.original is None:
-            self.original = (ui.pageNumber, {k: ui.data[k] for k in ("files", "pageNumber", "hasNextPage", "fileHint")})
+            self.original = (ui.pageNumber, {k: ui.data[k] for k in ("files", "pageNumber", "filePages", "hasNextPage", "fileHint")})
         ui.requests.clear()
         ui.initial_listing_requested = True
         ui.update(ui.fileActionsChanged, searchWord=term.strip())
-        ui.update(ui.filesChanged, files=[], loading=True, pageNumber=1, hasNextPage=False, fileHint="搜索手机文件和相册…")
+        ui.update(ui.filesChanged, files=[], loading=True, pageNumber=1, filePages=0, hasNextPage=False, fileHint="搜索手机文件和相册…")
         ui.extend_file_timeout(60)
 
     def finish_search(self):

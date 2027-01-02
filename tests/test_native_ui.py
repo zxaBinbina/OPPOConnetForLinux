@@ -2334,6 +2334,34 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.assertFalse(meta.detail)
                 self.screenshot("phone-categories")
 
+        def test_file_list_headers_and_layout_are_specific_to_the_current_tab(self):
+            self.device()
+            c = self.ctrl
+            c._active_device = "aa"
+            self.click("card-files")
+            self.click("category-0")
+            self.click("switchView")
+            self.assertFalse(c.fileGrid)
+            self.click("heading-7")
+            self.assertEqual((c.fileSort,c.fileReverse),(7,False))
+            self.click("heading-7")
+            self.assertTrue(c.fileReverse)
+            self.click("category-2048")
+            self.assertTrue(c.fileGrid)
+            self.assertEqual((c.fileSort,c.fileReverse),(9,False))
+            self.click("category-0")
+            self.assertFalse(c.fileGrid)
+            self.assertEqual((c.fileSort,c.fileReverse),(7,True))
+            c.update(c.filesChanged, files=[dict(name="收据 2.pdf",path="/storage/emulated/0/收据 2.pdf",
+                     bucket="",is_dir=False,sizeLabel="1.2 MB",modified="2027/01/01 12:31",typeLabel="PDF")],
+                     filePages=3,pageNumber=1,hasNextPage=True,fileHint="本页 1 项")
+            self.click("showFileSort",wait=120)
+            self.screenshot("file-sort")
+            self.assertLess(self.center("heading-7").y(), 170)
+            self.assertLess(self.center("entry-0").y() - self.center("heading-7").y(), 90)
+            self.click("menu-0")
+            self.assertEqual((c.fileSort,c.fileReverse),(0,False))
+
         def test_file_categories_selection_menus_and_search(self):
             self.win.resize(880, 620)
             self.device()

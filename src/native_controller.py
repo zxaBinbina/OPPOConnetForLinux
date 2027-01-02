@@ -22,7 +22,7 @@ from native_backend import (
     edit_upload_command,
     file_command,
     file_list_request,
-    listing_position, normalize_file_response,
+    normalize_file_response,
     send_control,
 )
 from oppo_account import (
@@ -63,6 +63,7 @@ from nearby_devices import NearbyDevices
 from phone_sync import PhoneSync
 from phone_watch import FileWatch
 from edit_checks import EditChecks, source_time
+from file_views import FileViews, Listing, ORDERS
 from desktop_files import DesktopFiles
 
 
@@ -166,6 +167,9 @@ class NativeController(QObject):
     fileCategory = value_property("fileCategory", int, filesChanged)
     albumName = value_property("albumName", str, filesChanged)
     fileSort = value_property("fileSort", int, filesChanged)
+    fileReverse = value_property("fileReverse", bool, filesChanged)
+    fileGrid = value_property("fileGrid", bool, filesChanged)
+    filePages = value_property("filePages", int, filesChanged)
     pageNumber = value_property("pageNumber", int, filesChanged)
     hasNextPage = value_property("hasNextPage", bool, filesChanged)
     fileHint = value_property("fileHint", str, filesChanged)
@@ -259,6 +263,7 @@ class NativeController(QObject):
                          transfers=[], activeTransfers=0, remotePath=PHONE_ROOT, loading=False,
                          fileRevision=0, fileBusy=False, clipboardLabel="", searchWord="",
                          fileCategory=0, fileSort=0, albumName="", pageNumber=1, hasNextPage=False, fileHint="连接手机后，查看和管理手机文件",
+                         fileGrid=True, fileReverse=False, filePages=0,
                          watchedEditCount=0, watchedEditLabel="",
                          accountLoggedIn=account["logged_in"], accountName=account["name"],
                          accountAvatar=account["avatar"], accountCountry=account["country"], accountBrand=account["brand"],
@@ -299,6 +304,7 @@ class NativeController(QObject):
         self._upload_target = None
         self.workspace = FileWorkspace(self)
         self._file_metadata = FileMetadata(self)
+        self.file_views = FileViews(self)
         self._file_watch = FileWatch(self)
         self._phone_folders = PhoneFolders(self)
         self._incoming_files = IncomingFiles(self)
@@ -504,6 +510,7 @@ class NativeController(QObject):
                     deviceName=devices[0]["name"] if devices else "手机")
 
     def _clear_files(self):
+        self.file_views.reset()
         self._file_watch.reset()
         self._cast_export.clear()
         self._desktop_files.release()
@@ -526,7 +533,7 @@ class NativeController(QObject):
         self.initial_listing_requested = False
         self._album_key = ""
         self.update(self.filesChanged, files=[], loading=False, pageNumber=1, hasNextPage=False,
-                    remotePath=PHONE_ROOT, fileCategory=0, fileSort=0, albumName="",
+                    remotePath=PHONE_ROOT, fileCategory=0, fileSort=0, albumName="", fileReverse=False, fileGrid=True, filePages=0,
                     fileHint="连接手机后，查看和管理手机文件")
 
     @Slot()
@@ -561,12 +568,15 @@ class NativeController(QObject):
         if self._tracked:
             self._ready_peers.add(device_id)
         selection = state.get("selection") if multi else None
+        entering = connected and (not self.connected or not self.managementReady and management_ready)
         switched = self.connected and (self._active_device != device_id or self._selection != selection)
         if switched or self.connected and (not connected or self.managementReady and not management_ready
                                            or self.fileReady and not file_ready or self.uploadReady and not (file_ready or upload)):
             self._clear_files()
         self._active_device = device_id
         self._selection = selection
+        if entering or switched and connected:
+            self.update(self.filesChanged, **self.file_views.open(self.fileCategory))
         if multi and connected:
             self._edit_checks.observe(state)
         self._phone_video.sync(state)
@@ -726,21 +736,23 @@ class NativeController(QObject):
     def endSearch(self):
         self.workspace.leave_search()
 
-    def request_files(self, page=1):
+    def request_files(self, page=1, *, redirected=False):
         if not self.managementReady:
             self.toast.emit("请先连接手机并授予文件访问权限")
             return False
         if self.oshare.state() != QLocalSocket.LocalSocketState.ConnectedState:
             return False
         try:
-            request = file_list_request(self._listing_device(), self.data["remotePath"], page,
+            physical = self.file_views.physical(page)
+            request = file_list_request(self._listing_device(), self.data["remotePath"], physical,
                                         category=self.fileCategory, bucket=self._album_key, sort_order=self.fileSort,
                                         source_package=self._file_metadata.source(self.fileCategory))
         except ValueError as error:
             self.toast.emit(str(error))
             return False
         self.requests.clear()
-        self.requests[request["sessionId"]] = (self.data["remotePath"], page)
+        self.requests[request["sessionId"]] = Listing(self.remotePath, page, physical, request["api"],
+                                                       self.file_views.scope(), redirected)
         if not self.write_file_request(request):
             self.requests.clear()
             self.update(self.filesChanged, loading=False, fileHint="无法读取手机文件，请刷新重试")
@@ -810,21 +822,31 @@ class NativeController(QObject):
                 except ValueError:
                     self._recent_failed()
                 continue
-            request = self.requests.pop(session, None)
-            if not request:
+            request = self.requests.get(session)
+            if not request or message.get("api", request.api) != request.api:
                 continue
-            path, page = request
+            del self.requests[session]
+            if request.scope != self.file_views.scope():
+                continue
+            path = request.path
             try:
                 items = normalize_file_response(message, path, recycle_bin=self.fileCategory == 1001)
-                page, has_next = listing_position(message, page, len(items))
-                self.thumbnails.listed(items, path, page)
-                if self.fileSort == 0:
-                    items.sort(key=lambda item: (not item["is_dir"], item["name"].casefold()))
+                page, has_next, physical, pages = self.file_views.position(request, message, len(items))
+                if has_next is None:
+                    if not self.request_files(page, redirected=True):
+                        self.update(self.filesChanged, loading=False, fileHint="无法读取倒序页面，请刷新后重试")
+                    continue
+                self.thumbnails.listed(items, path, physical)
+                self.file_views.sort(items)
                 self.describe_files(items)
                 if not items and page > 1 and self.request_files(page - 1):
                     continue
+                paged = has_next or page > 1
+                hint = f"本页 {len(items)} 项" if paged else f"共 {len(items)} 项"
+                if paged and self.fileReverse and not pages:
+                    hint += "，仅本页倒序"
                 self.update(self.filesChanged, files=items, remotePath=path, pageNumber=page, hasNextPage=has_next,
-                            loading=False, fileHint=f"共 {len(items)} 项")
+                            filePages=pages, loading=False, fileHint=hint)
             except ValueError as error:
                 self.update(self.filesChanged, loading=False, fileHint=str(error))
 
@@ -863,7 +885,7 @@ class NativeController(QObject):
         self.requests.clear()
         self.update(self.filesChanged, fileCategory=category, albumName=album,
                     remotePath=path, files=[], pageNumber=1, hasNextPage=False,
-                    loading=False, fileSort=9 if category else 0, fileHint="等待手机文件服务就绪")
+                    loading=False, fileHint="等待手机文件服务就绪", **self.file_views.open(category))
         if self.managementReady and not self.request_files(1):
             self.initial_listing_requested = False
 
@@ -874,9 +896,23 @@ class NativeController(QObject):
 
     @Slot(int)
     def sortFiles(self, order):
-        if order in (0, 2, 7, 9):
-            self.update(self.filesChanged, fileSort=order)
-            self.refreshFiles()
+        if (order not in ORDERS or self.searchWord or self.fileBusy or not self.managementReady
+                or self.loading):
+            return
+        reverse = order == self.fileSort and not self.fileReverse
+        self.file_views.reset()
+        self.update(self.filesChanged, fileSort=order, fileReverse=reverse,
+                    filePages=0, pageNumber=1, hasNextPage=False, files=[])
+        self.file_views.remember()
+        if not self.request_files(1):
+            self.update(self.filesChanged, fileHint="等待手机文件服务就绪")
+            self.initial_listing_requested = False
+
+    @Slot()
+    def toggleFileView(self):
+        if self.managementReady:
+            self.update(self.filesChanged, fileGrid=not self.fileGrid)
+            self.file_views.remember()
 
     @Slot(str)
     def goPath(self, path):

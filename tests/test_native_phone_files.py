@@ -443,6 +443,113 @@ class WorkspaceLoopback(unittest.TestCase):
         self.send(listing, [], deviceId=DEVICE)
         self.assertFalse(c.loading or c.files)
 
+    def test_view_preferences_are_private_per_device_and_resolve_app_categories_by_package(self):
+        from file_views import FileViews
+        c = self.c
+        c.fileMetadata._sources[10017] = ("org.example.notes", "我的笔记", 2)
+        c.update(c.filesChanged, fileCategory=10017, fileSort=7, fileReverse=True)
+        c.toggleFileView()
+        path = c.file_views.path
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(DEVICE, path.read_text())
+        self.assertNotIn("org.example", path.read_text())
+        views = FileViews(c)
+        c.fileMetadata._sources[10020] = c.fileMetadata._sources.pop(10017)
+        self.assertEqual(views.open(10020),
+                         dict(fileSort=7, fileReverse=True, fileGrid=False, filePages=0))
+        self.assertTrue(views.open(10017)["fileGrid"])
+        self.assertEqual(views.open(0), dict(fileSort=0,fileReverse=False,fileGrid=True,filePages=0))
+        c._active_device = "aabb"
+        self.assertEqual(views.open(10020), dict(fileSort=9,fileReverse=False,fileGrid=True,filePages=0))
+        c.update(c.filesChanged, fileCategory=1)
+        views.remember()
+        self.assertEqual(views.open(1), dict(fileSort=9,fileReverse=False,fileGrid=False,filePages=0))
+        key = views._key(1)
+        for malformed in ("[", "null", json.dumps({key:[True,0,False]}), json.dumps({key:[7,False,0]})):
+            path.write_text(malformed)
+            self.assertTrue(FileViews(c).open(1)["fileGrid"])
+
+    def test_reversing_a_three_page_listing_uses_the_last_scanner_page_and_original_thumbnail_offsets(self):
+        c = self.c
+        self.state.write_text(json.dumps(dict(device_id=DEVICE, connected=True, selection=8, multi_device=True,
+                                              management_ready=True, file_ready=False)))
+        c._selection = 8
+        c.data.update(multiDevice=True, fileReady=False, managementReady=True)
+        rows = [dict(filePath=PHONE_ROOT+f"/{i}.jpg", fileSize=i) for i in range(1,406)]
+        def page(n):
+            return {"data": {"pageNo":n, "total":405, "result":rows[(n-1)*200:n*200]}}
+        c.sortFiles(0)
+        probe = self.read()
+        self.assertTrue(c.fileReverse and c.loading)
+        self.assertEqual((probe["body"]["pageNo"],probe["body"]["sortOrder"]),(1,0))
+        self.send(probe, page(1))
+        self.assertFalse(c.files)
+        last = self.read()
+        self.assertEqual(last["body"]["pageNo"],3)
+        self.send(last, page(3))
+        self.assertEqual((c.pageNumber,c.filePages,c.hasNextPage), (1,3,True))
+        self.assertEqual([row["size"] for row in c.files], [405,404,403,402,401])
+        c.fileThumbnail(0, c.fileRevision)
+        thumb = self.read()
+        self.assertEqual((thumb["body"]["pageNo"],thumb["body"]["pageSize"]), (51,8))
+        c.nextPage(1)
+        middle = self.read()
+        self.assertEqual(middle["body"]["pageNo"],2)
+        self.send(middle, page(2))
+        self.assertEqual((c.pageNumber, c.files[0]["size"]), (2,400))
+        c.nextPage(1)
+        first = self.read()
+        self.assertEqual(first["body"]["pageNo"],1)
+        self.send(first,page(1))
+        self.assertEqual((c.pageNumber,c.hasNextPage,c.files[-1]["size"]), (3,False,1))
+        c.sortFiles(0)
+        self.assertFalse(c.fileReverse)
+        forward = self.read()
+        self.send(forward,page(1))
+        self.assertEqual(c.files[1]["name"],"2.jpg")
+        self.assertEqual((c.pageNumber,c.hasNextPage), (1,True))
+
+    def test_changing_totals_cannot_make_reversed_page_refresh_loop(self):
+        c = self.c
+        rows = [dict(filePath=PHONE_ROOT+f"/{i}.txt") for i in range(200)]
+        c.sortFiles(0)
+        req = self.read()
+        self.send(req, {"data": {"pageNo":1, "total":400, "result":rows}})
+        second = self.read()
+        self.send(second, {"data":{"pageNo":2,"total":600,"result":rows}})
+        self.assertFalse(c.requests or c.loading or c.files)
+        self.assertIn("刷新", c.fileHint)
+        c.refreshFiles()
+        req = self.read()
+        self.assertEqual(req["body"]["pageNo"],3)
+        self.send(req, {"data":{"pageNo":1,"total":12,"result":rows[:12]}})
+        self.assertEqual((c.filePages,c.pageNumber,c.hasNextPage), (1,1,False))
+        c.refreshFiles()
+        req = self.read()
+        self.send(req, rows)
+        self.assertIn("仅本页倒序", c.fileHint)
+        self.assertTrue(c.hasNextPage)
+
+    def test_sort_headings_group_folders_and_ignore_replies_for_other_operations(self):
+        c = self.c
+        rows = [dict(filePath=PHONE_ROOT+"/"+name, fileSize=size, fileType=kind)
+                for name,size,kind in [("b.txt",9,"text"), ("z",0,"files"), ("a.png",1,"image")]]
+        for order,names in [(7,["z","b.txt","a.png"]), (7,["z","a.png","b.txt"]),
+                            (2,["z","a.png","b.txt"]), (2,["b.txt","a.png","z"])]:
+            c.sortFiles(order)
+            req = self.read()
+            self.assertEqual(req["body"]["sortOrder"],order)
+            self.send(req | dict(api="file.info.search"),rows)
+            self.assertTrue(c.loading)
+            self.send(req,rows)
+            self.assertEqual([row["name"] for row in c.files],names)
+        c.selectCategory(2048)
+        self.assertEqual(self.read()["body"]["sortOrder"],9)
+        c.selectCategory(0)
+        req = self.read()
+        self.assertEqual(req["body"]["sortOrder"],2)
+        self.assertTrue(c.fileReverse)
+
     def inline_listing(self):
         c = self.c
         state = dict(device_id=DEVICE, connected=True, selection=8, multi_device=True,
