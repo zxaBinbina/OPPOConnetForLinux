@@ -29,7 +29,9 @@ OPanel {
                     ? backend.fileReminders : feature === "clipboard" ? backend.clipboardOn : backend.notificationsOn
                 readonly property bool canRequest: backend.phoneSync.available.includes(feature)
                 readonly property bool waiting: backend.phoneSync.pending === feature
+                readonly property bool unsupported: feature === "notifications" && backend.devices[0]?.switches?.interactive === false
                 objectName: "sync-" + modelData.route
+                reason: unsupported ? "当前设备不支持通知同步" : ""
                 width: parent.width; height: 74
                 quiet: true
                 text: modelData.label
@@ -44,13 +46,14 @@ OPanel {
                         OText {
                             objectName: "phoneSwitch-" + row.modelData.route
                             readonly property var state: backend.devices[0]?.switches?.[row.modelData.route]
-                            text: row.text + (state === undefined ? "" : state ? " · 设备已开启" : " · 设备未开启")
+                            text: row.text + (row.unsupported ? " · 设备不支持" :
+                                state === undefined ? "" : state ? " · 设备已开启" : " · 设备未开启")
                             font.weight: Font.Medium; font.pixelSize: 15
                         }
                         OText { text: row.modelData.info; color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.Wrap }
                     }
                     OText {
-                        visible: row.localOn && !row.canRequest
+                        visible: !row.unsupported && row.localOn && !row.canRequest
                         text: row.modelData.route === "handoff" ? (backend.handoff.items.length
                                ? backend.handoff.items.length + " 条待处理" : backend.appRelay ? "电脑端已开启" : "电脑端未开启")
                                : row.modelData.route === "new" && backend.incomingFiles.items.length
@@ -62,7 +65,7 @@ OPanel {
                     }
                     OButton {
                         objectName: "enableSync-" + row.feature
-                        visible: !row.localOn || row.canRequest
+                        visible: !row.unsupported && (!row.localOn || row.canRequest)
                         text: !row.localOn ? "开启电脑端" : row.waiting ? "等待设备确认" : "请求设备开启"
                         textColor: Theme.blue
                         font.pixelSize: 13

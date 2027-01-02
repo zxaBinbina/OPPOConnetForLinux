@@ -605,6 +605,15 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.assertTrue(self.item("noticeConfirm").isEnabled())
             self.screenshot("notifications-sms")
             self.command.assert_not_called()
+            status = self.paths.runtime / "oplus-connectd-state.json"
+            status.write_text(json.dumps(state | dict(phone_switches={"notifications": False})))
+            publish([ring, code, notice])
+            self.assertFalse(self.ctrl.notifications)
+            self.assertFalse(any(i.objectName() == "noticeConfirm" for i in self.items(self.win.contentItem())))
+            self.command.assert_not_called()
+            status.write_text(json.dumps(state))
+            publish([ring, code, notice])
+            self.click("noticeSms-0", wait=180)
             publish([code, notice])
             self.assertFalse(any(i.objectName() == "noticeConfirm" for i in self.items(self.win.contentItem())))
             self.command.assert_not_called()
@@ -1415,6 +1424,12 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             QTest.qWait(50)
             self.assertIn("已开启", self.item("phoneSwitch-clipboard").property("text"))
             self.assertTrue(self.item("enableSync-handoff").isEnabled())
+            state["phone_switches"].update(interactive=False, notifications=False)
+            c.update(c.connectionChanged, **c._device_list(True, c._active_device, {c._active_device: state}))
+            c.phoneSync.sync(state)
+            QTest.qWait(60)
+            self.assertFalse(self.item("sync-notifications").isEnabled())
+            self.assertIn("不支持", self.item("phoneSwitch-notifications").property("text"))
 
         def test_device_battery_and_switches_follow_selection(self):
             self.device()

@@ -8,7 +8,7 @@ use zbus::Connection;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Permit {
-    selection: u64,
+    scope: crate::peers::SyncScope,
     remote: SystemTime,
     revision: u64,
     pub rich: bool,
@@ -53,9 +53,9 @@ impl Session {
         if !cfg.enabled {
             return None;
         }
-        let (selection, html) = self.peers.clipboard_scope(&self.owner)?;
+        let (scope, html) = self.peers.clipboard_scope(&self.owner)?;
         Some(Permit {
-            selection,
+            scope,
             remote: local_generation()?,
             revision: 0,
             rich: cfg.rich && html,

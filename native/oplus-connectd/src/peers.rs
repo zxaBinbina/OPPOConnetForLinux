@@ -1,5 +1,8 @@
 //! Live, authenticated OAF peers. Only the foreground peer owns desktop integration.
 //! A background phone keeps its OShare connection and explicitly addressed transfers.
+#[path = "peers_sync.rs"]
+mod sync;
+pub(crate) use sync::{SyncKind, SyncScope};
 use crate::paths;
 use serde_json::{json, Value};
 use std::{
@@ -16,6 +19,7 @@ struct State {
     // Foreground first. Keep connection order for deterministic failover.
     devices: Vec<Value>,
     epoch: u64,
+    sync_generations: [u64; 4],
     topics: crate::databus_events::Topics,
 }
 
@@ -140,11 +144,6 @@ impl Peers {
         self.lock().devices.iter().any(|p| p["device_id"] == id)
     }
 
-    /// A switch or disconnect and the notification snapshot are serialized.
-    pub fn notifications(&self, id:&str, selection:u64, rows:&Value) {
-        self.desktop_snapshot(id, selection, "oplus-connectd-notifs.json", rows);
-    }
-
     pub fn desktop_snapshot(&self, id:&str, selection:u64, file:&'static str, rows:&Value) {
         let state = self.lock();
         if state.epoch == selection && state.devices.first().is_some_and(|p| p["device_id"] == id) {
@@ -165,15 +164,9 @@ impl Peers {
         let state = self.lock();
         state.epoch == epoch && state.devices.first().is_some_and(|p| {
             p["device_id"] == id && (p["device_type"] != 10 || name == "clipboard")
+                && !(name == "notifications" && p["phone_switches"]["interactive"] == false)
                 && p["phone_switches"][name] == false
         })
-    }
-
-    pub fn clipboard_scope(&self, id: &str) -> Option<(u64, bool)> {
-        let state = self.lock();
-        let phone = state.devices.first().filter(|p| p["device_id"] == id)?;
-        let settings = &phone["phone_switches"];
-        (settings["clipboard"] != false).then_some((state.epoch, settings["html"] != false))
     }
 
     pub fn select(&self, id: &str) -> bool {
@@ -223,6 +216,7 @@ impl Peers {
         };
         state.topics.status(id, &update);
         let entry = &mut state.devices[index];
+        let before = (index == 0 && update.switches.is_some()).then(|| entry["phone_switches"].clone());
         let mut changed = false;
         if let Some((level, charging)) = update.battery {
             let battery = json!({"level":level, "charging":charging});
@@ -247,6 +241,9 @@ impl Peers {
             }
         }
         if changed {
+            if let Some(previous) = before {
+                self.expire_sync(&mut state, &previous);
+            }
             self.publish(&mut state, false);
         }
     }

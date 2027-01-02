@@ -1,5 +1,6 @@
 //! Receipt-bound screenshot clipboard updates. Never infer completion from
 //! the presence, name or apparent size of an unrelated file in Downloads.
+use crate::peers::{SyncKind, SyncScope};
 use crate::{clipboard, paths, transfers, SharedPeers};
 use serde_json::Value;
 use std::{io, path::Path, process::Stdio, time::Duration};
@@ -72,7 +73,7 @@ pub fn request(text: &str, device: &str) -> Option<transfers::Request> {
     Some(request)
 }
 
-const SNAPSHOT: &str = "oplus-connectd-new-files.json";
+pub(crate) const SNAPSHOT: &str = "oplus-connectd-new-files.json";
 const LIMIT: usize = 12;
 
 struct Entry {
@@ -180,7 +181,7 @@ fn parse(text: &str) -> Option<Event> {
 
 #[derive(Default)]
 pub struct Inbox {
-    selection: Option<u64>,
+    selection: Option<SyncScope>,
     rows: Vec<Entry>,
     newest: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
@@ -195,12 +196,12 @@ impl Inbox {
     fn publish(&self, device: &str, peers: &SharedPeers) {
         if let Some(epoch) = self.selection {
             let rows = Value::Array(self.rows.iter().map(|r| r.data.clone()).collect());
-            peers.desktop_snapshot(device, epoch, SNAPSHOT, &rows);
+            peers.sync_snapshot(device, epoch, &rows);
         }
     }
 
     pub fn sync(&mut self, device: &str, peers: &SharedPeers, enabled: bool) {
-        let selection = peers.selected(device);
+        let selection = peers.sync_scope(device, SyncKind::NewFiles);
         let before = self.rows.len();
         if self.selection != selection || !enabled {
             self.rows.clear();
@@ -248,7 +249,7 @@ impl Inbox {
         }
         self.rows
             .retain(|r| r.name != new.name || (!r.pending && r.path != new.path));
-        new.data["selection"] = serde_json::json!(epoch);
+        new.data["selection"] = serde_json::json!(epoch.selection);
         let ready = !new.pending;
         self.rows.insert(0, new);
         self.rows.truncate(LIMIT);
@@ -259,7 +260,7 @@ impl Inbox {
     pub async fn receipt(
         &self,
         device: String,
-        epoch: u64,
+        epoch: SyncScope,
         generation: clipboard::Permit,
         peers: SharedPeers,
         bridge: clipboard::ClipboardBridge,
@@ -286,7 +287,7 @@ impl Drop for Inbox {
 
 pub struct Receipt {
     device: String,
-    epoch: u64,
+    epoch: SyncScope,
     generation: clipboard::Permit,
     peers: SharedPeers,
     bridge: clipboard::ClipboardBridge,
@@ -387,7 +388,7 @@ pub async fn on_receipt(ticket: transfers::Ticket, check: Receipt) {
         return;
     }
     let current = || {
-        check.peers.selected(&check.device) == Some(check.epoch)
+        check.peers.sync_scope(&check.device, SyncKind::NewFiles) == Some(check.epoch)
             && check.newest.load(std::sync::atomic::Ordering::SeqCst) == check.sequence
             && check.root == paths::download_dir()
             && crate::databus::DataBusMsg::read_sync_switches().2
@@ -493,6 +494,26 @@ mod tests {
         ));
         assert!(!inbox.accept(&finished, phone, &peers, false));
         assert!(inbox.accept(&finished, phone, &peers, true));
+        let id = snapshot()[0]["id"].clone();
+        let toggle = |on| {
+            peers.status(
+                phone,
+                crate::device_status::Update {
+                    switches: Some(serde_json::json!({"new":on})),
+                    ..Default::default()
+                },
+            )
+        };
+        toggle(false);
+        assert_eq!(snapshot(), serde_json::json!([]));
+        assert!(!inbox.accept(&quick, phone, &peers, true));
+        assert!(!inbox.accept(&finished, phone, &peers, true));
+        assert_eq!(snapshot(), serde_json::json!([]));
+        toggle(true);
+        inbox.sync(phone, &peers, true);
+        assert_eq!(snapshot(), serde_json::json!([]));
+        assert!(inbox.accept(&finished, phone, &peers, true));
+        assert_ne!(snapshot()[0]["id"], id);
         assert!(peers.select(other));
         assert_eq!(snapshot(), serde_json::json!([]));
         assert!(!inbox.accept(&finished, phone, &peers, true));

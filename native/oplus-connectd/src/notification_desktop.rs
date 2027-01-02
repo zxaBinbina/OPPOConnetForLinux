@@ -1,6 +1,7 @@
 //! One worker per foreground epoch. D-Bus delays must not block the OAF
 //! receive loop. The Qt list remains independent of desktop toast lifetimes.
 use super::{center::*, NotificationEvent as Event, OutboundNotifMsg, TOPIC_NOTIF_SUB};
+use crate::peers::{SyncKind, SyncScope};
 use crate::{clipboard::ClipboardBridge, SharedPeers};
 use base64::Engine;
 use futures_util::StreamExt;
@@ -36,8 +37,8 @@ enum Signal {
 pub struct NotificationManager {
     peers: SharedPeers,
     clipboard: ClipboardBridge,
-    out: mpsc::UnboundedSender<OutboundNotifMsg>,
-    current: Option<(u64, mpsc::Sender<Input>)>,
+    out: mpsc::UnboundedSender<(SyncScope, OutboundNotifMsg)>,
+    current: Option<(SyncScope, mpsc::Sender<Input>)>,
     calls: Arc<AtomicU64>,
 }
 
@@ -45,7 +46,7 @@ impl NotificationManager {
     pub fn new(
         peers: SharedPeers,
         clipboard: ClipboardBridge,
-        out: mpsc::UnboundedSender<OutboundNotifMsg>,
+        out: mpsc::UnboundedSender<(SyncScope, OutboundNotifMsg)>,
     ) -> Self {
         Self {
             peers,
@@ -57,13 +58,13 @@ impl NotificationManager {
     }
 
     pub fn sync(&mut self, device: &str, game: bool) {
-        let Some(selection) = self.peers.selected(device) else {
+        let Some(selection) = self.peers.sync_scope(device, SyncKind::Notifications) else {
             self.current = None;
             return;
         };
         if game {
             if self.current.take().is_some() {
-                self.peers.notifications(device, selection, &json!([]));
+                self.peers.sync_snapshot(device, selection, &json!([]));
             }
             return;
         }
@@ -79,7 +80,7 @@ impl NotificationManager {
         let worker = Worker {
             peers: self.peers.clone(),
             device: device.to_owned(),
-            selection,
+            scope: selection,
             clipboard: self.clipboard.clone(),
             out: self.out.clone(),
             dbus: None,
@@ -122,9 +123,9 @@ impl NotificationManager {
 struct Worker {
     peers: SharedPeers,
     device: String,
-    selection: u64,
+    scope: SyncScope,
     clipboard: ClipboardBridge,
-    out: mpsc::UnboundedSender<OutboundNotifMsg>,
+    out: mpsc::UnboundedSender<(SyncScope, OutboundNotifMsg)>,
     dbus: Option<Connection>,
     rows: Vec<Row>,
     policy: Policy,
@@ -134,7 +135,8 @@ struct Worker {
 
 impl Worker {
     fn current(&self) -> bool {
-        !self.out.is_closed() && self.peers.selected(&self.device) == Some(self.selection)
+        !self.out.is_closed()
+            && self.peers.sync_scope(&self.device, SyncKind::Notifications) == Some(self.scope)
     }
 
     async fn run(mut self, mut rx: mpsc::Receiver<Input>) {
@@ -244,14 +246,13 @@ impl Worker {
                     .iter()
                     .rev()
                     .filter(|r| !r.expired())
-                    .map(|r| r.snapshot(self.selection, self.policy, only))
+                    .map(|r| r.snapshot(self.scope.selection, self.policy, only))
                     .collect(),
             )
         } else {
             json!([])
         };
-        self.peers
-            .notifications(&self.device, self.selection, &data);
+        self.peers.sync_snapshot(&self.device, self.scope, &data);
     }
 
     async fn remove(&mut self, i: usize) {
@@ -338,7 +339,7 @@ impl Worker {
                 let Ok(req) = serde_json::from_str::<Request>(arg) else {
                     return;
                 };
-                if req.selection != self.selection {
+                if req.selection != self.scope.selection {
                     return;
                 }
                 if let Some(i) = self.rows.iter().position(|r| r.token == req.token) {
@@ -357,12 +358,15 @@ impl Worker {
                     }
                 }
                 if self.current() {
-                    let _ = self.out.send(OutboundNotifMsg {
-                        topic: TOPIC_NOTIF_SUB,
-                        key: "HeySynergy_Notification_Consumer_Delete_All",
-                        value: json!(""),
-                        selection: self.selection,
-                    });
+                    let _ = self.out.send((
+                        self.scope,
+                        OutboundNotifMsg {
+                            topic: TOPIC_NOTIF_SUB,
+                            key: "HeySynergy_Notification_Consumer_Delete_All",
+                            value: json!(""),
+                            selection: self.scope.selection,
+                        },
+                    ));
                 }
             }
             "dismiss" | "reply" => {
@@ -425,9 +429,13 @@ impl Worker {
         {
             return;
         }
-        let Some(effect) =
-            self.rows[i].action(self.selection, self.policy, self.sole_call(), op, value)
-        else {
+        let Some(effect) = self.rows[i].action(
+            self.scope.selection,
+            self.policy,
+            self.sole_call(),
+            op,
+            value,
+        ) else {
             return;
         };
         if !self.current() {
@@ -450,7 +458,7 @@ impl Worker {
             }
             Effect::Send(msg) => msg,
         };
-        if self.current() && self.out.send(message).is_ok() {
+        if self.current() && self.out.send((self.scope, message)).is_ok() {
             if matches!(op, "dismiss" | "copy" | "decline" | "sms") {
                 self.remove(i).await;
             } else {

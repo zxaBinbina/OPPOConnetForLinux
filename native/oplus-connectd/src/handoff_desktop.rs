@@ -2,6 +2,7 @@
 //! No browser or network commands on the OAF task. No shell, persistent
 //! network profiles, implicit Wi-Fi scans or password in a process argument.
 use super::*;
+use crate::peers::{SyncKind, SyncScope};
 use std::collections::HashMap as Map;
 use tokio::{sync::mpsc, time::timeout};
 use zbus::{
@@ -134,7 +135,7 @@ enum Input {
 
 #[derive(Default)]
 pub struct Inbox {
-    current: Option<(u64, mpsc::Sender<Input>)>,
+    current: Option<(SyncScope, mpsc::Sender<Input>)>,
 }
 
 impl Inbox {
@@ -142,15 +143,22 @@ impl Inbox {
         let Some((epoch, tx)) = &self.current else {
             return;
         };
-        if game || peers.selected(device) != Some(*epoch) || !enabled() || tx.is_closed() {
-            peers.desktop_snapshot(device, *epoch, SNAPSHOT, &json!([]));
+        if game
+            || peers.sync_scope(device, SyncKind::Handoff) != Some(*epoch)
+            || !enabled()
+            || tx.is_closed()
+        {
+            peers.sync_snapshot(device, *epoch, &json!([]));
             self.current = None;
         }
     }
 
     pub fn accept(&mut self, root: &Value, device: &str, peers: &SharedPeers, game: bool) {
         self.sync(device, peers, game);
-        let Some(epoch) = peers.selected(device).filter(|_| !game && enabled()) else {
+        let Some(epoch) = peers
+            .sync_scope(device, SyncKind::Handoff)
+            .filter(|_| !game && enabled())
+        else {
             return;
         };
         let Some(event) = parse(root, device) else {
@@ -166,7 +174,7 @@ impl Inbox {
             .is_err()
         {
             self.current = None;
-            peers.desktop_snapshot(device, epoch, SNAPSHOT, &json!([]));
+            peers.sync_snapshot(device, epoch, &json!([]));
         }
     }
 
@@ -179,13 +187,13 @@ impl Inbox {
     }
 }
 
-async fn run(peers: SharedPeers, device: String, epoch: u64, mut rx: mpsc::Receiver<Input>) {
+async fn run(peers: SharedPeers, device: String, epoch: SyncScope, mut rx: mpsc::Receiver<Input>) {
     let Ok(Ok(bus)) = timeout(Duration::from_secs(2), Connection::session()).await else {
         return;
     };
     let mut queue = Queue::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
-    let current = || peers.selected(&device) == Some(epoch) && enabled();
+    let current = || peers.sync_scope(&device, SyncKind::Handoff) == Some(epoch) && enabled();
     loop {
         let input = tokio::select! {
             item=rx.recv()=>match item {None=>break,v=>v},
@@ -209,7 +217,7 @@ async fn run(peers: SharedPeers, device: String, epoch: u64, mut rx: mpsc::Recei
                 None => {}
             }
         }
-        peers.desktop_snapshot(&device, epoch, SNAPSHOT, &queue.snapshot(epoch));
+        peers.sync_snapshot(&device, epoch, &queue.snapshot(epoch.selection));
         let Some(row) = action else {
             continue;
         };

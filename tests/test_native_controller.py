@@ -335,7 +335,12 @@ class StartupReconnectTests(unittest.TestCase):
             add.assert_called_once_with("预览", [item["path"]], device="aa", verify_adb=False)
             session.write_text(json.dumps(state | dict(selection=4)))
             self.assertFalse(c.incomingFiles.act(item["id"], "download"))
+            c.incomingFiles.sync(state=state)
+            session.write_text(json.dumps(state | dict(phone_switches={"new": False})))
+            self.assertFalse(c.incomingFiles.act(item["id"], "download"))
+            self.assertFalse(c.incomingFiles.items)
             session.write_text(json.dumps(state))
+            c.incomingFiles.sync()
             snapshot.write_text(json.dumps([item | dict(path="/storage/emulated/0/other/测试.jpg")]))
             self.assertFalse(c.incomingFiles.act(item["id"], "download"))
             add.assert_called_once()
@@ -532,6 +537,11 @@ class StartupReconnectTests(unittest.TestCase):
                     dict(kind="wifi"), dict(id="x"), dict(kind="sms"), dict(package="bad\nname")]:
             self.assertFalse(rows([web | bad], 6))
         self.assertFalse(c.handoff.act(web["id"], "join"))
+        session.write_text(json.dumps(state | dict(phone_switches={"handoff": False})))
+        self.assertFalse(c.handoff.act(web["id"], "open"))
+        self.assertFalse(c.handoff.items)
+        session.write_text(json.dumps(state))
+        c.handoff.sync(state)
         snap.write_text(json.dumps([web | dict(title="https://new.example.org")]))
         self.assertFalse(c.handoff.act(web["id"], "open"))
         session.write_text(json.dumps(state | dict(selection=7)))
@@ -577,6 +587,28 @@ class StartupReconnectTests(unittest.TestCase):
                              dict(token=entry["token"], selection=6, op="reply", value="好的"))
         with self.assertRaises(TimeoutError):
             self.listener.accept()
+
+    def test_remote_notification_revocation_blocks_current_rows_and_queued_actions(self):
+        from phone_notifications import prepare, rows, SNAPSHOT
+        state = dict(connected=True, device_id="020304050607", multi_device=True,
+                     selection=1, notification_api=2, sync_request_api=1)
+        c = self.controller
+        c.data.update(connected=True, multiDevice=True)
+        c._active_device, c._selection = state["device_id"], 1
+        entry = dict(kind="call", app="演示", token="a"*32, selection=1, decline=True)
+        (self.paths.runtime / SNAPSHOT).write_text(json.dumps([entry]))
+        current = rows([entry], state, True, False)
+        self.assertTrue(current[0]["decline"])
+        self.assertFalse(rows([entry | dict(selection=True)], state, True, False))
+        for changes in (dict(phone_switches={"notifications": False}),
+                        dict(phone_switches={"interactive": False, "notifications": True}),
+                        dict(phone_switches={"notifications": "false"}), dict(selection=True)):
+            off = state | changes
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(off))
+            self.assertFalse(rows([entry], off, True, False))
+            self.assertIsNone(prepare(self.paths, state["device_id"], 1, current, entry["token"], "decline", "", False))
+        c.phoneSync.sync(state | dict(phone_switches=dict(notifications=False, interactive=False)))
+        self.assertNotIn("notifications", c.phoneSync.available)
 
     def test_notification_compatibility_never_exposes_code_or_stale_buttons(self):
         from phone_notifications import rows

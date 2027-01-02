@@ -7,6 +7,18 @@ from PySide6.QtCore import QObject, Property, Signal, Slot
 LABEL = {"clipboard": "剪贴板同步", "notifications": "通知同步", "new": "新增文件提醒", "handoff": "应用接力"}
 
 
+def supports(switches, feature):
+    return isinstance(switches, dict) and (feature != "notifications" or switches.get("interactive", True) is True)
+
+
+def accepts(state, feature):
+    """Older peers omit switches. Never display a revoked or malformed channel."""
+    if not isinstance(state, dict):
+        return False
+    switches = state.get("phone_switches", {})
+    return supports(switches, feature) and switches.get(feature, True) is True
+
+
 class PhoneSync(QObject):
     changed = Signal()
     pending = Property(str, lambda self: self._pending, notify=changed)
@@ -39,10 +51,13 @@ class PhoneSync(QObject):
         switches = state.get("phone_switches") if owner else None
         if not isinstance(switches, dict):
             switches = {}
-        self._available = [key for key in LABEL if switches.get(key) is False
+        self._available = [key for key in LABEL if switches.get(key) is False and supports(switches, key)
                            and (state.get("device_type") != 10 or key == "clipboard")]
         if self._pending:
-            if switches.get(self._pending) is True:
+            if not supports(switches, self._pending):
+                self._pending = ""
+                self.ui.toast.emit("当前设备不支持此项同步")
+            elif switches.get(self._pending) is True:
                 self.ui.toast.emit("设备已开启" + LABEL[self._pending])
                 self._pending = ""
             elif monotonic() >= self._until:

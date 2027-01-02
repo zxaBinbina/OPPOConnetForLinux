@@ -6,6 +6,7 @@ import time
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from phone_files import storage_path
+from phone_sync import accepts
 from phone_thumbnails import safe_image
 
 SNAPSHOT = "oplus-connectd-new-files.json"
@@ -31,9 +32,16 @@ class IncomingFiles(QObject):
             self._rows.clear()
             self.changed.emit()
 
-    def sync(self, force=False):
+    def sync(self, force=False, state=None):
         ui = self.ui
         if not (ui.connected and ui.fileReminders and ui._active_device and type(ui._selection) is int):
+            self.reset()
+            return
+        if state is None:
+            state = ui.paths.read_json("oplus-connectd-state.json", {})
+        if (not accepts(state, "new") or state.get("connected") is not True
+                or str(state.get("device_id")).casefold() != ui._active_device
+                or type(state.get("selection")) is not int or state["selection"] != ui._selection):
             self.reset()
             return
         file = ui.paths.runtime / SNAPSHOT
@@ -53,7 +61,7 @@ class IncomingFiles(QObject):
         rows = {}
         raw = ui.paths.read_json(SNAPSHOT, [])
         for item in raw[:12] if isinstance(raw, list) else []:
-            if not isinstance(item, dict) or item.get("selection") != ui._selection:
+            if not isinstance(item, dict) or type(item.get("selection")) is not int or item["selection"] != ui._selection:
                 continue
             key, path, name = item.get("id"), item.get("path"), item.get("name")
             pending, size, timestamp = item.get("pending"), item.get("size"), item.get("time")

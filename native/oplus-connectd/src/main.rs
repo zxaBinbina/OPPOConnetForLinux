@@ -856,7 +856,7 @@ async fn serve_datatrans(
             let (clip_tx, mut clip_rx) =
                 tokio::sync::mpsc::channel::<clipboard::Change>(1);
             let (notif_out_tx, mut notif_out_rx) =
-                tokio::sync::mpsc::unbounded_channel::<notifications::OutboundNotifMsg>();
+                tokio::sync::mpsc::unbounded_channel::<(peers::SyncScope, notifications::OutboundNotifMsg)>();
             let mut notif_mgr = notifications::NotificationManager::new(peers.clone(), clip_bridge.clone(), notif_out_tx);
             let mut cast_servers: std::collections::HashMap<u32, cast::OdmfSignalingServer> =
                 std::collections::HashMap::new();
@@ -1818,8 +1818,9 @@ async fn serve_datatrans(
                             }
                         }
                     }
-                    Some(out_notif) = notif_out_rx.recv() => {
-                        if connection.is_none() || peers.selected(&oshare_router.peer_device_id) != Some(out_notif.selection)
+                    Some((scope, out_notif)) = notif_out_rx.recv() => {
+                        if connection.is_none() || out_notif.selection != scope.selection
+                            || peers.sync_scope(&oshare_router.peer_device_id, peers::SyncKind::Notifications) != Some(scope)
                             || cast_servers.values().any(|s| s.launch.game) || usb_casts.values().any(|s| s.launch.game)
                             || !databus::DataBusMsg::read_sync_switches().1 { continue; }
                         if let (Some(ref mut cipher), Some(peer_id)) = (app_cipher.as_mut(), peer_dev_id) {
@@ -2566,7 +2567,7 @@ async fn serve_datatrans(
                                                                                 if new_files.accept(&payload_str,&owner,&peers,file_on) {
                                                                                     let mut queued = false;
                                                                                     if let (Some(req), Some(epoch), Some(generation), Some(sid)) = (
-                                                                                        material_flow::request(&payload_str, &owner), peers.selected(&owner),
+                                                                                        material_flow::request(&payload_str, &owner), peers.sync_scope(&owner, peers::SyncKind::NewFiles),
                                                                                         if clip_on && oshare_router.init_info.is_some() {
                                                                                             clip_bridge.permit().await
                                                                                         } else { None }, oshare_router.ctrl_sid

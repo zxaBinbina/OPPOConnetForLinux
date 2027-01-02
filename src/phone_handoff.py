@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from cast_controller import valid_app
+from phone_sync import accepts
 
 SNAPSHOT = "oplus-connectd-handoff.json"
 TOKEN = re.compile("[0-9a-f]{32}")
@@ -28,7 +29,7 @@ def rows(raw, epoch):
         return entries
     now = int(time.time())
     for item in raw:
-        if not isinstance(item, dict) or item.get("selection") != epoch:
+        if not isinstance(item, dict) or type(item.get("selection")) is not int or item["selection"] != epoch:
             continue
         token, kind, title = item.get("id"), item.get("kind"), item.get("title")
         package, until = item.get("package"), item.get("until")
@@ -60,7 +61,8 @@ class PhoneHandoff(QObject):
     def sync(self, state):
         ui = self.ui
         available = bool(ui.connected and isinstance(state, dict) and state.get("connected") is True
-                         and state.get("handoff_api") == 1 and not ui.cast.game
+                         and type(state.get("handoff_api")) is int and state["handoff_api"] == 1 and not ui.cast.game
+                         and accepts(state, "handoff") and type(state.get("selection")) is int
                          and ui._active_device and str(state.get("device_id")).casefold() == ui._active_device
                          and type(ui._selection) is int and state.get("selection") == ui._selection)
         current = (rows(ui.paths.read_json(SNAPSHOT, []), ui._selection)

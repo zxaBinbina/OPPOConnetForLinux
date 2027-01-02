@@ -490,7 +490,8 @@ class NativeController(QObject):
                 settings = entry.get("phone_switches")
                 if isinstance(settings, dict):
                     item["switches"] = {k: settings[k] for k in (
-                        "notifications", "new", "clipboard", "handoff", "html", "keyboard", "expand", "game", "cast"
+                        "notifications", "new", "clipboard", "handoff", "html", "interactive",
+                        "keyboard", "expand", "game", "cast"
                     ) if type(settings.get(k)) is bool}
         return dict(devices=devices, hasPaired=bool(devices),
                     deviceName=devices[0]["name"] if devices else "手机")
@@ -619,10 +620,10 @@ class NativeController(QObject):
         if time.monotonic() - self.last_remote_check >= 5.0:
             self.refreshRemoteStatus()
         notices = phone_notifications.rows(self.paths.read_json(phone_notifications.SNAPSHOT, []) if connected else [],
-                                           state, self.notificationsOn, self.hideDetails)
+                                           state, self.notificationsOn and not self.cast.game, self.hideDetails)
         self._handled_notices.intersection_update(row["token"] for row in notices)
         self.update(self.notificationsChanged, notifications=notices)
-        self._incoming_files.sync()
+        self._incoming_files.sync(state=state)
         self._handoff.sync(state)
         self.workspace.check_timeout(time.monotonic())
         self._file_watch.tick(state)
@@ -1542,7 +1543,8 @@ class NativeController(QObject):
 
     @Slot(str, str, str, result=bool)
     def notificationAction(self, token, op, value):
-        if not self.connected or not self.notificationsOn or (op != "close" and token in self._handled_notices):
+        if (not self.connected or not self.notificationsOn or self.cast.game
+                or (op != "close" and token in self._handled_notices)):
             return False
         command = phone_notifications.prepare(self.paths, self._active_device, self._selection,
                                               self.notifications, token, op, value, self.hideDetails)

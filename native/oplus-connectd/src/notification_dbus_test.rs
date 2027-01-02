@@ -133,7 +133,7 @@ async fn isolated_bus_handles_updates_dismissal_and_reselection_without_echoes()
         call_revision: 0,
         peers: peers.clone(),
         device: a.to_owned(),
-        selection,
+        scope: peers.sync_scope(a, SyncKind::Notifications).unwrap(),
         dbus: Some(client),
         clipboard: ClipboardBridge::new(),
         rows: vec![],
@@ -193,7 +193,8 @@ async fn isolated_bus_handles_updates_dismissal_and_reselection_without_echoes()
     worker
         .signal(timeout(max, signals.recv()).await.unwrap().unwrap())
         .await;
-    let packet = phone.try_recv().unwrap();
+    let (scope, packet) = phone.try_recv().unwrap();
+    assert_eq!(scope, worker.scope);
     assert_eq!(packet.key, "HeySynergy_Notification_Action_Clicked");
     assert_eq!(packet.selection, selection);
     assert_eq!(closes.try_recv().unwrap(), 45);
@@ -214,12 +215,34 @@ async fn isolated_bus_handles_updates_dismissal_and_reselection_without_echoes()
         .signal(timeout(max, signals.recv()).await.unwrap().unwrap())
         .await;
     assert_eq!(
-        phone.try_recv().unwrap().key,
+        phone.try_recv().unwrap().1.key,
         "HeySynergy_Notification_Consumer_Delete"
     );
     assert!(worker.rows.is_empty());
     worker.receive(incoming("private"), Instant::now()).await;
     let old = worker.rows[0].token.clone();
+    worker.publish();
+    assert_eq!(snapshot()[0]["token"], old);
+    for on in [false, true] {
+        peers.status(
+            a,
+            crate::device_status::Update {
+                switches: Some(json!({"notifications":on})),
+                ..Default::default()
+            },
+        );
+        assert!(!worker.current());
+        worker.publish();
+        assert_eq!(snapshot(), json!([]));
+        worker
+            .command(
+                "notice",
+                &json!({"selection":selection,"token":old,"op":"open"}).to_string(),
+            )
+            .await;
+        assert!(phone.try_recv().is_err());
+    }
+    worker.scope = peers.sync_scope(a, SyncKind::Notifications).unwrap();
     assert!(peers.select(b));
     worker.publish();
     assert_eq!(snapshot(), json!([]));

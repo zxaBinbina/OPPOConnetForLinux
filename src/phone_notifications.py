@@ -1,6 +1,7 @@
 """Expose only current phone notification actions, never raw phone keys or OTPs."""
 import json
 import re
+from phone_sync import accepts
 
 TOKEN = re.compile(r"[0-9a-f]{32}")
 SNAPSHOT = "oplus-connectd-notifs.json"
@@ -11,16 +12,20 @@ def label(value, limit):
 
 
 def rows(data, state, enabled, hidden):
-    if not enabled or not state.get("connected") or not isinstance(data, list):
+    if (not enabled or not accepts(state, "notifications") or state.get("connected") is not True
+            or not isinstance(data, list)):
         return []
     selection = state.get("selection")
-    modern = state.get("notification_api") == 2 and type(selection) is int
+    modern = type(state.get("notification_api")) is int and state["notification_api"] == 2
+    if modern and type(selection) is not int:
+        return []
     result = []
     for raw in data[:96]:
         if not isinstance(raw, dict):
             continue
         token, kind = raw.get("token"), raw.get("kind", "common")
-        if modern and (not isinstance(token, str) or not TOKEN.fullmatch(token) or raw.get("selection") != selection):
+        if modern and (not isinstance(token, str) or not TOKEN.fullmatch(token)
+                       or type(raw.get("selection")) is not int or raw["selection"] != selection):
             continue
         if kind not in ("common", "call", "code"):
             continue
