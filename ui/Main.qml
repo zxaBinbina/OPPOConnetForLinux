@@ -271,6 +271,7 @@ ApplicationWindow {
             visible: window.page === "devices"
             onNavigate: value => window.setSection(value)
             onAddDevice: connectPanel.open()
+            onSearchNearby: connectPanel.openNearby()
             onSync: syncDialog.open()
             onHelp: window.help()
             onSupport: window.support()

@@ -5,13 +5,18 @@ import "."
 OPanel {
     id: panel
     objectName: "connectPanel"
-    property bool usb: false
+    property int tabIndex: 0
+    readonly property bool usb: tabIndex === 1
+    function openNearby() {
+        open()
+        tabIndex = 2
+    }
     property int initialCount: 0
     width: 648
     height: 442
     onAboutToShow: {
         initialCount = backend.onlineCount
-        usb = false
+        tabIndex = 0
         guide.paused = false
         guide.playing = true
     }
@@ -20,19 +25,19 @@ OPanel {
         x: 26; y: -38
         spacing: 16
         Repeater {
-            model: ["扫码连接", "USB 连接"]
+            model: ["扫码连接", "USB 连接", "附近设备"]
             delegate: OButton {
                 id: tab
                 required property int index
                 required property string modelData
-                objectName: index ? "usbTab" : "qrTab"
-                reason: index && backend.running && !backend.multiDevice && !backend.hasPaired
+                objectName: ["qrTab", "usbTab", "nearbyTab"][index]
+                reason: index === 1 && backend.running && !backend.multiDevice && !backend.hasPaired
                     ? "请更新连接服务后使用 USB 首次配对" : ""
                 text: modelData
                 height: 30
                 implicitWidth: implicitContentWidth
                 quiet: true
-                active: panel.usb === Boolean(index)
+                active: panel.tabIndex === index
                 font.pixelSize: 16
                 font.weight: active ? Font.DemiBold : Font.Medium
                 textColor: active ? Theme.ink : Theme.muted
@@ -42,14 +47,14 @@ OPanel {
                     height: 2
                     color: tab.active ? Theme.ink : "transparent"
                 }
-                onClicked: panel.usb = Boolean(index)
+                onClicked: panel.tabIndex = index
             }
         }
     }
     Item {
         x: 12; y: 42
         width: 324; height: 296
-        visible: !panel.usb
+        visible: panel.tabIndex === 0
         Rectangle {
             visible: backend.running && backend.qrUrl !== ""
             anchors.horizontalCenter: parent.horizontalCenter
@@ -99,7 +104,7 @@ OPanel {
     }
     AnimatedImage {
         id: guide
-        visible: !panel.usb
+        visible: panel.tabIndex === 0
         source: panel.visible && visible ? officialAssets + "scan.webp" : ""
         x: 336; width: 300; height: 380
         fillMode: Image.PreserveAspectFit
@@ -122,6 +127,12 @@ OPanel {
             ToolTip.delay: 500
             ToolTip.text: !guide.playing ? "重新播放" : guide.paused ? "继续播放" : "暂停播放"
         }
+    }
+    NearbyDevices {
+        anchors.fill: parent
+        anchors.margins: 22
+        anchors.topMargin: 4
+        visible: panel.visible && panel.tabIndex === 2
     }
     Column {
         visible: panel.usb

@@ -200,7 +200,19 @@ impl DiscoveryRegistry {
             if now < existing.last_seen {
                 return None;
             }
+            // A successful TCP connection to a historical address does not
+            // identify its current owner. Never combine it with another
+            // endpoint's live LanSdp identity or advertised service port.
+            if incoming.source == "paired_probe"
+                && existing.last_lan_seen.is_some_and(|seen| now.duration_since(seen) < AGENT_TTL)
+                && (incoming.ip != existing.agent.ip || incoming.port != existing.agent.port)
+            {
+                return None;
+            }
             let mut merged = existing.agent.clone();
+            if incoming.device_type != 1 && (observes_identity || merged.device_type == 1) {
+                merged.device_type = incoming.device_type;
+            }
             if !incoming.device_name.is_empty() {
                 merged.device_name = incoming.device_name;
             }
@@ -655,7 +667,7 @@ pub async fn record_lan_sdp_beacon(
         reg.upsert(agent, Instant::now())
     };
     if let Some(json) = ev {
-        info!("Discovery: {json}");
+        debug!("Discovery: LAN advertisement changed");
         let _ = databus_tx.send(json);
     }
 }
@@ -683,7 +695,7 @@ pub async fn run_discovery_engine(
                 events
             };
             for json in lost {
-                info!("Discovery: {json}");
+                debug!("Discovery: visibility changed");
                 let _ = tx_evict.send(json);
             }
         }
@@ -748,7 +760,7 @@ async fn run_lan_mdns_and_probe_loop(
                             reg.upsert(agent, Instant::now())
                         };
                         if let Some(json) = ev {
-                            info!("Discovery: {json}");
+                            debug!("Discovery: mDNS advertisement changed");
                             let _ = databus_tx.send(json);
                         }
                     }
@@ -796,7 +808,7 @@ async fn run_lan_mdns_and_probe_loop(
                     reg.upsert(agent, Instant::now())
                 };
                 if let Some(json) = ev {
-                    info!("Discovery: {json}");
+                    debug!("Discovery: paired device reachability changed");
                     let _ = databus_tx.send(json);
                 }
             }
@@ -1013,7 +1025,7 @@ async fn run_ble_central_scanner(
                 reg.upsert(agent, Instant::now())
             };
             if let Some(json) = ev {
-                info!("Discovery: {json}");
+                debug!("Discovery: Bluetooth advertisement changed");
                 let _ = databus_tx.send(json);
             }
         }
@@ -1158,6 +1170,25 @@ mod tests {
         assert_eq!(event["device_name"], "历史手机");
         assert_eq!(event["account_digest"], "");
         assert_eq!(event["same_account_candidate"], false);
+    }
+
+    #[test]
+    fn a_fresh_advertisement_overrides_unknown_type_and_stale_history() {
+        let now = Instant::now();
+        let mut registry = DiscoveryRegistry::new();
+        let mut first = agent();
+        first.source = "mdns".into();
+        registry.upsert(first, now).unwrap();
+        let mut live = agent();
+        live.device_type = 10;
+        live.port = 12345;
+        live.ip = "192.0.2.99".into();
+        registry.upsert(live.clone(), now).unwrap();
+        let mut stale = agent();
+        stale.source = "paired_probe".into();
+        registry.upsert(stale, now + Duration::from_secs(10));
+        assert_eq!(registry.snapshot_agents(now + Duration::from_secs(11)), vec![live]);
+        assert!(registry.snapshot_agents(now + AGENT_TTL).is_empty());
     }
 
     #[test]

@@ -38,6 +38,74 @@ class StartupReconnectTests(unittest.TestCase):
         self.listener.close()
         self.temporary.cleanup()
 
+    def test_nearby_refresh_fragments_timeout_and_stale_rows(self):
+        from PySide6.QtTest import QTest
+        from nearby_devices import UNAVAILABLE
+        self.controller.timer.stop()
+        nearby = self.controller.nearby
+        token = "abc5" * 8
+        item = dict(token=token, name="我的平板", tablet=True, paired=False, lan=True)
+        nearby.search()
+        QTest.qWait(20)
+        with self.listener.accept()[0] as connection:
+            connection.settimeout(.2)
+            self.assertEqual(connection.recv(1024), b"discovery search\n")
+            reply = json.dumps(dict(nearby=1, devices=[
+                dict(item, account_digest="PRIVATE", address="private", ip="private"), item,
+                dict(item, token="a\nconnect usb"), dict(item, token="f"*32, paired=1),
+            ])).encode() + b"\n"
+            connection.sendall(reply[:26])
+            QTest.qWait(15)
+            self.assertTrue(nearby.busy)
+            self.assertEqual(nearby.devices, [])
+            connection.sendall(reply[26:])
+            QTest.qWait(20)
+        self.assertEqual(nearby.devices, [item])
+        self.assertFalse(nearby.busy)
+        with patch.object(self.controller, "command", return_value=True) as command:
+            with patch("nearby_devices.monotonic", return_value=nearby._seen + 10):
+                nearby.requestConnection(token)
+            nearby.requestConnection("abc")
+            command.assert_not_called()
+            nearby.requestConnection(token)
+            nearby.requestConnection(token)
+            command.assert_called_once_with("connect nearby " + token)
+        nearby._timeout.setInterval(70)
+        nearby._request()
+        QTest.qWait(15)
+        with self.listener.accept()[0] as connection:
+            connection.settimeout(.2)
+            self.assertEqual(connection.recv(1024), b"discovery nearby\n")
+            QTest.qWait(100)
+        self.assertEqual(nearby.hint, UNAVAILABLE)
+        self.assertEqual(nearby.devices, [])
+        self.assertFalse(nearby._poll.isActive())
+
+    def test_nearby_rejects_legacy_or_oversized_responses_and_tracks_lan_approval(self):
+        from PySide6.QtTest import QTest
+        from nearby_devices import MAX_REPLY, UNAVAILABLE
+        self.controller.timer.stop()
+        nearby = self.controller.nearby
+        for reply in (b"{}\n", b"x"*(MAX_REPLY + 1), b'{"nearby":true,"devices":[]}\n', b'invalid\n'):
+            nearby.search()
+            QTest.qWait(15)
+            with self.listener.accept()[0] as connection:
+                connection.settimeout(.2)
+                self.assertEqual(connection.recv(1024), b"discovery search\n")
+                connection.sendall(reply)
+                QTest.qWait(30)
+            self.assertEqual(nearby.hint, UNAVAILABLE)
+            self.assertFalse(nearby.busy)
+        path = self.paths.runtime / "oplus-connectd-connection.json"
+        path.write_text(json.dumps(dict(seq=5, status="lan_confirm")))
+        self.controller._connection_result(True)
+        self.assertTrue(self.controller.connecting)
+        self.assertIn("确认", self.controller.connectionHint)
+        path.write_text(json.dumps(dict(seq=6, status="nearby_lost")))
+        self.controller._connection_result(True)
+        self.assertFalse(self.controller.connecting)
+        self.assertIn("重新搜索", self.controller.connectionHint)
+
     def test_one_startup_attempt_through_real_control_socket(self):
         self.controller.maybe_reconnect()
         self.controller.maybe_reconnect()

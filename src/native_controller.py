@@ -58,6 +58,7 @@ from phone_metadata import FileMetadata
 from phone_folders import PhoneFolders
 from screen_request import ScreenRequest
 from cast_export import CastExport
+from nearby_devices import NearbyDevices
 from desktop_files import DesktopFiles
 
 
@@ -104,6 +105,7 @@ class NativeController(QObject):
     share = Property(QObject, lambda self: self._share, constant=True)
     screenRequest = Property(QObject, lambda self: self._screen_request, constant=True)
     castExport = Property(QObject, lambda self: self._cast_export, constant=True)
+    nearby = Property(QObject, lambda self: self._nearby, constant=True)
     fileMetadata = Property(QObject, lambda self: self._file_metadata, constant=True)
     phoneFolders = Property(QObject, lambda self: self._phone_folders, constant=True)
     remotePaste = Property(QObject, lambda self: self._remote_paste, constant=True)
@@ -294,6 +296,7 @@ class NativeController(QObject):
         self._share = DesktopShare(self)
         self._screen_request = ScreenRequest(self)
         self._cast_export = CastExport(self)
+        self._nearby = NearbyDevices(self)
         self._assistant = Assistant(self, account_session)
         self._gateway = Gateway(self)
         self._assistant_pair = AssistantPair(self)
@@ -396,6 +399,7 @@ class NativeController(QObject):
             QTimer.singleShot(2000, lambda: self.process.kill() if self.restart_pending else None)
 
     def finished(self, code, _status):
+        self._nearby.stop()
         self.transfer_queue.interrupt()
         self._ready_peers.clear()
         self._upload_peers.clear()
@@ -899,6 +903,8 @@ class NativeController(QObject):
         status = event.get("status") if seq else "idle"
         messages = {
             "connecting": "正在连接设备…", "usb_confirm": "请在手机上确认连接",
+            "lan_confirm": "请在所选手机或平板上确认连接",
+            "nearby_lost": "附近设备已离开或地址发生变化，请重新搜索",
             "usb_authorize": "请解锁手机并允许这台电脑进行 USB 调试，然后重试",
             "adb_missing": "ADB 不可用，请安装 Android platform-tools 并检查权限",
             "usb_missing": "未检测到已授权的 USB 设备，请检查数据线和 USB 调试",
@@ -916,7 +922,7 @@ class NativeController(QObject):
         devices = [d for d in event.get("usb", []) if isinstance(d, dict) and d.get("serial")] if status == "usb_choose" else []
         self._usb_serials = [str(d["serial"]) for d in devices]
         choices = [f"{d.get('model') or 'Android'} · {serial[-4:]}" for d, serial in zip(devices, self._usb_serials)]
-        self.update(self.connectionChanged, connecting=status in ("connecting", "usb_confirm"),
+        self.update(self.connectionChanged, connecting=status in ("connecting", "usb_confirm", "lan_confirm"),
                     connectionHint=hint, usbChoices=choices)
         if hint and not self.connecting:
             self.toast.emit(hint)
@@ -1845,6 +1851,7 @@ class NativeController(QObject):
 
     def shutdown(self):
         self.timer.stop()
+        self._nearby.stop()
         self._phone_video.stop()
         self._search.clear()
         self._note_search.clear()

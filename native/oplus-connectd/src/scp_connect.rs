@@ -354,6 +354,8 @@ pub(crate) async fn connect_to_phone_scp(
     info!("SCP: -> TX 'interact hello'");
     if matches!(&authentication, OutboundAuthentication::Usb(_)) {
         crate::connection_status("usb_confirm", &[]);
+    } else if matches!(&authentication, OutboundAuthentication::Manual) {
+        crate::connection_status("lan_confirm", &[]);
     }
 
     let f_act = read_one_scp_frame_timeout(&mut stream, &mut rx_buf, 25).await?;

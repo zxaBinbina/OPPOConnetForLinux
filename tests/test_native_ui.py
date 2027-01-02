@@ -157,6 +157,39 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("usbConnect")
             self.command.assert_called_once_with("connect usb")
 
+        def test_nearby_device_picker_is_foreground_only_and_uses_row_handle(self):
+            import socket
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(self.paths.runtime / "oplus-connectd.sock"))
+                listener.listen()
+                listener.settimeout(0.6)
+                self.device(False)
+                self.click("addDevice", wait=190)
+                self.click("nearbyTab")
+                devices = [
+                    dict(token="1"*32, name="一加测试手机", paired=True, tablet=False, lan=True),
+                    dict(token="2"*32, name="会议室平板", paired=False, tablet=True, lan=True),
+                    dict(token="3"*32, name="备用手机", paired=False, tablet=False, lan=False),
+                ]
+                with listener.accept()[0] as client:
+                    client.settimeout(0.6)
+                    self.assertEqual(client.recv(256), b"discovery search\n")
+                    client.sendall((json.dumps(dict(nearby=1, devices=devices)) + "\n").encode())
+                    QTest.qWait(140)
+                self.assertFalse(self.item("nearbyConnect2").isEnabled())
+                self.screenshot("nearby-picker")
+                self.click("nearbyConnect1")
+                self.command.assert_called_once_with("connect nearby " + "2"*32)
+                self.click("qrTab")
+                self.assertEqual(self.ctrl.nearby.devices, [])
+                self.assertFalse(self.ctrl.nearby._poll.isActive())
+                self.escape()
+                with patch.object(self.ctrl, "refreshDevices"):
+                    self.click("refreshDevices", wait=160)
+                self.assertTrue(self.item("nearbyTab").property("active"))
+                self.escape()
+                self.assertFalse(self.ctrl.nearby._poll.isActive())
+
         def test_chat_navigation_ball_and_lazy_official_page(self):
             self.assertTrue(self.item("nav-assistant").isEnabled())
             self.click("nav-assistant")

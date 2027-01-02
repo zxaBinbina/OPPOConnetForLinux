@@ -9,6 +9,7 @@ Item {
     readonly property bool large: Window.width >= 1080
     readonly property bool tall: Window.height >= 800
     signal connectManually()
+    signal searchNearby()
     signal help()
     signal support()
 
@@ -51,7 +52,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 artwork: Theme.icon("refresh")
                 quiet: true; hint: "刷新"
-                onClicked: { backend.refreshDevices(); searchTimer.restart() }
+                onClicked: { backend.refreshDevices(); searchTimer.restart(); page.searchNearby() }
             }
         }
         OText {
@@ -81,7 +82,7 @@ Item {
             implicitHeight: 40
             primary: true
             hint: page.searching ? "" : backend.autoConnectHint
-            onClicked: page.searching ? page.connectManually() : backend.openAccountLogin()
+            onClicked: page.searching ? page.searchNearby() : backend.openAccountLogin()
         }
         OButton {
             objectName: "welcomeManual"

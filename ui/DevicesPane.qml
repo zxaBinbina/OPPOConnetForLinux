@@ -6,6 +6,7 @@ Item {
     id: page
     signal navigate(string value)
     signal addDevice()
+    signal searchNearby()
     signal sync()
     signal help()
     signal support()
@@ -20,6 +21,7 @@ Item {
         anchors.fill: parent
         visible: !page.history
         onConnectManually: page.addDevice()
+        onSearchNearby: page.searchNearby()
         onHelp: page.help()
         onSupport: page.support()
     }
@@ -58,7 +60,10 @@ Item {
                         artwork: Theme.icon("refresh"); quiet: true; hint: "刷新"
                         iconSize: page.wide ? 18 : 14
                         implicitHeight: 20
-                        onClicked: backend.refreshDevices()
+                        onClicked: {
+                            backend.refreshDevices()
+                            if (backend.running) page.searchNearby()
+                        }
                     }
                 }
                 OText {

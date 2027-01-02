@@ -36,6 +36,7 @@ mod key_mouse;
 mod remote_media;
 mod remote_video;
 mod discovery;
+mod nearby;
 mod usb_cast;
 mod scrcpy;
 mod usb_tun;
@@ -3000,6 +3001,7 @@ async fn run_udp_lansdp_and_senseless(
     virtual_ip: String,
     scp_port: u16,
     policy: Arc<seamless::SenselessPolicy>,
+    search: Arc<tokio::sync::Notify>,
 ) -> anyhow::Result<()> {
     let socket = UdpSocket::bind(("0.0.0.0", port)).await?;
     let multicast: std::net::Ipv4Addr = "239.255.255.250".parse()?;
@@ -3012,8 +3014,18 @@ async fn run_udp_lansdp_and_senseless(
     let mut receive_buffer = [0u8; 4097];
     let mut response_buffer = [0u8; 4097];
     let mut beacon_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    let mut last_search = None;
     loop {
         tokio::select! {
+            _ = search.notified() => {
+                // Only an explicit foreground search can issue an anonymous QUERY.
+                // Do not change the automatic connection or advertisement gates.
+                let now = std::time::Instant::now();
+                if last_search.is_none_or(|t| now.duration_since(t).as_secs() >= 3) {
+                    last_search = Some(now);
+                    let _ = send_socket.send_to(nearby::QUERY, (multicast, port)).await;
+                }
+            }
             result = socket.recv_from(&mut receive_buffer) => {
                 if let Ok((size, peer)) = result {
                     handle_udp_lan_sdp_packet(&receive_buffer[..size], peer, &send_socket, &pc_name,
@@ -3458,6 +3470,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    let discovery_reg: discovery::SharedDiscovery =
+        Arc::new(RwLock::new(discovery::DiscoveryRegistry::new()));
+    let nearby = nearby::Nearby::new(discovery_reg.clone(), device_store.clone(), peers.clone());
     let (cmd_tx, _) = tokio::sync::broadcast::channel::<String>(32);
     {
         let cmd_tx_stdin = cmd_tx.clone();
@@ -3474,6 +3489,7 @@ async fn main() -> anyhow::Result<()> {
     {
         let cmd_tx_ctl = cmd_tx.clone();
         let peers = peers.clone();
+        let picker = nearby.clone();
         let ctl_path = args.ctl_sock.clone();
         tokio::spawn(async move {
             let _ = std::fs::remove_file(&ctl_path);
@@ -3484,11 +3500,17 @@ async fn main() -> anyhow::Result<()> {
                         if let Ok((stream, _)) = listener.accept().await {
                             let tx = cmd_tx_ctl.clone();
                             let peers = peers.clone();
+                            let picker = picker.clone();
                             tokio::spawn(async move {
                                 use tokio::io::AsyncBufReadExt;
                                 let mut lines = tokio::io::BufReader::new(stream).lines();
                                 while let Ok(Some(line)) = lines.next_line().await {
                                     let trimmed = line.trim();
+                                    if matches!(trimmed, "discovery nearby" | "discovery search") {
+                                        let reply = picker.listing(trimmed == "discovery search").await;
+                                        let _ = lines.get_mut().get_mut().write_all(reply.as_bytes()).await;
+                                        break;
+                                    }
                                     if !trimmed.is_empty() {
                                         let _ = tx.send(peers.scoped(trimmed));
                                     }
@@ -3531,8 +3553,6 @@ async fn main() -> anyhow::Result<()> {
     let (databus_rx_tx, _) = tokio::sync::broadcast::channel::<String>(256);
     let _ = DATABUS_RX_TX.set(databus_rx_tx.clone());
     let _ = DATABUS_REPLAY_CACHE.set(std::sync::Mutex::new(Vec::new()));
-    let discovery_reg: discovery::SharedDiscovery =
-        Arc::new(RwLock::new(discovery::DiscoveryRegistry::new()));
     let connect_coord = discovery::ConnectCoordinator::new();
     {
         let databus_rx_srv = databus_rx_tx.clone();
@@ -3612,6 +3632,7 @@ async fn main() -> anyhow::Result<()> {
         let conn_c = peers.clone();
         let coord_c = connect_coord.clone();
         let disc_c = discovery_reg.clone();
+        let picker = nearby.clone();
         let policy_c = seamless_policy.clone();
         let qr_base_url = base_url.to_string();
         tokio::spawn(async move {
@@ -3672,6 +3693,7 @@ async fn main() -> anyhow::Result<()> {
                     let coord = coord_c.clone();
                     let policy = policy_c.clone();
                     let discovery = disc_c.clone();
+                    let picker = picker.clone();
                     tokio::spawn(async move {
                         let _pause = policy.pause();
                         connection_status("connecting", &[]);
@@ -3690,6 +3712,12 @@ async fn main() -> anyhow::Result<()> {
                             // The attached phone's identity is unknown until authenticated
                             // SYNC_SECURE. Do not send it any other pairing's secret.
                             (store::PairedDevice::default(),link.ip.clone(),link.port)
+                        } else if mode == "nearby" {
+                            let Some(target) = picker.target(serial).await else {
+                                connection_status("nearby_lost", &[]);
+                                return;
+                            };
+                            target
                         } else {
                             let Some(target) = manual_target(&arg, scp_p, &store, &discovery).await else {
                                 connection_status("no_target", &[]);
@@ -3705,7 +3733,8 @@ async fn main() -> anyhow::Result<()> {
                             connection_status("busy", &[]);
                             return;
                         };
-                        let authentication = OutboundAuthentication::for_target(link.clone(), &target_ip);
+                        let authentication = if mode == "nearby" { OutboundAuthentication::Manual }
+                            else { OutboundAuthentication::for_target(link.clone(), &target_ip) };
                         let attempt = async {
                             let id = connect_to_phone_scp(&target_ip,target_port,&pc_name,&dev,store,authentication,&peers).await?;
                             wait_for_oaf_connection(&peers,&id,std::time::Duration::from_secs(15)).await?;
@@ -3800,6 +3829,7 @@ async fn main() -> anyhow::Result<()> {
             udp_ip,
             udp_scp_port,
             udp_policy,
+            nearby.search,
         )
         .await
         {
