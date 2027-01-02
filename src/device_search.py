@@ -1,12 +1,12 @@
 """Local filename search and OShare AI messages, scoped to a single query."""
 from collections import deque
 from pathlib import Path, PurePosixPath
+import heapq
 import json
 import os
 import stat
 import threading
 import time
-import unicodedata
 import uuid
 
 from PySide6.QtCore import QObject, Property, QStandardPaths, QTimer, QUrl, Signal, Slot
@@ -14,10 +14,7 @@ from PySide6.QtGui import QDesktopServices
 
 from native_backend import validate_line
 from phone_files import storage_path
-
-
-def normalized(value):
-    return unicodedata.normalize("NFKC", value).casefold()
+from search_filters import cutoff, matches, normalized, phone_indices, sort_key
 
 
 def search_folders(downloads):
@@ -30,15 +27,10 @@ def search_folders(downloads):
     return list(dict.fromkeys([*roots, downloads]))
 
 
-def local_search(roots, query, stop, limit=500):
+def _walk(roots, terms, stop, kind, since, counts):
     """Walk common folders first. Never follow symlinks or hidden subtrees."""
-    terms = normalized(query).split()
-    if not terms:
-        return [], ""
     queue = deque(roots)
     visited = set()
-    found = []
-    skipped = 0
     while queue and not stop.is_set():
         folder = queue.popleft()
         try:
@@ -47,40 +39,66 @@ def local_search(roots, query, stop, limit=500):
             if not stat.S_ISDIR(info.st_mode) or identity in visited:
                 continue
             visited.add(identity)
-            with os.scandir(folder) as entries:
-                for entry in entries:
-                    if stop.is_set():
-                        return [], ""
-                    if entry.name.startswith("."):
-                        continue
-                    try:
-                        is_dir = entry.is_dir(follow_symlinks=False)
-                        if is_dir:
-                            queue.append(Path(entry.path))
-                        elif not entry.is_file(follow_symlinks=False):
-                            continue
-                        word = normalized(entry.name)
-                        if not all(term in word for term in terms):
-                            continue
-                        metadata = entry.stat(follow_symlinks=False)
-                        entry.name.encode("utf-8")
-                        found.append(dict(name=entry.name, path=entry.path, is_dir=is_dir,
-                                          modified=metadata.st_mtime, size=metadata.st_size,
-                                          kind="本地文件夹" if is_dir else "本地文件",
-                                          detail=str(folder), key=(metadata.st_dev, metadata.st_ino)))
-                        if len(found) >= limit:
-                            queue.clear()
-                            break
-                    except (OSError, UnicodeError):
-                        skipped += 1
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                opened = os.fstat(fd)
+                if identity != (opened.st_dev, opened.st_ino):
+                    continue
+                with os.scandir(fd) as entries:
+                    yield from _scan(folder, entries, queue, terms, stop, kind, since, counts)
+            finally:
+                os.close(fd)
         except FileNotFoundError:
             continue
         except OSError:
-            skipped += 1
-    found.sort(key=lambda row: (-row["modified"], normalized(row["name"])))
-    hint = f"显示前 {limit} 项，请缩小范围" if len(found) == limit else f"找到 {len(found)} 项"
-    if skipped:
-        hint += f"，已跳过 {skipped} 个无法读取的项目"
+            counts["skipped"] += 1
+
+
+def _scan(folder, entries, queue, terms, stop, kind, since, counts):
+    for entry in entries:
+        if stop.is_set():
+            return
+        if entry.name.startswith("."):
+            continue
+        try:
+            entry.name.encode("utf-8")
+            is_dir = entry.is_dir(follow_symlinks=False)
+            if is_dir:
+                queue.append(folder / entry.name)
+            elif not entry.is_file(follow_symlinks=False):
+                continue
+            word = normalized(entry.name)
+            if not all(term in word for term in terms):
+                continue
+            metadata = entry.stat(follow_symlinks=False)
+            if not (stat.S_ISDIR(metadata.st_mode) if is_dir else stat.S_ISREG(metadata.st_mode)):
+                continue
+            row = dict(name=entry.name, path=str(folder / entry.name), is_dir=is_dir,
+                       mtime=metadata.st_mtime, size=metadata.st_size,
+                       kind="本地文件夹" if is_dir else "本地文件",
+                       detail=str(folder), key=(metadata.st_dev, metadata.st_ino))
+            if matches(row, kind, since):
+                counts["matched"] += 1
+                yield row
+        except (OSError, UnicodeError):
+            counts["skipped"] += 1
+
+
+def local_search(roots, query, stop, limit=500, *, kind=0, period=0, order=0):
+    """Filter first and bound memory even when a broad search matches many files."""
+    terms = normalized(query).split()
+    if not terms:
+        return [], ""
+    counts = dict(matched=0, skipped=0)
+    rows = _walk(roots, terms, stop, kind, cutoff(period), counts)
+    found = heapq.nsmallest(limit, rows, key=lambda row: sort_key(row, order))
+    if stop.is_set():
+        return [], ""
+    hint = f"找到 {counts['matched']} 项"
+    if counts["matched"] > limit:
+        hint += f"，显示前 {limit} 项，请缩小范围"
+    if counts["skipped"]:
+        hint += f"，已跳过 {counts['skipped']} 个无法读取的项目"
     return found, hint
 
 
@@ -254,8 +272,15 @@ class SearchController(QObject):
             return
         self.clear()
 
+    @Slot(int, str, int, int, int, int, result="QVariantList")
+    def phoneIndices(self, revision, keyword, kind, period, source, order):
+        if revision != self.ui.fileRevision:
+            return []
+        return phone_indices(self.ui.files, keyword, kind, period, source, order)
+
     @Slot(str)
-    def local(self, term):
+    @Slot(str, int, int, int)
+    def local(self, term, kind=0, period=0, order=0):
         self.clear()
         if not term.strip():
             return
@@ -265,7 +290,7 @@ class SearchController(QObject):
         self.changed.emit()
 
         def run():
-            rows, hint = local_search(roots, term, stop)
+            rows, hint = local_search(roots, term, stop, kind=kind, period=period, order=order)
             if not stop.is_set():
                 try:
                     self._finished.emit(stop, rows, hint)

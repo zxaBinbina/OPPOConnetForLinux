@@ -115,6 +115,13 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             QTest.keyClick(self.win, Qt.Key_Escape)
             QTest.qWait(60)
 
+        def wait_search(self):
+            for _ in range(100):
+                QTest.qWait(20)
+                if not self.ctrl.search.busy:
+                    return
+            self.fail("Local search did not finish")
+
         def assert_image_rendered(self, name):
             # Qt decodes images asynchronously, including local PNGs on the
             # software backend. Keep processing events until a frame is ready.
@@ -1659,12 +1666,18 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.item("sideQuery").setProperty("text", "旅行")
                 self.click("side-notes")
                 self.assertEqual(fetch.call_args.args[1], "notes")
+                self.assertEqual(fetch.call_args.args[5], 0)
+                self.item("searchPeriod").forceActiveFocus()
+                QTest.keyClick(self.win, Qt.Key_Down)
+                QTest.qWait(80)
+                self.assertAlmostEqual(fetch.call_args.args[5] / 1000, time.time() - 7 * 86400, delta=5)
                 self.click("noteAttachments")
                 for _ in range(50):
                     if not self.ctrl.noteSearch.busy:
                         break
                     QTest.qWait(20)
                 self.assertEqual(fetch.call_args.args[1], "attachments")
+                self.assertGreater(fetch.call_args.args[5], 0)
                 self.assertTrue(self.ctrl.noteSearch.results, self.ctrl.noteSearch.hint)
                 self.assertTrue(self.ctrl.noteSearch.results[0]["downloadable"])
                 self.screenshot("note-search")
@@ -1706,6 +1719,34 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("openSearch")
             self.assertEqual(self.item("sideQuery").property("text"), "")
 
+        def test_search_phone_source_filter_clears_selection_and_preserves_download_target(self):
+            self.win.resize(880, 620)
+            self.device()
+            self.click("openSearch")
+            self.item("sideQuery").setProperty("text", "记录")
+            QTest.keyClick(self.win, Qt.Key_Return)
+            QTest.qWait(90)
+            self.ctrl.update(self.ctrl.fileActionsChanged, searchWord="记录")
+            rows = [dict(name="记录.txt", path="/记录.txt", searchSource=1, size=80, is_dir=False),
+                    dict(name="记录.jpg", path="/记录.jpg", searchSource=2, size=108, is_dir=False)]
+            self.ctrl.describe_files(rows)
+            self.ctrl.update(self.ctrl.filesChanged, files=rows, loading=False)
+            QTest.qWait(90)
+            self.click("entry-0")
+            self.assertTrue(self.item("download").isEnabled())
+            self.item("searchOrigin").forceActiveFocus()
+            QTest.keyClick(self.win, Qt.Key_Down)
+            QTest.keyClick(self.win, Qt.Key_Down)
+            QTest.qWait(110)
+            self.assertEqual(self.item("fileGrid").property("count"), 1)
+            self.assertFalse(any(i.objectName() == "download" for i in self.items(self.win.contentItem())))
+            self.screenshot("search-source")
+            self.click("entry-1")
+            self.click("download")
+            self.command.assert_called_with(file_command("get", [rows[1]["path"]]))
+            self.click("resetFilters")
+            self.assertEqual(self.item("fileGrid").property("count"), 2)
+
         def test_search_offline_folder_and_ordered_phone_answer(self):
             self.win.resize(880, 620)
             folder = self.paths.downloads
@@ -1717,13 +1758,18 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("openSearch")
             self.item("sideQuery").setProperty("text", "pdf")
             self.click("side-local")
-            for _ in range(50):
-                if not self.ctrl.search.busy:
-                    break
-                QTest.qWait(20)
+            self.wait_search()
             self.assertEqual(self.item("extendedResults").property("count"), 1)
             self.assertEqual(self.ctrl.search.results[0]["name"], "旅行计划.PDF")
             self.screenshot("search-local")
+            self.item("searchKind").forceActiveFocus()
+            QTest.keyClick(self.win, Qt.Key_Down)
+            self.wait_search()
+            self.assertEqual(self.item("extendedResults").property("count"), 0)
+            QTest.keyClick(self.win, Qt.Key_Down)
+            self.wait_search()
+            self.assertEqual(self.item("extendedResults").property("count"), 1)
+            self.click("resetFilters")
             self.device()
             self.item("query").setProperty("text", "上次旅行的照片")
             with patch.object(self.ctrl, "active_file_device", return_value="phone"), \

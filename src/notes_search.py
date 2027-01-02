@@ -15,6 +15,7 @@ from urllib.request import build_opener, HTTPRedirectHandler, Request
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
 from native_backend import PROJECT_ROOT
+from search_filters import cutoff
 
 HOST = "https://owork-api-cn.oppo.com/owork-server/web/note/v2/"
 SEARCH = {"notes": "search", "attachments": "attachment/search"}
@@ -47,14 +48,14 @@ def headers(session):
             "OCLOUD_TERMINAL_BRAND": session.get("brand") or "Heytap"}
 
 
-def search_page(session, kind, term, tag, page):
+def search_page(session, kind, term, tag, page, update_time=0):
     from remote_cloud import CloudCrypto, compact_json, serialization
     from cryptography.hazmat.primitives.asymmetric import padding
     import secrets
 
     key = secrets.token_hex(16)
     iv = secrets.token_hex(8)
-    params = dict(queryString=term, pageSize=PAGE_SIZE, pageNumber=page, updateTime=0,
+    params = dict(queryString=term, pageSize=PAGE_SIZE, pageNumber=page, updateTime=update_time,
                   recordIds=[], searchId=tag)
     wrapped = serialization.load_der_public_key(note_key()).encrypt(key.encode(), padding.PKCS1v15())
     body = dict(key=base64.b64encode(wrapped).decode(), iv=iv,
@@ -179,7 +180,8 @@ class NotesSearch(QObject):
         return bool(self._account)
 
     @Slot(str, str)
-    def start(self, kind, term):
+    @Slot(str, str, int)
+    def start(self, kind, term, period=0):
         self.clear()
         if kind not in SEARCH or not 1 <= len(term.strip()) <= 200:
             self._hint = "请输入便签搜索词"
@@ -192,6 +194,7 @@ class NotesSearch(QObject):
             return
         self._account = session["token"]
         self._kind, self._term, self._tag = kind, term.strip(), str(uuid.uuid4())
+        self._after = int(cutoff(period) * 1000)
         self._page = 0
         self._more = True
         self.nextPage()
@@ -217,7 +220,7 @@ class NotesSearch(QObject):
         session = self.ui.account_store.load_session()
         if self._job or not self.check_account(session):
             return
-        params = (session, self._kind, self._term, self._tag, self._page)
+        params = (session, self._kind, self._term, self._tag, self._page, self._after)
         folder = self.ui.paths.downloads
         self._job = job = threading.Event()
         self._hint = "正在下载附件…" if attachment else "正在搜索云便签…"

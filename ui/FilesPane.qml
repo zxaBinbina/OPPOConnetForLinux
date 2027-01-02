@@ -11,22 +11,29 @@ Item {
     property string scope: "phone"
     readonly property bool extendedSearch: searching && scope !== "phone"
     readonly property bool notesSearch: scope === "notes" || scope === "attachments"
+    property string submittedTerm: ""
     function clearSearch() {
+        submittedTerm = ""
         backend.search.clear()
         backend.noteSearch.clear()
+    }
+    function refine() {
+        if (!submittedTerm || submittedTerm !== query.text.trim()) return
+        if (notesSearch) backend.noteSearch.start(scope, submittedTerm, filters.period)
+        else if (scope === "local") backend.search.local(submittedTerm, filters.kind, filters.period, filters.order)
     }
     function searchIn(target, term) {
         query.text = term
         scope = target
         clearSelection()
         clearSearch()
-        if (term.trim()) submitted(term)
+        submittedTerm = term.trim()
+        if (submittedTerm) submitted(term)
         if (target === "phone") {
             backend.searchPhone(term)
         } else {
             backend.endSearch()
-            if (notesSearch) backend.noteSearch.start(target, term)
-            else if (target === "local") backend.search.local(term)
+            if (notesSearch || target === "local") refine()
             else if (term.trim()) backend.search.ask(term)
             else backend.search.clear()
         }
@@ -54,12 +61,12 @@ Item {
         [1001, "最近删除", "delete"]
     ]
     readonly property var results: {
+        if (searching && scope === "phone")
+            return backend.search.phoneIndices(backend.fileRevision, backend.searchWord ? "" : query.text,
+                                               filters.kind, filters.period, filters.source, filters.order)
         let items = pane.directory
-        const keyword = searching && !backend.searchWord ? query.text.trim().toLowerCase() : ""
         const indices = []
-        for (let i = 0; i < items.length; ++i) {
-            if (!keyword || items[i].name.toLowerCase().includes(keyword)) indices.push(i)
-        }
+        for (let i = 0; i < items.length; ++i) indices.push(i)
         return reverse ? indices.reverse() : indices
     }
     readonly property string categoryTitle: {
@@ -154,6 +161,7 @@ Item {
     PhoneFileDialog { id: phoneDialog }
     onSearchingChanged: if (!searching) {
         scope = "phone"
+        filters.reset()
         clearSearch()
         backend.endSearch()
     }
@@ -200,8 +208,18 @@ Item {
         OButton { text: "AI 搜索"; objectName: "searchAI"; reason: pane.offline; primary: pane.scope === "ai"; onClicked: pane.searchIn("ai", query.text) }
         OButton { text: "云便签"; objectName: "searchNotes"; primary: pane.notesSearch; onClicked: pane.searchIn("notes", query.text) }
     }
+    SearchFilters {
+        id: filters
+        visible: pane.searching && pane.scope !== "ai"
+        x: 16; width: parent.width - 32
+        anchors.top: searchHeader.bottom
+        height: visible ? 38 : 0
+        scope: pane.scope
+        wholePhone: pane.scope === "phone" && !!backend.searchWord
+        onRefined: pane.refine()
+    }
     Loader {
-        anchors { top: searchHeader.bottom; bottom: parent.bottom; left: parent.left; right: parent.right; margins: 14 }
+        anchors { top: filters.bottom; bottom: parent.bottom; left: parent.left; right: parent.right; margins: 14 }
         active: pane.extendedSearch && !pane.notesSearch
         sourceComponent: SearchResults {
             local: pane.scope === "local"
@@ -210,7 +228,7 @@ Item {
     }
 
     Loader {
-        anchors { top: searchHeader.bottom; bottom: parent.bottom; left: parent.left; right: parent.right; margins: 14 }
+        anchors { top: filters.bottom; bottom: parent.bottom; left: parent.left; right: parent.right; margins: 14 }
         active: pane.searching && pane.notesSearch
         sourceComponent: NoteResults {
             attachments: pane.scope === "attachments"
@@ -221,7 +239,7 @@ Item {
     Item {
         id: side
         visible: !pane.extendedSearch
-        anchors.top: searchHeader.bottom
+        anchors.top: filters.bottom
         anchors.bottom: parent.bottom
         width: 138
         Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: Theme.line }
@@ -290,7 +308,7 @@ Item {
         visible: !pane.extendedSearch
         anchors.left: side.right
         anchors.right: parent.right
-        anchors.top: searchHeader.bottom
+        anchors.top: filters.bottom
         anchors.bottom: parent.bottom
         spacing: 0
         RowLayout {
@@ -398,6 +416,7 @@ Item {
             }
             Tool {
                 artwork: "menu_header_sort.svg"; hint: "排序"
+                visible: !pane.searching
                 reason: pane.offline
                 onClicked: sortMenu.open()
                 OMenu {
@@ -603,7 +622,7 @@ Item {
                 }
                 OText {
                     width: Math.min(420, view.width - 24); wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter
-                    text: pane.offline || (backend.searchWord ? backend.fileHint : backend.loading ? "正在读取手机文件…" : pane.searching && query.text ? "无搜索结果" : backend.fileHint === "共 0 项" ? "暂无文件" : backend.fileHint)
+                    text: pane.offline || (pane.searching && filters.narrowed && pane.directory.length ? "没有符合筛选条件的结果" : backend.searchWord ? backend.fileHint : backend.loading ? "正在读取手机文件…" : pane.searching && query.text ? "无搜索结果" : backend.fileHint === "共 0 项" ? "暂无文件" : backend.fileHint)
                     color: Theme.muted
                 }
                 OButton {
@@ -617,7 +636,8 @@ Item {
             Layout.fillWidth: true; Layout.leftMargin: 18; Layout.rightMargin: 14; Layout.bottomMargin: 8
             OText {
                 Layout.fillWidth: true; text: pane.offline ? "" : backend.fileBusy ? "正在等待手机完成操作…" :
-                    pane.searching && query.text && !backend.searchWord ? "本页匹配 " + pane.results.length + " 项，按回车搜索手机" : backend.fileHint
+                    pane.searching && query.text && !backend.searchWord ? "本页匹配 " + pane.results.length + " 项，按回车搜索手机" :
+                    backend.searchWord && filters.narrowed ? backend.fileHint + "，当前显示 " + pane.results.length + " 项" : backend.fileHint
                 elide: Text.ElideRight
                 color: Theme.muted; font.pixelSize: 12
             }

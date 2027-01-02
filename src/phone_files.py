@@ -147,7 +147,10 @@ def search_results(message, api):
             # File search uses a content URI, gallery search sends just its ID.
             row["fileId"] = str(row["mediaId"]).rsplit("/", 1)[-1]
         rows.append(row)
-    return normalize_file_response({"result": rows}, PHONE_ROOT)
+    found = normalize_file_response({"result": rows}, PHONE_ROOT)
+    for item in found:
+        item["searchSource"] = 1 if api == "fuse.file.search" else 2
+    return found
 
 
 class FileWorkspace:
@@ -244,7 +247,12 @@ class FileWorkspace:
         self.search.pop(session)
         try:
             for item in search_results(message, api):
-                self.hits.setdefault(item["path"], item)
+                hit = self.hits.setdefault(item["path"], item)
+                hit["searchSource"] |= item["searchSource"]
+                if not hit["mtime"] and item["mtime"]:
+                    hit["mtime"], hit["modified"] = item["mtime"], item["modified"]
+                if hit["file_id"] == "thum":
+                    hit["file_id"] = item["file_id"]
         except ValueError as error:
             self.errors.append(str(error))
         if not self.search:

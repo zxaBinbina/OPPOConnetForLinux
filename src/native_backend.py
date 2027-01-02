@@ -339,10 +339,17 @@ def normalize_file_response(message: dict, path: str, *, recycle_bin: bool = Fal
         remote = validate_line(remote or str(PurePosixPath(path) / name))
         if ".." in PurePosixPath(remote).parts:
             raise ValueError("手机文件路径无效。")
-        modified = str(item.get("lastModifyDate") or item.get("dataModified") or item.get("lastModified") or "")
+        modified = str(item.get("lastModifyDate") or item.get("dataModified") or item.get("lastModified")
+                       or item.get("dateModified") or "")
+        timestamp = 0
         if modified.isdecimal() and len(modified) in (10, 13):
             timestamp = int(modified) / (1000 if len(modified) == 13 else 1)
             modified = datetime.fromtimestamp(timestamp).strftime("%Y/%m/%d %H:%M")
+        elif len(modified) in (16, 19):
+            try:
+                timestamp = datetime.fromisoformat(modified.replace("/", "-")).timestamp()
+            except (OverflowError, OSError, ValueError):
+                pass
         is_dir = bool(item.get("isDir", item.get("isFolder", item.get("folder", False))))
         is_dir |= str(item.get("fileType", "")).lower() in ("files", "folder", "dir", "directory")
         recycle_id = item.get("recycleId", item.get("id"))
@@ -369,6 +376,6 @@ def normalize_file_response(message: dict, path: str, *, recycle_bin: bool = Fal
                            "file_id": str(item.get("fileId") or "thum"),
                            "recycleId": recycle_id,
                            "bucket": str(item.get("key") or item.get("bucketId") or album) if album else "",
-                           "modified": modified,
+                           "modified": modified, "mtime": timestamp,
                            "is_dir": is_dir or bool(album), "size": size})
     return normalized

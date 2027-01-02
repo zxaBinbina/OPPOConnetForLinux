@@ -46,12 +46,6 @@ ColumnLayout {
             visible: !!pane.search.answer
             text: "复制回答"; quiet: true; onClicked: backend.copy(pane.search.answer)
         }
-        ComboBox {
-            id: filter
-            visible: pane.local
-            model: ["全部类型", "文件夹", "文档", "图片", "音视频", "压缩包"]
-            implicitWidth: 124
-        }
     }
 
     ScrollView {
@@ -79,13 +73,7 @@ ColumnLayout {
         model: {
             const rows = pane.search.results
             const rev = pane.search.revision
-            const choice = pane.local ? filter.currentIndex : 0
-            const types = [null, null, /\.(txt|md|pdf|docx?|pptx?|xlsx?|odt|ods|odp|csv|rtf)$/i,
-                            /\.(png|jpe?g|webp|bmp|tiff?|heic|gif|svg)$/i,
-                            /\.(mp4|mkv|avi|webm|mov|mp3|flac|aac|wav|ogg|m4a)$/i,
-                            /\.(zip|7z|rar|tar|xz|gz|bz2|zst)$/i]
-            return rows.map((item, idx) => ({item, idx, rev})).filter(r =>
-                !choice || (choice === 1 ? r.item.is_dir : !r.item.is_dir && types[choice].test(r.item.name)))
+            return rows.map((item, idx) => ({item, idx, rev}))
         }
         delegate: Rectangle {
             id: row
