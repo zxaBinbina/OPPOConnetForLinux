@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 #[path = "legacy_transfer.rs"]
 mod legacy_transfer;
+#[path = "oshare_push.rs"]
+mod push;
 use legacy_transfer::IncomingFile;
 use tracing::{info, warn};
 
@@ -48,6 +50,7 @@ pub struct OShareRouter {
     pub pending_downloads: Vec<String>,
     pending_verified: Option<VerifiedFile>,
     verified_refresh: Option<tokio::sync::oneshot::Receiver<VerifiedFile>>,
+    push: push::Push,
     folder_lookups: HashMap<String, PendingFolder>,
     /// Local mTLS upload server (PC -> Phone)
     pub upload_server: Option<std::sync::Arc<crate::oshare_transfer::OShareUploadServer>>,
@@ -188,6 +191,7 @@ impl OShareRouter {
         self.pending_downloads.clear();
         self.pending_verified = None;
         self.verified_refresh = None;
+        self.push = push::Push::default();
         self.active_ws_endpoint = None;
         self.ws_client_tx = None;
         self.upload_server = None;
@@ -199,6 +203,7 @@ impl OShareRouter {
         let Some(ticket) = self.transfers.find(id) else { return; };
         if ticket.stopped() { return; }
         ticket.finish("cancelled", None);
+        self.push.cancel(id).await;
         if self.pending_verified.as_ref().is_some_and(|pending| pending.ticket.id() == id) {
             self.pending_verified = None;
             return;
@@ -212,6 +217,11 @@ impl OShareRouter {
     }
 
     pub fn expire_requests(&mut self) {
+        if self.init_info.is_some() {
+            self.push.retire_if_idle();
+        } else {
+            self.push.expire();
+        }
         // The previous one-shot server can retire just after the phone
         // advertises it. Only retry the service handshake, never file data.
         if let Some(rx) = self.verified_refresh.as_mut() {
@@ -270,6 +280,10 @@ impl OShareRouter {
         local: &str,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         let session = format!("oplus-linux-{}", req.id);
+        if matches!(req.op.as_str(), "push" | "push_edit") {
+            let msg = self.begin_push(req, ticket, sender, peer, local)?;
+            return Ok(Some(msg));
+        }
         let Some(info) = self.init_info.as_ref() else {
             // A single selected item, never a reusable channel. A folder must
             // arrive as one matching folder, never as an unbound list of files.
@@ -310,17 +324,31 @@ impl OShareRouter {
             return Ok(self.send_download(frame, &session));
         }
         anyhow::ensure!(self.preparing.len() < 8, "too many pending uploads");
+        anyhow::ensure!(self.push.retire_if_idle(), "previous upload still running");
         if self.upload_server.is_none() {
             self.upload_server = Some(crate::oshare_transfer::OShareUploadServer::start(info, peer).await?.into());
         }
         let server = self.upload_server.as_ref().unwrap().clone();
+        self.prepare_upload(req, ticket, sender, local, server);
+        Ok(None)
+    }
+
+    fn prepare_upload(&mut self, req: &crate::transfers::Request, ticket: &crate::transfers::Ticket,
+                      sender: &str, local: &str,
+                      server: std::sync::Arc<crate::oshare_transfer::OShareUploadServer>) {
+        let session = format!("oplus-linux-{}", req.id);
         let message = self.build_ws_serverstart_req(local, server.port, &session);
-        let (path, target, edit) = (req.path.clone().into(), req.target.clone(), req.op == "put_edit");
+        let (path, target, edit) = (req.path.clone().into(), req.target.clone(),
+            matches!(req.op.as_str(), "put_edit" | "push_edit"));
         let (sender, ticket, usb) = (sender.to_owned(), ticket.clone(), self.usb.clone());
+        let independent = matches!(req.op.as_str(), "push" | "push_edit");
         self.preparing.spawn(async move {
             let result = async {
                 ticket.check()?;
-                if let Some(link) = usb { link.reverse(server.port).await?; }
+                if let Some(link) = usb {
+                    if independent { server.temporary_reverse(&link).await?; }
+                    else { link.reverse(server.port).await?; }
+                }
                 ticket.check()?;
                 if edit {
                     server.queue_edit_file(path, target, &sender, Some(ticket.clone())).await?;
@@ -332,7 +360,6 @@ impl OShareRouter {
             }.await;
             (ticket, result)
         });
-        Ok(None)
     }
 
     pub fn register_service(&mut self, profile_id: &str, session_ids: &[u16], channel_ids: &[u16]) {
@@ -549,6 +576,11 @@ impl OShareRouter {
     }
 
     fn handle_oshare_api(&mut self, sid: u16, api: &str, val: &serde_json::Value) -> Vec<Vec<u8>> {
+        if self.ctrl_sid == Some(sid) {
+            if let Some(replies) = self.push_reply(api, val) {
+                return replies;
+            }
+        }
         let status = val.get("statusCode").and_then(|v| v.as_i64()).unwrap_or(-1);
         match api {
             "app.permissions" if self.ctrl_sid == Some(sid) && self.init_info.is_none() => {
@@ -645,6 +677,7 @@ impl OShareRouter {
                         info_obj.file_mgr_version,
                         info_obj.permissions,
                     );
+                    self.push.retire_if_idle();
                     self.init_info = Some(info_obj);
                     self.management_check = ManagementCheck::Ready;
                     self.ctrl_sid = Some(sid);

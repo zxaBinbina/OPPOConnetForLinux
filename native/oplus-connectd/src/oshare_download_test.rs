@@ -368,6 +368,13 @@ fn single_file_confirmation_rejects_other_names_folders_and_manifests() {
 
 async fn isolated(test: &str, run: impl std::future::Future<Output = Result<()>>) {
     let name = format!("oshare_transfer::download_test::{test}");
+    isolated_transfer(name, run).await;
+}
+
+pub(crate) async fn isolated_transfer(
+    name: String,
+    run: impl std::future::Future<Output = Result<()>>,
+) {
     if std::env::var("OPPO_DOWNLOAD_TEST").as_deref() != Ok(name.as_str()) {
         let dir = DownloadStage::new(&std::env::temp_dir()).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -382,7 +389,7 @@ async fn isolated(test: &str, run: impl std::future::Future<Output = Result<()>>
             .unwrap();
         assert!(
             output.status.success()
-                && String::from_utf8_lossy(&output.stdout).contains("download passed"),
+                && String::from_utf8_lossy(&output.stdout).contains("transfer passed"),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -393,7 +400,7 @@ async fn isolated(test: &str, run: impl std::future::Future<Output = Result<()>>
         .await
         .unwrap()
         .unwrap();
-    println!("download passed");
+    println!("transfer passed");
 }
 
 async fn run() -> Result<()> {

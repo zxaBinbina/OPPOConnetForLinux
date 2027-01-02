@@ -171,6 +171,15 @@ impl Link {
         self.tunnel.is_none()
     }
 
+    pub(crate) fn owned_by(&self, device: &str) -> bool {
+        self.owner.get().is_some_and(|id| id.eq_ignore_ascii_case(device))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_upload(program: PathBuf) -> Self {
+        Self::new(program, "synthetic".into())
+    }
+
     /// A short-lived forward to an already paired Android wireless-debugging
     /// service. Never pair, connect, change ADB settings or switch data routes.
     pub(crate) async fn paired_wireless(selected: Option<&str>, peer: IpAddr) -> Result<Self> {

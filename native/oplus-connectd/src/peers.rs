@@ -203,6 +203,7 @@ impl Peers {
         if let Some(entry) = state.devices.iter_mut().find(|p| p["device_id"] == id) {
             entry["management_ready"] = json!(true);
             entry["verified_download_api"] = json!(2);
+            entry["upload_api"] = json!(1);
             entry["video_preview_api"] = json!(1);
             self.publish(&mut state, false);
         }
@@ -220,6 +221,7 @@ impl Peers {
                     "thumbnail_api",
                     "video_preview_api",
                     "verified_download_api",
+                    "upload_api",
                     "default_path",
                     "permissions",
                     "version",
@@ -240,6 +242,7 @@ impl Peers {
             entry["file_ready"] = json!(true);
             if let Some(fields) = entry.as_object_mut() {
                 fields.remove("verified_download_api");
+                fields.remove("upload_api");
             }
             entry["management_ready"] = json!(true);
             entry["transfer_api"] = json!(1);
@@ -356,11 +359,15 @@ mod tests {
         assert_eq!(status()["devices"][1]["file_ready"], false);
         assert!(status()["devices"][1].get("transfer_api").is_none());
         assert_eq!(status()["devices"][1]["verified_download_api"], 2);
+        assert_eq!(status()["devices"][1]["upload_api"], 1);
+        assert!(status().get("upload_api").is_none());
         peers.management_ready(a);
         assert_eq!(status()["verified_download_api"], 2);
+        assert_eq!(status()["upload_api"], 1);
         assert_eq!(status()["file_ready"], false);
         peers.files_unavailable(a);
         assert!(status().get("verified_download_api").is_none());
+        assert!(status().get("upload_api").is_none());
         peers.ready(
             b,
             &crate::oshare::OShareInitInfo {
@@ -379,6 +386,7 @@ mod tests {
         assert_eq!(status()["device_id"], a);
         assert_eq!(status()["file_ready"], false);
         assert_eq!(status()["devices"][1]["file_ready"], true);
+        assert!(status()["devices"][1].get("upload_api").is_none());
         assert!(!status().to_string().contains("private"));
         let clip = peers.scoped("reply 1 x");
         assert_eq!(peers.command(a, &clip), Some("reply 1 x"));

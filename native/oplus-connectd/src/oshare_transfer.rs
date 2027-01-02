@@ -34,7 +34,7 @@ mod folder_stream;
 pub(crate) mod legacy_folder;
 
 #[path = "transfer_identity.rs"]
-mod transfer_identity;
+pub(crate) mod transfer_identity;
 
 const IO_BUF_SIZE: usize = 256 * 1024;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
@@ -275,6 +275,8 @@ pub struct OShareUploadServer {
     pub port: u16,
     folder_stream: bool,
     inbox: String,
+    // The listener and its optional ADB reverse must have the same lifetime.
+    reverse: tokio::sync::OnceCell<crate::usb::Link>,
     tasks: Arc<Mutex<HashMap<String, UploadTask>>>,
     pending_ws_tx: mpsc::UnboundedSender<UploadTask>,
 }
@@ -301,9 +303,33 @@ impl OShareUploadServer {
 
     pub async fn start(info_obj: &OShareInitInfo, peer_ip: std::net::IpAddr) -> Result<Self> {
         let server_cfg = build_mtls_server_config(info_obj)?;
-        let acceptor = TlsAcceptor::from(server_cfg);
         let bind = if peer_ip.is_loopback() { "127.0.0.1" } else { "0.0.0.0" };
         let listener = TcpListener::bind((bind, 0)).await?;
+        Self::listen(listener, server_cfg, peer_ip, info_obj.file_mgr_version >= 2000, &info_obj.default_path)
+    }
+
+    /// Android's transfer client calls back to a desktop TLS server. It is a
+    /// different service from the mTLS-only phone thumbnail / video endpoint.
+    /// Use an in-memory key for this peer and bind only the active interface.
+    pub(super) fn independent(local: std::net::IpAddr, peer: std::net::IpAddr) -> Result<Self> {
+        anyhow::ensure!(local.is_ipv4() && peer.is_ipv4() && !local.is_unspecified()
+            && !peer.is_unspecified() && !peer.is_multicast() && !local.is_multicast()
+            && local.is_loopback() == peer.is_loopback(), "invalid upload interface");
+        install_tls_provider();
+        let id = rcgen::generate_simple_self_signed(vec![local.to_string(), "localhost".to_owned()])?;
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(id.key_pair.serialize_der());
+        let config = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?.with_no_client_auth()
+            .with_single_cert(vec![id.cert.der().clone()], key.into())?;
+        let listener = std::net::TcpListener::bind((local, 0))?;
+        listener.set_nonblocking(true)?;
+        Self::listen(TcpListener::from_std(listener)?, Arc::new(config), peer, true, DEFAULT_INBOX)
+    }
+
+    fn listen(listener: TcpListener, server_cfg: Arc<ServerConfig>, peer_ip: std::net::IpAddr,
+              folder_stream: bool, inbox: &str) -> Result<Self> {
+        let bind = listener.local_addr()?.ip();
+        let acceptor = TlsAcceptor::from(server_cfg);
         let port = listener.local_addr()?.port();
         let tasks: Arc<Mutex<HashMap<String, UploadTask>>> = Arc::new(Mutex::new(HashMap::new()));
         let (pending_ws_tx, pending_ws_rx) = mpsc::unbounded_channel::<UploadTask>();
@@ -347,13 +373,21 @@ impl OShareUploadServer {
 
         Ok(Self {
             port,
-            folder_stream: info_obj.file_mgr_version >= 2000,
-            inbox: phone_inbox(&info_obj.default_path).to_owned(),
+            folder_stream,
+            inbox: phone_inbox(inbox).to_owned(),
+            reverse: tokio::sync::OnceCell::new(),
             tasks,
             listener,
             cancel_tx,
             pending_ws_tx,
         })
+    }
+
+    pub(crate) async fn temporary_reverse(&self, link: &crate::usb::Link) -> Result<()> {
+        if link.loopback() {
+            self.reverse.get_or_try_init(|| link.temporary_reverse(self.port)).await?;
+        }
+        Ok(())
     }
 
     pub async fn queue_files(&self, local_paths: Vec<PathBuf>, sender_name: &str,
@@ -434,8 +468,9 @@ async fn handle_upload_server_conn(
     // Read HTTP/1.1 request headers
     let mut hdr_buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let header_end = loop {
-        let n = tls.read(&mut tmp).await?;
+        let n = tokio::time::timeout_at(deadline, tls.read(&mut tmp)).await??;
         if n == 0 {
             return Ok(());
         }
@@ -450,7 +485,11 @@ async fn handle_upload_server_conn(
 
     let req_str = String::from_utf8_lossy(&hdr_buf[..header_end]).into_owned();
     let first_line = req_str.lines().next().unwrap_or("");
-    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let mut request = first_line.split_ascii_whitespace();
+    anyhow::ensure!(request.next() == Some("GET"), "expected GET");
+    let path = request.next().ok_or_else(|| anyhow!("missing request path"))?;
+    anyhow::ensure!(matches!(request.next(), Some("HTTP/1.0" | "HTTP/1.1")) && request.next().is_none(),
+        "invalid HTTP request");
     info!("OShare Upload Server RX from {peer}");
 
     let is_ws = req_str
@@ -458,6 +497,7 @@ async fn handle_upload_server_conn(
         .any(|l| l.to_ascii_lowercase().starts_with("upgrade:") && l.to_ascii_lowercase().contains("websocket"));
 
     if is_ws {
+        anyhow::ensure!(path == "/websocket", "unknown WebSocket endpoint");
         let ws_key = req_str
             .lines()
             .find_map(|l| {
@@ -479,7 +519,10 @@ async fn handle_upload_server_conn(
         tls.write_all(resp.as_bytes()).await?;
         tls.flush().await?;
 
-        let mut ws = WebSocketStream::from_raw_socket(tls, Role::Server, None).await;
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+            max_message_size: Some(327680), max_frame_size: Some(327680), ..Default::default()
+        };
+        let mut ws = WebSocketStream::from_raw_socket(tls, Role::Server, Some(config)).await;
         info!("*** PHONE CONNECTED TO OUR OSHARE UPLOAD WEBSOCKET! *** ({peer})");
 
         // Send versionNegotiation first, matching phone's server behavior
@@ -489,11 +532,14 @@ async fn handle_upload_server_conn(
 
         let mut negotiated = false;
         let mut announced = std::collections::HashSet::new();
-        let mut rx_guard = pending_rx.lock().await;
+        let mut rx_guard = pending_rx.try_lock().map_err(|_| anyhow!("upload channel already active"))?;
         let mut cancels = cancel_rx.lock().await;
 
+        let handshake = tokio::time::sleep(std::time::Duration::from_secs(10));
+        tokio::pin!(handshake);
         loop {
             tokio::select! {
+                _ = &mut handshake, if !negotiated => break,
                 Some(id) = cancels.recv(), if negotiated => {
                     if announced.remove(&id) && ws.send(Message::Text(cancel_message(&id))).await.is_err() {
                         break;
@@ -577,14 +623,14 @@ async fn handle_upload_server_conn(
     }
 
     // Handle HTTP GET `/download?taskId=...&fileId=...` or `/bigmessage?taskId=...`
-    let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let (endpoint, query) = path.split_once('?').unwrap_or((path, ""));
     let task_id = parse_query_param(query, "taskId").unwrap_or_default();
     let req_nd_zip = req_str.lines().find_map(|l| {
         let lower = l.to_ascii_lowercase();
         lower.strip_prefix("nd_zip:").map(|v| v.trim().to_string())
     });
 
-    if path.starts_with("/bigmessage") {
+    if endpoint == "/bigmessage" {
         let task = tasks.lock().await.get(&task_id).cloned();
         if let Some(task) = task {
             if let Some(t) = &task.ticket { t.check()?; }
@@ -598,7 +644,7 @@ async fn handle_upload_server_conn(
             tls.flush().await?;
             return Ok(());
         }
-    } else if path.starts_with("/download") {
+    } else if endpoint == "/download" {
         let file_id = parse_query_param(query, "fileId").unwrap_or_default();
         let task = tasks.lock().await.get(&task_id).cloned();
         if let Some(task) = task {
@@ -2168,4 +2214,4 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 #[path = "oshare_download_test.rs"]
-mod download_test;
+pub(crate) mod download_test;

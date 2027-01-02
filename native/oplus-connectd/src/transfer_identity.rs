@@ -26,6 +26,11 @@ fn transfer_tls(verifier: OShareCertVerifier) -> Result<Arc<ClientConfig>> {
     Ok(Arc::new(config))
 }
 
+#[cfg(test)]
+pub(crate) async fn synthetic_phone(local_port: u16) -> Result<Arc<ClientConfig>> {
+    from_forward(local_port).await
+}
+
 async fn from_forward(local_port: u16) -> Result<Arc<ClientConfig>> {
     super::install_tls_provider();
     let captured = Arc::new(OnceLock::new());

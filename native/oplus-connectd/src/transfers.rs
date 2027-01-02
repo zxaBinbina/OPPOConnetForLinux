@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub id: String,
@@ -80,6 +80,15 @@ impl Request {
             "invalid download item"
         );
         match self.op.as_str() {
+            "push" if self.target.is_empty() => {}
+            "push" | "push_edit" => {
+                let destination = if self.op == "push" {
+                    format!("{}/item", self.target)
+                } else {
+                    self.target.clone()
+                };
+                ensure!(valid_path(&self.target) && shared_item(&destination), "invalid phone destination");
+            }
             "put" if self.target.is_empty() => {}
             "put" | "put_edit" => ensure!(
                 valid_path(&self.target) && self.target.starts_with("/storage/"),

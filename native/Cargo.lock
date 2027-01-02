@@ -1914,6 +1914,7 @@ dependencies = [
  "prost",
  "qrcode",
  "rand 0.8.8",
+ "rcgen",
  "reqwest",
  "rustls",
  "rustls-pemfile",
