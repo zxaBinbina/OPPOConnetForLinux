@@ -1197,6 +1197,43 @@ if __name__ == "__main__" and "--qt" in sys.argv:
                 self.click("stopCast-1")
                 self.command.assert_called_with("window " + window["instance"] + " cast stop 1")
 
+        def test_tray_verification_opens_main_and_uses_current_snapshot(self):
+            area = QRect(0, 0, 800, 570)
+            c = self.ctrl
+            c._active_device, c._selection = "aa", 7
+            state = dict(device_id="AA", connected=True, transport="lan", selection=7, multi_device=True,
+                         file_ready=False, management_ready=True, verified_download_api=2)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            c.update(c.connectionChanged, connected=True, multiDevice=True, managementReady=True,
+                     fileReady=False, verifiedDownloadReady=True, transport="lan", deviceName="测试设备")
+            original = dict(name="样本.pdf", path="/storage/emulated/0/样本.pdf", is_dir=False)
+            for replace in (True, False):
+                main = self.win
+                main.hide()
+                c.trayRequested.emit(QRect(780, 570, 20, 20), area)
+                QTest.qWait(110)
+                self.win = next(win for win in self.app.topLevelWindows() if win.objectName() == "miniWindow" and win.isVisible())
+                try:
+                    c.update(c.recentChanged, recentFiles=[original])
+                    QTest.qWait(60)
+                    self.click("miniFile-0", wait=185)
+                    self.assertFalse(self.win.isVisible())
+                finally:
+                    self.win = main
+                self.assertTrue(main.isVisible())
+                self.assertEqual(self.item("verifiedName").property("text"), original["name"])
+                self.assertIn("无线调试", self.item("verifiedDescription").property("text"))
+                if replace:
+                    c.update(c.recentChanged, recentFiles=[dict(original, path="/storage/emulated/0/new.pdf")])
+                self.command.assert_not_called()
+                self.click("verifyAndRetry", wait=190)
+                if replace:
+                    self.command.assert_not_called()
+            self.command.assert_called_once()
+            req = json.loads(self.command.call_args.args[0].split(" ", 1)[1])
+            self.assertEqual(req["path"], original["path"])
+            self.assertTrue(req["verify_adb"])
+
         def test_tray_window_while_main_window_hidden(self):
             self.win.hide()
             self.device()

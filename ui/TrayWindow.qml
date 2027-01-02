@@ -14,6 +14,8 @@ Window {
     height: body.implicitHeight + 26
     color: "transparent"
     signal openMain(string route)
+    signal verifyRecent(string name, int revision, int index)
+    readonly property bool canDownload: backend.fileReady || (backend.managementReady && backend.verifiedDownloadReady)
     property string message: ""
     property bool refreshPending: false
     property rect trayAnchor
@@ -33,8 +35,8 @@ Window {
         message = ""
         show()
         requestActivate()
-        refreshPending = !backend.fileReady
-        if (backend.fileReady) backend.refreshRecent()
+        refreshPending = !canDownload
+        if (canDownload) backend.refreshRecent()
     }
     onActiveChanged: if (!active && visible) hide()
     Shortcut { sequence: "Escape"; enabled: mini.visible; onActivated: mini.hide() }
@@ -44,12 +46,15 @@ Window {
         function onToast(text) {
             if (mini.visible) { mini.message = text; clearMessage.restart() }
         }
-        function onConnectionChanged() {
-            if (!backend.fileReady) mini.refreshPending = true
-            if (mini.visible && backend.fileReady && mini.refreshPending) {
-                mini.refreshPending = false
-                backend.refreshRecent()
-            }
+        function onDeviceSwitched() {
+            if (mini.visible && mini.canDownload) backend.refreshRecent()
+        }
+    }
+    onCanDownloadChanged: {
+        if (!canDownload) refreshPending = true
+        if (visible && canDownload && refreshPending) {
+            refreshPending = false
+            backend.refreshRecent()
         }
     }
     Timer { id: clearMessage; interval: 3000; onTriggered: mini.message = "" }
@@ -172,31 +177,34 @@ Window {
             }
             OText {
                 objectName: "miniRecentHint"
-                visible: !backend.fileReady || !backend.recentFiles.length
+                visible: !mini.canDownload || !backend.recentFiles.length
                 Layout.fillWidth: true; Layout.preferredHeight: 44
                 horizontalAlignment: Text.AlignHCenter; color: Theme.muted; font.pixelSize: 12
-                text: backend.fileReady ? backend.recentHint
+                text: mini.canDownload ? backend.recentHint
                       : backend.managementReady ? "文件传输尚未就绪，可打开文件管理"
                       : "请在手机上允许文件访问"
             }
             Repeater {
-                model: backend.fileReady ? backend.recentFiles : []
+                model: mini.canDownload ? backend.recentFiles : []
                 delegate: OButton {
                     id: file
                     required property int index
                     required property var modelData
                     objectName: "miniFile-" + index
                     Layout.fillWidth: true; implicitHeight: 40; quiet: true
-                    hint: "下载 " + modelData.name
+                    hint: (backend.fileReady ? "下载 " : "验证并下载 ") + modelData.name
                     contentItem: RowLayout {
                         Image {
                             Layout.preferredWidth: 32; Layout.preferredHeight: 32
                             source: Qt.resolvedUrl(officialAssets + Theme.fileIcon(file.modelData)); fillMode: Image.PreserveAspectFit
                         }
                         OText { Layout.fillWidth: true; text: file.modelData.name; font.pixelSize: 13 }
-                        OText { text: "下载"; color: Theme.blue; font.pixelSize: 12; rightPadding: 8 }
+                        OText { text: backend.fileReady ? "下载" : "验证并下载"; color: Theme.blue; font.pixelSize: 12; rightPadding: 8 }
                     }
-                    onClicked: backend.downloadRecent(index)
+                    onClicked: {
+                        if (backend.fileReady) backend.downloadRecent(index)
+                        else mini.verifyRecent(modelData.name, backend.recentRevision, index)
+                    }
                 }
             }
         }

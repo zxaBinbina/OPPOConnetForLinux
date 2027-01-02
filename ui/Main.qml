@@ -91,6 +91,10 @@ ApplicationWindow {
     function zoom() { maximized ? showNormal() : showMaximized() }
     FilePreview { id: filePreview }
     PhoneDropPanel {}
+    DownloadVerification {
+        id: recentVerification
+        onExternalConfirmed: (revision, index) => backend.verifyRecent(revision, index)
+    }
     DropWindow { preferences: uiPreferences }
     AssistantBall {
         preferences: uiPreferences
@@ -98,6 +102,11 @@ ApplicationWindow {
     }
     TrayWindow {
         id: tray
+        onVerifyRecent: (name, revision, index) => {
+            tray.hide()
+            backend.showWindow()
+            recentVerification.verifyResult(name, "下载", revision, index)
+        }
         onOpenMain: route => {
             hide()
             backend.showWindow()

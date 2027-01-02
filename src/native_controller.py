@@ -131,6 +131,7 @@ class NativeController(QObject):
     activeTransfers = value_property("activeTransfers", int, transfersChanged)
     files = value_property("files", "QVariantList", filesChanged)
     recentFiles = value_property("recentFiles", "QVariantList", recentChanged)
+    recentRevision = value_property("recentRevision", int, recentChanged)
     desktopFiles = Property(QObject, lambda self: self._desktop_files, constant=True)
     handoff = Property(QObject, lambda self: self._handoff, constant=True)
     appRelay = value_property("appRelay", bool, preferencesChanged)
@@ -229,7 +230,7 @@ class NativeController(QObject):
                          managementReady=False, independentUpload=False, verifiedDownloadReady=False,
                          verifiedFolderReady=False, deviceName="手机",
                          peer="", computerName=socket.gethostname(), networkName=(interface.ssid or interface.name) if interface else "未连接网络",
-                         qrUrl="", status="正在启动连接服务", files=[], recentFiles=[], recentHint="暂无文件",
+                         qrUrl="", status="正在启动连接服务", files=[], recentFiles=[], recentHint="暂无文件", recentRevision=0,
                          transfers=[], activeTransfers=0, remotePath=PHONE_ROOT, loading=False,
                          fileRevision=0, fileBusy=False, clipboardLabel="", searchWord="",
                          fileCategory=0, fileSort=0, albumName="", pageNumber=1, hasNextPage=False, fileHint="连接手机后，查看和管理手机文件",
@@ -326,6 +327,8 @@ class NativeController(QObject):
         if any(self.data.get(key) != value for key, value in values.items()):
             if "files" in values:
                 self.data["fileRevision"] += 1
+            if "recentFiles" in values:
+                self.data["recentRevision"] += 1
             self.data.update(values)
             signal.emit()
 
@@ -673,8 +676,10 @@ class NativeController(QObject):
     @Slot()
     def refreshRecent(self):
         # A tray refresh must never change the main window's path or cancel its pending request.
-        if not self.fileReady or self.oshare.state() != QLocalSocket.LocalSocketState.ConnectedState:
-            self.update(self.recentChanged, recentHint="等待手机文件服务就绪")
+        if self._recent_session:
+            return
+        if not self.managementReady or self.oshare.state() != QLocalSocket.LocalSocketState.ConnectedState:
+            self.update(self.recentChanged, recentFiles=[], recentHint="等待手机文件服务就绪")
             return
         try:
             request = file_list_request(self._listing_device(), PHONE_ROOT, page_size=3, category=2048, sort_order=9)
@@ -685,7 +690,7 @@ class NativeController(QObject):
         if not self.write_file_request(request):
             self._recent_failed()
             return
-        self.update(self.recentChanged, recentHint="正在读取最近文件…")
+        self.update(self.recentChanged, recentFiles=[], recentHint="正在读取最近文件…")
         self._recent_timeout.start(15000)
 
     def _recent_failed(self):
@@ -714,6 +719,8 @@ class NativeController(QObject):
             if self.thumbnails.handle(session, message) or self.workspace.handle(session, message):
                 continue
             if session == self._recent_session:
+                if message.get("api", "file.category.query") != "file.category.query":
+                    continue
                 self._recent_timeout.stop()
                 self._recent_session = None
                 try:
@@ -1099,6 +1106,21 @@ class NativeController(QObject):
     def downloadRecent(self, index):
         if self.fileReady and 0 <= index < len(self.recentFiles):
             self._download_items([self.recentFiles[index]])
+
+    @Slot(int, int)
+    def verifyRecent(self, revision, index):
+        if (not self.verifiedDownloadReady or self.fileReady or not self.managementReady
+                or revision != self.recentRevision or not 0 <= index < len(self.recentFiles)
+                or self.recentFiles[index].get("is_dir") or self._recent_session is not None):
+            self.toast.emit("最近文件或设备状态已变化，请重新选择")
+            return
+        try:
+            peer = self.active_file_device(verified_download=True)
+            if self.transfer_queue.add("下载", [self.recentFiles[index]["path"]],
+                                       device=peer.casefold(), verify_adb=True):
+                self.toast.emit("正在验证手机传输证书")
+        except (ValueError, OSError) as error:
+            self.toast.emit(str(error))
 
     @Slot("QVariantList")
     def downloadFiles(self, indices):

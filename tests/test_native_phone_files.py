@@ -130,6 +130,28 @@ class WorkspaceLoopback(unittest.TestCase):
         self.peer.sendall((wire + "\n").encode())
         self.assertTrue(self.c.oshare.waitForReadyRead(500))
 
+    def test_tray_recent_request_without_full_transfer_is_independent_and_scoped(self):
+        c = self.c
+        c.data.update(fileReady=False, managementReady=True, multiDevice=True)
+        c._selection = 4
+        self.state.write_text(json.dumps(dict(device_id=DEVICE, connected=True, selection=4, multi_device=True,
+                                              file_ready=False, management_ready=True)))
+        self.assertTrue(c.request_files())
+        c.refreshRecent()
+        c.refreshRecent()
+        listing, recent = self.read(), self.read()
+        rev = c.recentRevision
+        self.assertEqual(recent["body"]["categoryId"], 2049)
+        self.assertEqual(recent["body"]["pageSize"], 3)
+        self.send(recent | {"api": "file.path.list"}, [FILE], deviceId=DEVICE)
+        self.assertFalse(c.recentFiles)
+        self.send(recent, [FILE], deviceId=DEVICE)
+        self.assertGreater(c.recentRevision, rev)
+        self.assertEqual(c.recentFiles[0]["name"], FILE["name"])
+        self.assertTrue(c.loading)
+        self.send(listing, [], deviceId=DEVICE)
+        self.assertFalse(c.loading or c.files)
+
     def inline_listing(self):
         c = self.c
         state = dict(device_id=DEVICE, connected=True, selection=8, multi_device=True,
