@@ -50,7 +50,8 @@ def embedded_image(value):
 
 
 def _key(peer, item):
-    return peer, item["path"], item.get("file_id"), item.get("modified"), item.get("size")
+    path = item.get("cover") if item.get("bucket") else item["path"]
+    return peer, path, item.get("file_id"), item.get("modified"), item.get("size")
 
 
 class InlineThumbnails:
@@ -174,11 +175,11 @@ class PhoneThumbnails:
         if not ui.managementReady or revision != ui.fileRevision or not 0 <= index < len(ui.files):
             return ""
         item = ui.files[index]
-        path = item["path"]
+        path = item.get("cover", "") if item.get("bucket") else item["path"]
         if not path.startswith("/storage/") or (item["is_dir"] and not item.get("bucket")):
             return ""
         kind = ui.preview_kind(path.removesuffix("_temp"))
-        if kind not in ("image", "video") and not item.get("bucket"):
+        if kind not in ("image", "video"):
             return ""
         key = _key(ui._active_device, item)
         if key in self.cache:

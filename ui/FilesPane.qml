@@ -109,7 +109,7 @@ Item {
         }
     }
     function exportCopies(action) {
-        if (pane.trash || pane.selectionReason) return
+        if (pane.trash || pane.exportReason) return
         const result = backend.desktopFiles.selection(pane.Window.window, selected, backend.fileRevision, action)
         if (result === "verify" && pane.entry) verification.verifyFile(selected[0], entry.name, entry.is_dir)
     }
@@ -150,6 +150,9 @@ Item {
     readonly property string folderReason: actionReason || (backend.fileCategory || pane.searching ? "请先打开目标目录" : "")
     readonly property string selectionReason: actionReason || (!selected.length ? "请先选择文件" :
         selected.some(i => pane.directory[i]?.bucket) ? "请进入相册选择文件" : "")
+    readonly property bool albums: selected.some(i => !!pane.directory[i]?.bucket)
+    readonly property string exportReason: !albums ? selectionReason : actionReason ||
+        (selected.every(i => !!pane.directory[i]?.albumRoot) ? "" : "请进入相册选择图片")
     readonly property bool actionKeys: view.activeFocus && !selectionReason && !phoneDialog.visible
     function operate(action) {
         if (action === "duplicate" || action === "cut")
@@ -160,7 +163,7 @@ Item {
     }
     Shortcut { sequence: "Ctrl+Shift+N"; enabled: !pane.folderReason && !phoneDialog.visible; onActivated: pane.operate("new") }
     Shortcut { sequence: "Ctrl+C"; enabled: pane.actionKeys && !pane.trash; onActivated: pane.operate("duplicate") }
-    Shortcut { sequence: "Ctrl+Shift+C"; enabled: pane.actionKeys && !pane.trash; onActivated: pane.exportCopies("copy") }
+    Shortcut { sequence: "Ctrl+Shift+C"; enabled: view.activeFocus && !pane.exportReason && !pane.trash && !phoneDialog.visible; onActivated: pane.exportCopies("copy") }
     Shortcut { sequence: "Ctrl+X"; enabled: pane.actionKeys && !pane.trash; onActivated: pane.operate("cut") }
     Shortcut { sequence: "Ctrl+V"; enabled: view.activeFocus && !pane.folderReason && !phoneDialog.visible && !!backend.clipboardLabel; onActivated: pane.operate("paste") }
     Shortcut { sequence: "F2"; enabled: pane.actionKeys && !!pane.entry && !pane.trash; onActivated: pane.operate("rename") }
@@ -588,7 +591,8 @@ Item {
                     OText {
                         Layout.fillWidth: true
                         id: fileName
-                        text: cell.file.name || ""
+                        text: (cell.file.name || "") + (pane.grid && cell.file.bucket && cell.file.sizeLabel
+                              ? " · " + cell.file.sizeLabel : "")
                         horizontalAlignment: pane.grid ? Text.AlignHCenter : Text.AlignLeft
                         wrapMode: pane.grid ? Text.WrapAnywhere : Text.NoWrap
                         maximumLineCount: pane.grid ? 2 : 1
@@ -606,7 +610,7 @@ Item {
                     property point pressPosition
                     property int pressRevision: -1
                     property bool exporting: false
-                    preventStealing: pressed && !pane.trash && !cell.file.bucket
+                    preventStealing: pressed && !pane.trash && (!cell.file.bucket || !!cell.file.albumRoot)
                     onPressed: event => {
                         exporting = false
                         pressPosition = Qt.point(event.x, event.y)
@@ -614,7 +618,7 @@ Item {
                     }
                     onPositionChanged: event => {
                         if (exporting || !(event.buttons & Qt.LeftButton) || !pressed || pane.trash ||
-                                pressRevision !== backend.fileRevision || cell.file.bucket) return
+                                pressRevision !== backend.fileRevision || (cell.file.bucket && !cell.file.albumRoot)) return
                         if (Math.abs(event.x - pressPosition.x) + Math.abs(event.y - pressPosition.y)
                                 < Qt.styleHints.startDragDistance) return
                         exporting = true
@@ -704,13 +708,15 @@ Item {
     readonly property bool verifyDownload: backend.verifiedDownloadReady && !backend.fileReady
     readonly property bool streamVideo: !!entry && !trash && backend.phoneVideo.available &&
         backend.phoneVideo.playable(selected[0], backend.fileRevision)
-    readonly property string downloadLabel: verifyDownload ? "验证并下载" : "保存至电脑"
-    readonly property string downloadReason: selected.some(i => pane.directory[i]?.bucket) ? "请进入相册选择要下载的文件"
-        : !verifyDownload ? transferReason : actionReason || (!entry ? "请只选择一项"
+    readonly property string downloadLabel: albums ? "保存相册" : verifyDownload ? "验证并下载" : "保存至电脑"
+    readonly property string downloadReason: albums ? exportReason ||
+        (selected.some(i => pane.directory[i]?.photoCount > 10000) ? "相册超过一万项，请进入相册分批保存" :
+        backend.albumDownloadReady ? "" : "保存相册需要完整的传输服务，可进入相册逐张保存")
+        : !verifyDownload ? transferReason || actionReason : actionReason || (!entry ? "请只选择一项"
         : entry.is_dir && !backend.verifiedFolderReady ? "当前连接只支持验证并下载单个文件" : "")
     function saveSelection() {
         if (downloadReason || trash) return
-        if (verifyDownload) verification.verifyFile(selected[0], entry.name, entry.is_dir)
+        if (verifyDownload && !albums) verification.verifyFile(selected[0], entry.name, entry.is_dir)
         else backend.downloadFiles(selected)
     }
     OMenu {
@@ -744,7 +750,7 @@ Item {
             {key:"cut", label:"剪切", reason:pane.selectionReason},
             {key:"edit", label:"编辑并回写", reason:pane.editReason},
             {key:"copy", label:"打开下载副本", reason:pane.copyReason},
-            {key:"copyLocal", label:"复制电脑副本", reason:pane.selectionReason},
+            {key:"copyLocal", label:"复制电脑副本", reason:pane.exportReason},
             {key:"rename", label:"重命名", reason:pane.selectionReason || (!pane.entry ? "请选择单个项目" : "")},
             ...(backend.multiDevice ? [{key:"copyTo", label:"复制到…", reason:pane.selectionReason}] : []),
             {key:"move", label:"移动到…", reason:pane.selectionReason},

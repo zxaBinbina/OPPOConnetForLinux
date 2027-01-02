@@ -49,6 +49,89 @@ class QueueTests(unittest.TestCase):
         (self.paths.runtime / f"transfer-{ident}.json").write_text(json.dumps(message))
         self.queue.tick()
 
+    def albums(self):
+        from native_backend import normalize_file_response
+        state = dict(device_id="AA", connected=True, file_ready=True, transfer_api=1,
+                     album_download_api=1, selection=3, multi_device=True)
+        self.state.write_text(json.dumps(state))
+        self.c._selection = 3
+        self.c._album_peers = {"aa"}
+        self.c.data.update(multiDevice=True, albumDownloadReady=True, managementReady=True, fileCategory=1)
+        source = [dict(bucketName=name, count=i+3, key=key+"/", coverPath=PHONE_ROOT+"/"+key+"/cover.jpg")
+                  for i,(name,key) in enumerate([("相机","DCIM/Camera"), ("截图","Pictures/Screenshots")])]
+        entries = normalize_file_response({"result": {"data": {"result": source}}}, PHONE_ROOT)
+        self.c.describe_files(entries)
+        self.c.data["files"] = entries
+        return state, entries
+
+    def test_album_jobs_do_not_fall_back_to_copying_the_directory_or_cover(self):
+        from desktop_files import local_copy
+        state, entries = self.albums()
+        c = self.c
+        self.assertEqual(entries[0]["sizeLabel"], "3 张")
+        c.downloadFiles([0, 0])
+        c.downloadFiles([0, -1])
+        self.command.assert_not_called()
+        c.downloadFiles([0,1])
+        second, first = self.queue.jobs
+        req = json.loads(self.command.call_args.args[0].removeprefix("transfer "))
+        self.assertEqual(req, dict(id=first["id"], device="aa", op="get_album", folder=True,
+                                   path=f"{PHONE_ROOT}/DCIM/Camera", target="DCIM/Camera/"))
+        self.assertEqual(second["state"], "queued")
+        saved = self.paths.downloads / "Camera (1)"
+        saved.mkdir()
+        (saved / "pic.jpg").write_bytes(b"photo")
+        self.status(first, "done", 5, saved=saved.name)
+        self.assertEqual(local_copy(self.queue, first), saved)
+        self.assertEqual(second["state"], "waiting")
+        self.assertEqual(json.loads(self.command.call_args.args[0][9:])["target"],"Pictures/Screenshots/")
+        with patch.object(c.desktopFiles, "_send", return_value=True) as send:
+            c.desktopFiles.selection(None,[0],c.fileRevision,"copy")
+            send.assert_called_once_with(None,[saved],"copy")
+            send.reset_mock()
+            c.data.update(fileCategory=0,files=[dict(name="Camera",is_dir=True,path=first["path"])])
+            c.desktopFiles.selection(None,[0],c.fileRevision,"copy")
+            send.assert_not_called()
+        self.status(second,"failed")
+        with self.assertRaises(ValueError):
+            self.queue.act(second["id"],"verify")
+        self.queue.act(second["id"],"retry")
+        self.assertEqual(json.loads(self.command.call_args.args[0][9:])["op"],"get_album")
+        self.assertEqual(TransferQueue(c).jobs[0]["state"],"interrupted")
+        self.assertFalse(self.queue.valid_record(first | dict(target="DCIM/Private/")))
+        c._album_peers.clear()
+        self.queue.disconnect_unavailable({"aa"},set(),set())
+        self.assertEqual(self.queue.jobs[0]["state"],"interrupted")
+
+    def test_album_download_requires_the_original_album_and_complete_service(self):
+        state, entries = self.albums()
+        c = self.c
+        for bad in (dict(selection=4),dict(album_download_api=True),dict(file_ready=False),
+                    dict(album_download_api=None),dict(device_id="BB")):
+            self.state.write_text(json.dumps(state|bad))
+            c.downloadFiles([0])
+        self.state.write_text(json.dumps(state))
+        for bad in (dict(albumRoot=""), dict(bucket="DCIM/Other"), dict(is_dir=False), dict(path=entries[0]["cover"])):
+            c.data.update(files=[entries[0]|bad])
+            c.downloadFiles([0])
+        c.data.update(files=entries, fileReady=False, verifiedDownloadReady=True, verifiedFolderReady=True,
+                      albumDownloadReady=False)
+        c.downloadVerified(0, c.fileRevision)
+        self.assertFalse(c.desktopFiles.selection(None,[0],c.fileRevision,"drag"))
+        self.command.assert_not_called()
+        self.assertFalse(self.queue.jobs)
+
+    def test_album_thumbnail_uses_only_a_matching_cover(self):
+        state, entries = self.albums()
+        self.c.thumbnails.enabled=True
+        self.c.fileThumbnail(0,self.c.fileRevision)
+        req = json.loads(self.command.call_args.args[0].removeprefix("thumbnail "))
+        self.assertEqual(req["path"],entries[0]["cover"])
+        self.command.reset_mock()
+        entries[1]["cover"]=""
+        self.c.fileThumbnail(1,self.c.fileRevision)
+        self.command.assert_not_called()
+
     def test_desktop_export_checks_origin_local_stamp_and_file_list_mime(self):
         from desktop_files import MARKER, mime_data
         self.c.data["managementReady"] = True

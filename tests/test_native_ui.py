@@ -1513,6 +1513,40 @@ if __name__ == "__main__" and "--qt" in sys.argv:
             self.click("confirmAction")
             self.command.assert_called_with("forget BB")
 
+        def test_save_album_never_targets_a_cover_or_a_whole_directory(self):
+            from native_backend import normalize_file_response, PHONE_ROOT
+            self.device()
+            c = self.ctrl
+            c._active_device, c._selection, c._tracked = "aa", 3, True
+            c._ready_peers = c._album_peers = {"aa"}
+            c.update(c.connectionChanged, managementReady=True, multiDevice=True, albumDownloadReady=True)
+            state = dict(device_id="AA", connected=True, file_ready=True, selection=3, multi_device=True,
+                         transfer_api=1, album_download_api=1)
+            (self.paths.runtime / "oplus-connectd-state.json").write_text(json.dumps(state))
+            self.click("card-files")
+            self.click("category-1")
+            source = [dict(bucketName=name,count=count,key=key,coverPath=PHONE_ROOT+"/"+key+"photo.jpg")
+                      for name,key,count in [("相机","DCIM/Camera/",403),("截图","Pictures/Screenshots/",57)]]
+            rows = normalize_file_response({"result":{"data":source}}, PHONE_ROOT)
+            c.describe_files(rows)
+            c.update(c.filesChanged, files=rows, loading=False, fileHint="共 2 项")
+            QTest.qWait(100)
+            self.click("entry-0")
+            self.assertEqual(self.item("download").property("text"),"保存相册")
+            self.assertTrue(self.item("download").isEnabled())
+            self.screenshot("save-album")
+            self.command.reset_mock()
+            self.click("download")
+            self.command.assert_called_once()
+            req=json.loads(self.command.call_args.args[0].removeprefix("transfer "))
+            self.assertEqual((req["op"],req["target"],req["path"]),
+                             ("get_album","DCIM/Camera/",PHONE_ROOT+"/DCIM/Camera"))
+            c.update(c.connectionChanged,albumDownloadReady=False,fileReady=False,
+                     verifiedDownloadReady=True,verifiedFolderReady=True)
+            QTest.qWait(70)
+            self.assertFalse(self.item("download").isEnabled())
+            self.assertNotIn("验证", self.item("download").property("text"))
+
         def test_dragging_completed_phone_copies_and_copying_from_history(self):
             from PySide6.QtCore import QPoint
             self.device()

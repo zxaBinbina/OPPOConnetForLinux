@@ -1,5 +1,5 @@
-//! File manager versions before 2000 use file.list.search and a list of
-//! normal file downloads. Keep a trusted path map from that first reply.
+//! Older file managers use file.list.search. Picture albums use album.set
+//! on every version. Keep a path map from the validated list of children.
 //! A subsequent manifest must account for every listed child exactly once.
 use super::{DownloadStage, Ticket};
 use anyhow::{anyhow, ensure, Result};
@@ -57,7 +57,6 @@ impl Plan {
         sender: &str,
         id: &str,
     ) -> Result<(Self, String)> {
-        use crate::oshare::OShareRouter;
         ensure!(
             root.starts_with('/') && path_parts(&root[1..]),
             "invalid phone root"
@@ -118,6 +117,16 @@ impl Plan {
             }
         }
         ensure!(!entries.is_empty(), "legacy phone returned no files");
+        Self::request(name, entries, sender, id)
+    }
+
+    fn request(
+        name: String,
+        entries: Vec<Entry>,
+        sender: &str,
+        id: &str,
+    ) -> Result<(Self, String)> {
+        use crate::oshare::OShareRouter;
         let paths: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();
         let payload = OShareRouter::download_payload(&paths, sender, Some(id), false);
         let ids = payload["files"]
@@ -208,6 +217,10 @@ impl Plan {
         })
     }
 }
+
+#[path = "album_download.rs"]
+mod album;
+pub(crate) use album::Album;
 
 impl Assembly {
     pub(super) fn publish(self, parent: &Path, bytes: u64, ticket: &Ticket) -> Result<String> {

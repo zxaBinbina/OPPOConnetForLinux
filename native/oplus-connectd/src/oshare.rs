@@ -87,6 +87,7 @@ struct Bootstrap {
 
 struct PendingFolder {
     root: String,
+    album: Option<crate::oshare_transfer::legacy_folder::Album>,
     sender: String,
     ticket: crate::transfers::Ticket,
     started: std::time::Instant,
@@ -318,6 +319,19 @@ impl OShareRouter {
             });
             return Ok(Some(self.build_ws_clientstart_req(&session)));
         };
+        if req.op == "get_album" {
+            anyhow::ensure!(self.ctrl_sid.is_some() && req.folder && ticket.folder()
+                && !req.verify_adb && !ticket.stopped() && ticket.id() == req.id
+                && self.folder_lookups.len() < 8, "album download unavailable");
+            let album = crate::oshare_transfer::legacy_folder::Album::new(&req.path, &req.target)?;
+            let session = format!("album-{:032x}", rand::random::<u128>());
+            let request = album.request(&self.peer_device_id, &session);
+            self.folder_lookups.insert(session, PendingFolder {
+                root:req.path.clone(), album:Some(album), sender:sender.to_owned(), ticket:ticket.clone(),
+                started:std::time::Instant::now(),
+            });
+            return Ok(Some(request));
+        }
         if req.op == "get" {
             if req.folder && info.file_mgr_version < 2000 {
                 let request = serde_json::json!({
@@ -326,7 +340,7 @@ impl OShareRouter {
                     "body":{"deviceId":self.peer_device_id,"filePath":[req.path],"folder":false,"transfer":true}
                 });
                 self.folder_lookups.insert(session, PendingFolder {
-                    root:req.path.clone(), sender:sender.to_owned(), ticket:ticket.clone(),
+                    root:req.path.clone(), album:None, sender:sender.to_owned(), ticket:ticket.clone(),
                     started:std::time::Instant::now(),
                 });
                 return Ok(Some(request.to_string().into_bytes()));
@@ -623,16 +637,35 @@ impl OShareRouter {
                     _ => {}
                 }
             }
-            "file.list.search" if self.ctrl_sid == Some(sid) => {
+            "file.list.search" | "album.set" if self.ctrl_sid == Some(sid) => {
                 let Some(session) = val["sessionId"].as_str() else { return Vec::new(); };
-                let Some(lookup) = self.folder_lookups.remove(session) else { return Vec::new(); };
+                if self.folder_lookups.get(session).is_none_or(|q| q.album.is_some() != (api == "album.set")) {
+                    return Vec::new();
+                }
+                let Some(mut lookup) = self.folder_lookups.remove(session) else { return Vec::new(); };
                 if lookup.ticket.stopped() { return Vec::new(); }
-                match crate::oshare_transfer::legacy_folder::Plan::from_listing(
-                    &lookup.root, val, &lookup.sender, lookup.ticket.id(),
-                ) {
+                let plan = if let Some(mut album) = lookup.album.take() {
+                    match album.advance(&self.peer_device_id, &lookup.root, val) {
+                        Ok(true) => album.finish(&lookup.root, &lookup.sender, lookup.ticket.id()),
+                        Ok(false) => {
+                            let next = format!("album-{:032x}", rand::random::<u128>());
+                            let request = album.request(&self.peer_device_id, &next);
+                            lookup.album = Some(album);
+                            lookup.started = std::time::Instant::now();
+                            self.folder_lookups.insert(next, lookup);
+                            return vec![request];
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    crate::oshare_transfer::legacy_folder::Plan::from_listing(
+                        &lookup.root, val, &lookup.sender, lookup.ticket.id(),
+                    )
+                };
+                match plan {
                     Ok((plan, frame)) => {
                         lookup.ticket.set_folder_plan(plan);
-                        return self.send_download(frame, session).into_iter().collect();
+                        return self.send_download(frame, &format!("oplus-linux-{}",lookup.ticket.id())).into_iter().collect();
                     }
                     Err(error) => {
                         warn!(%error, "Invalid folder listing");

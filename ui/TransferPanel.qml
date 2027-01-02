@@ -75,9 +75,9 @@ OPanel {
                 }
                 OButton {
                     objectName: "transferButton-" + row.index
-                    readonly property bool verify: row.modelData.state === "unverified"
+                    readonly property bool verify: row.modelData.action !== "保存相册" && (row.modelData.state === "unverified"
                         || (["下载", "编辑", "预览"].includes(row.modelData.action) && backend.verifiedDownloadReady
-                            && (!row.modelData.is_dir || backend.verifiedFolderReady))
+                            && (!row.modelData.is_dir || backend.verifiedFolderReady)))
                     visible: row.modelData.cancel || row.modelData.retry
                     text: row.modelData.cancel ? "取消" : verify ? "验证并重试" : "重试"
                     quiet: true; textColor: Theme.blue

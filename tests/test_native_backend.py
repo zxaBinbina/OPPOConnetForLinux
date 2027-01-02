@@ -115,6 +115,24 @@ class NativeBackendTests(unittest.TestCase):
         self.assertEqual(request["body"]["bucketKey"], "DCIM/Camera")
         self.assertNotIn("categoryId", request["body"])
 
+    def test_media_store_bucket_directory_is_separate_from_the_album_cover(self):
+        from native_backend import album_directory, album_cover, PHONE_ROOT
+        path = PHONE_ROOT + "/Pictures/Screenshots"
+        cover = PHONE_ROOT + "/DCIM/Screenshots/截图.png"
+        for key in ("Pictures/Screenshots/", "Pictures/Screenshots", path + "/"):
+            self.assertEqual(album_directory(key),path)
+        self.assertEqual(album_cover(path,cover),cover)
+        for wrong in (cover+"/..",path+"/sub/cover.png",PHONE_ROOT+"/Download/test.png","",None):
+            self.assertFalse(album_cover(path,wrong))
+        for key in (True,"","/","Android/data","Android/Obb/","Pictures/../DCIM","DCIM//",
+                    "/storage/emulated/1/Pictures","DCIM/\n","DCIM/.private", "图"*300):
+            self.assertFalse(album_directory(key))
+        data = dict(bucketName="截图", key="Pictures/Screenshots/", coverPath=cover, count=3)
+        album, = normalize_file_response({"result":{"data":[data]}},PHONE_ROOT)
+        self.assertEqual((album["path"],album["albumRoot"],album["cover"],album["photoCount"]),(path,path,cover,3))
+        other, = normalize_file_response({"result":{"data":[dict(bucketName="旧相册",bucketId=44)]}}, PHONE_ROOT)
+        self.assertFalse(other["albumRoot"] or other["cover"])
+
     def test_invalid_or_unsupported_listing_is_not_presented_as_empty(self):
         for params in ({"category": 9999}, {"bucket": "x"}, {"category": 4, "bucket": "x"}):
             with self.subTest(params=params), self.assertRaises(ValueError):

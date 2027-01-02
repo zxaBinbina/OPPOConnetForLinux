@@ -296,6 +296,36 @@ FILE_SOURCES = {
 FILE_CATEGORIES = {2048, 1, 4, 2, 3, 32, 16, 64, 1004, 1005, 256, 1001, 2050, *FILE_SOURCES}
 SOURCE_PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
 FILE_PAGE_SIZE = 200
+ALBUM_DOWNLOAD = "保存相册"
+
+
+def album_download_ready(state):
+    return (state.get("file_ready") is True and type(state.get("transfer_api")) is int and state["transfer_api"] == 1
+            and type(state.get("album_download_api")) is int and state["album_download_api"] == 1)
+
+
+def album_directory(key):
+    """Map a MediaStore relative bucket to one shared internal directory."""
+    if not isinstance(key, str) or not key:
+        return ""
+    relative = key.removeprefix(PHONE_ROOT + "/").removesuffix("/")
+    parts = relative.split("/")
+    if (len(parts) > 128 or "\\" in relative or not relative.isprintable()
+            or any(not part or part.startswith(".") or len(part.encode("utf-8", "replace")) > 255 for part in parts)
+            or tuple(s.casefold() for s in parts[:2]) in (("android", "data"), ("android", "obb"))):
+        return ""
+    path = f"{PHONE_ROOT}/{relative}"
+    return path if len(path.encode("utf-8", "replace")) < 4096 else ""
+
+
+def album_cover(root, path):
+    if not root or not isinstance(path, str) or not path or not path.isprintable() or "\\" in path:
+        return ""
+    parent, _, name = path.rpartition("/")
+    if (parent != root and not (root == PHONE_ROOT + "/Pictures/Screenshots"
+                                and parent == PHONE_ROOT + "/DCIM/Screenshots")):
+        return ""
+    return path if name and not name.startswith(".") and len(path.encode("utf-8", "replace")) < 4096 else ""
 
 
 def file_list_request(device_id: str, path: str, page: int = 1, page_size: int = FILE_PAGE_SIZE,
@@ -369,6 +399,14 @@ def normalize_file_response(message: dict, path: str, *, recycle_bin: bool = Fal
         name = str(item.get("fileName") or item.get("name") or "")
         album = str(item.get("bucketName") or "") if not name else ""
         remote = str(item.get("filePath") or item.get("path") or "")
+        extra = {}
+        if album:
+            key = item.get("key")
+            root = album_directory(key)
+            count = item.get("count")
+            remote = root or PHONE_ROOT
+            extra = dict(albumRoot=root, cover=album_cover(root, item.get("coverPath")),
+                         photoCount=count if type(count) is int and 0 <= count < 2**31 else -1)
         if not (album or name or remote):
             raise ValueError("手机返回的文件缺少名称和路径。")
         remote = validate_line(remote or str(PurePosixPath(path) / name))
@@ -412,5 +450,5 @@ def normalize_file_response(message: dict, path: str, *, recycle_bin: bool = Fal
                            "recycleId": recycle_id,
                            "bucket": str(item.get("key") or item.get("bucketId") or album) if album else "",
                            "modified": modified, "mtime": timestamp,
-                           "is_dir": is_dir or bool(album), "size": size})
+                           "is_dir": is_dir or bool(album), "size": size, **extra})
     return normalized

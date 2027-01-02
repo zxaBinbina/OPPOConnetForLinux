@@ -4,7 +4,7 @@ from pathlib import Path, PurePosixPath
 import secrets
 import time
 
-from native_backend import save_private_json, valid_download_directory, validate_line
+from native_backend import ALBUM_DOWNLOAD as ALBUM, album_directory, save_private_json, valid_download_directory, validate_line
 from phone_files import storage_path
 from desktop_files import file_stamp
 
@@ -16,7 +16,7 @@ STATES = {
     "unverified": "未能验证手机传输证书",
 }
 CAST_DROP = "投放应用"
-ACTIONS = {"下载": "get", "导入": "put", "编辑": "get", "回写": "put_edit", "预览": "get"}
+ACTIONS = {"下载": "get", "导入": "put", "编辑": "get", "回写": "put_edit", "预览": "get", ALBUM: "get_album"}
 PUSH = {"导入": "push", "回写": "push_edit"}
 ACTIVE = {"waiting", "running", "confirming", "cancelling"}
 RETRYABLE = {"cancelled", "failed", "timeout", "interrupted", "no_space", "rejected", "unverified"}
@@ -61,6 +61,7 @@ class TransferQueue:
                     "id", "action", "state", "path", "target", "device", "time", "name", "label"))
                 and (job["action"] in ACTIONS or job["action"] == CAST_DROP) and job["state"] in STATES
                 and type(job.get("folder", False)) is bool
+                and (job["action"] != ALBUM or job.get("folder") and album_directory(job["target"]) == job["path"])
                 and ("directory" not in job or valid_download_directory(job["directory"]))
                 and len(job["id"]) == 19 and job["id"].isascii() and job["id"].isdigit()
                 and all(type(job.get(k)) is int and 0 <= job[k] < 2**64 for k in ("total", "bytes"))
@@ -102,12 +103,20 @@ class TransferQueue:
     def save(self):
         save_private_json(self.path, self.jobs)
 
-    def add(self, action, paths, target="", *, device=None, folders=(), verify_adb=False, on_queued=None):
+    def add(self, action, paths, target="", *, device=None, folders=(), verify_adb=False, on_queued=None,
+            buckets=None):
         if not paths:
             return False
         if action not in ACTIONS or len(paths) > 200:
             raise ValueError("请分批选择文件，每次最多 200 项")
-        if target:
+        if action == ALBUM:
+            if not self.ui.albumDownloadReady or verify_adb or target or not buckets:
+                raise ValueError("保存相册需要完整的文件传输服务")
+            if (len(set(paths)) != len(paths) or any(not path or album_directory(buckets.get(path)) != path
+                                                       for path in paths)):
+                raise ValueError("相册目录无效，请进入相册选择图片")
+            folders = set(paths)
+        elif target:
             if ACTIONS[action] == "get":
                 raise ValueError("下载路径无效")
             target = storage_path(target, root_allowed=action == "导入")
@@ -128,7 +137,7 @@ class TransferQueue:
         elif action in PUSH:
             peer = self.ui.active_file_device(upload=True)
         else:
-            peer = self.ui.active_file_device()
+            peer = self.ui.active_file_device(album=True) if action == ALBUM else self.ui.active_file_device()
         peer = peer.casefold()
         if device and peer != device:
             raise ValueError("设备已切换，请重新选择文件")
@@ -138,12 +147,12 @@ class TransferQueue:
                 raise ValueError("请等当前设备的传输结束后再验证")
         stamp = time.strftime("%m-%d %H:%M")
         jobs = []
-        dates = {row.get("path"): row.get("modified", "") for row in getattr(self.ui, "files", [])} if action == "下载" else {}
+        dates = {row.get("path"): row.get("modified", "") for row in getattr(self.ui, "files", [])} if action in ("下载", ALBUM) else {}
         for name in paths:
             name = validate_line(str(name))
             if not Path(name).is_absolute() or not PurePosixPath(name).name or ".." in PurePosixPath(name).parts:
                 raise ValueError("传输路径无效")
-            if ACTIONS[action] != "get" and (Path(name).is_symlink() or not (
+            if action in PUSH and (Path(name).is_symlink() or not (
                     Path(name).is_file() or action == "导入" and Path(name).is_dir())):
                 raise ValueError("本地文件已移动或不可用")
             # A queued write reads this copy when it starts. Multiple saves
@@ -154,7 +163,8 @@ class TransferQueue:
                 continue
             jobs.append(dict(id=make_id(), action=action, name=PurePosixPath(name).name,
                              device=peer, label=self.ui.deviceName, time=stamp, path=name,
-                             target=target, state="queued", folder=name in folders, bytes=0, total=0))
+                             target=buckets[name] if action == ALBUM else target, state="queued",
+                             folder=name in folders, bytes=0, total=0))
             if name in dates:
                 jobs[-1]["remoteDate"] = dates[name]
         if jobs:
@@ -227,7 +237,7 @@ class TransferQueue:
                             and saved not in ("", ".", "..") and "\0" not in saved):
                         j["saved"] = saved
                         j["directory"] = str(self.ui.paths.downloads)
-                        if j["action"] in ("下载", "预览", "编辑"):
+                        if j["action"] in ("下载", "预览", "编辑", ALBUM):
                             j["savedStamp"] = file_stamp(self.local_file(j, allow_folder=True))
                     self.ui.transfer_finished(j)
                     continue
@@ -243,6 +253,11 @@ class TransferQueue:
             if j["state"] != "queued" or j["device"] in busy:
                 continue
             operation = ACTIONS[j["action"]]
+            if j["action"] == ALBUM and not self.ui.peer_album_ready(j["device"]):
+                j["state"] = "interrupted"
+                self.ui.transfer_finished(j)
+                dirty = True
+                continue
             if j["id"] != verify_id and not self.ui.peer_file_ready(j["device"]):
                 if j["action"] not in PUSH or not self.ui.peer_upload_ready(j["device"]):
                     continue
@@ -250,7 +265,7 @@ class TransferQueue:
             req = dict(id=j["id"], device=j["device"], op=operation, path=j["path"], target=j["target"])
             if j["id"] == verify_id:
                 req["verify_adb"] = True
-            if j.get("folder") and j["action"] == "下载":
+            if j.get("folder") and j["action"] in ("下载", ALBUM):
                 req["folder"] = True
             if self.ui.command("transfer " + json.dumps(req, ensure_ascii=False, separators=(",", ":"))):
                 j["state"] = "waiting"
@@ -272,6 +287,8 @@ class TransferQueue:
 
     def disconnect_unavailable(self, full, upload, verified):
         def missing(j):
+            if j["action"] == ALBUM:
+                return not self.ui.peer_album_ready(j["device"])
             if j["device"] in full:
                 return False
             if j["action"] in PUSH or j["action"] == CAST_DROP:
@@ -329,6 +346,11 @@ class TransferQueue:
                 self.activity[ident] = time.monotonic()
             self.publish()
         if action in ("retry", "verify") and j["state"] in RETRYABLE and j["action"] != CAST_DROP:
+            if j["action"] == ALBUM:
+                if action != "retry" or not self.ui.peer_album_ready(j["device"]):
+                    raise ValueError("请先恢复原设备的完整传输服务")
+                self.add(ALBUM, [j["path"]], device=j["device"], buckets={j["path"]: j["target"]})
+                return
             single = (action == "verify" and self.ui.verifiedDownloadReady
                       and ACTIONS[j["action"]] == "get" and (not j.get("folder") or self.ui.verifiedFolderReady))
             if action == "verify" and (not single and j["state"] != "unverified"

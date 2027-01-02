@@ -6,6 +6,7 @@ from PySide6.QtCore import QMimeData, QObject, Property, QTimer, QUrl, Qt, Signa
 from PySide6.QtGui import QDrag, QGuiApplication, QIcon, QWindow
 
 from phone_files import storage_path
+from native_backend import ALBUM_DOWNLOAD, album_directory
 
 MARKER = "application/x-oppo-connect-saved-copy"
 
@@ -33,7 +34,7 @@ def mime_data(paths):
 
 
 def local_copy(queue, job):
-    if (not job or job.get("state") != "done" or job.get("action") not in ("下载", "预览", "编辑")
+    if (not job or job.get("state") != "done" or job.get("action") not in ("下载", "预览", "编辑", ALBUM_DOWNLOAD)
             or not job.get("savedStamp")):
         return
     path = queue.local_file(job, allow_folder=True)
@@ -108,10 +109,16 @@ class DesktopFiles(QObject):
                 raise ValueError("请重新选择文件")
             row = ui.files[index]
             path = storage_path(row.get("path"))
-            if (row.get("bucket") or type(row.get("is_dir")) is not bool or path != row.get("path")
-                    or row.get("name") != PurePosixPath(path).name):
+            if row.get("bucket"):
+                if (row.get("is_dir") is not True or ui.fileCategory != 1 or ui.albumName or ui.searchWord
+                        or path != row.get("albumRoot") or album_directory(row["bucket"]) != path):
+                    raise ValueError("请先进入相册并选择实际文件")
+            elif (type(row.get("is_dir")) is not bool or path != row.get("path")
+                  or row.get("name") != PurePosixPath(path).name):
                 raise ValueError("请先进入相册并选择实际文件")
             items.append(row)
+        if len({bool(i.get("bucket")) for i in items}) > 1:
+            raise ValueError("请单独选择相册")
         if len({i["path"] for i in items}) != len(items):
             raise ValueError("所选项目重复")
         return device, items
@@ -121,8 +128,10 @@ class DesktopFiles(QObject):
         found, waiting, missing = {}, {}, []
         for item in items:
             remote = item["path"]
+            action = ALBUM_DOWNLOAD if item.get("bucket") else "下载"
             job = next((j for j in queue.jobs if j["device"] == device and j["path"] == remote
-                        and j["action"] == "下载" and bool(j.get("folder")) == item["is_dir"]), None)
+                        and j["action"] == action and bool(j.get("folder")) == item["is_dir"]
+                        and (action != ALBUM_DOWNLOAD or j["target"] == item["bucket"])), None)
             if expected and remote in expected and (not job or job["id"] != expected[remote]):
                 raise ValueError("传输任务已变化")
             if job and job["state"] in ("queued", "running", "waiting", "confirming"):
@@ -149,6 +158,9 @@ class DesktopFiles(QObject):
             if not missing and not waiting:
                 self._send(window, [found[r["path"]] for r in items], action)
                 return ""
+            albums = bool(items[0].get("bucket"))
+            if albums and missing and not ui.albumDownloadReady:
+                raise ValueError("保存相册需要完整的文件传输服务")
             if missing and not ui.fileReady and ui.verifiedDownloadReady:
                 if len(items) != 1 or (items[0]["is_dir"] and not ui.verifiedFolderReady):
                     raise ValueError("请逐项验证下载，再从传输记录拖出")
@@ -158,7 +170,10 @@ class DesktopFiles(QObject):
             if missing:
                 if not ui._tracked or not ui.fileReady:
                     raise ValueError("手机文件传输服务尚未就绪")
-                ui.transfer_queue.add("下载", missing, device=device,
+                if albums and any(r.get("photoCount", -1) > 10000 for r in items if r["path"] in missing):
+                    raise ValueError("相册超过一万项，请进入相册分批保存")
+                options = {"buckets": {r["path"]: r["bucket"] for r in items}} if albums else {}
+                ui.transfer_queue.add(ALBUM_DOWNLOAD if albums else "下载", missing, device=device, **options,
                     folders={r["path"] for r in items if r["is_dir"]},
                     on_queued=lambda ids: waiting.update(zip(missing, ids)))
             self._pending = (window, indices, revision, device, ui._selection, waiting)

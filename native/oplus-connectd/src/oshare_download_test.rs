@@ -671,15 +671,24 @@ async fn early_close() -> Result<()> {
 async fn legacy_folder_listing_and_out_of_order_file_receipts() {
     isolated(
         "legacy_folder_listing_and_out_of_order_file_receipts",
-        legacy_folders(),
+        listed_folders(false),
     )
     .await;
 }
 
-async fn legacy_folders() -> Result<()> {
+#[tokio::test]
+async fn album_pages_are_verified_then_published_together_over_tls() {
+    isolated(
+        "album_pages_are_verified_then_published_together_over_tls",
+        listed_folders(true),
+    )
+    .await;
+}
+
+async fn listed_folders(album: bool) -> Result<()> {
     use serde_json::{json, Value};
     let mut info = super::tests::test_identity()?;
-    info.file_mgr_version = 1999;
+    info.file_mgr_version = if album { 2000 } else { 1999 };
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
     let accept = TlsAcceptor::from(build_mtls_server_config(&info)?);
@@ -724,7 +733,7 @@ async fn legacy_folders() -> Result<()> {
     let ip = "127.0.0.1".parse()?;
     for i in 0..3 {
         let id = format!("123456789012345678{i}");
-        let request = Request {
+        let mut request = Request {
             id: id.clone(),
             device: "PHONE".into(),
             op: "get".into(),
@@ -733,22 +742,76 @@ async fn legacy_folders() -> Result<()> {
             folder: true,
             verify_adb: false,
         };
+        if album {
+            request.op = "get_album".into();
+            request.target = "项目/".into();
+            assert!(Request {
+                verify_adb: true,
+                ..request.clone()
+            }
+            .validate("PHONE")
+            .is_err());
+            assert!(Request {
+                folder: false,
+                ..request.clone()
+            }
+            .validate("PHONE")
+            .is_err());
+            assert!(Request {
+                target: "other/".into(),
+                ..request.clone()
+            }
+            .validate("PHONE")
+            .is_err());
+        }
         let ticket = router.transfers.register(&request, "PHONE")?;
         let frame = router
             .start_transfer(&request, &ticket, "Linux", ip, "127.0.0.1")
             .await?
             .unwrap();
         let lookup: Value = serde_json::from_slice(&frame)?;
-        assert_eq!(lookup["api"], "file.list.search");
-        assert_eq!(lookup["body"]["filePath"], json!([root]));
-        assert_eq!(lookup["body"]["folder"], false);
-        assert_eq!(lookup["body"]["transfer"], true);
-        let mut reply = json!({"api":"file.list.search","sessionId":"unrelated","statusCode":200,
-            "result":{"result":listing.to_string()}});
+        let mut reply = if album {
+            assert_eq!(lookup["api"], "album.set");
+            assert_eq!(lookup["body"]["bucketKey"], "项目/");
+            let mut rows: Vec<_> = (0..199)
+                .map(|i| json!({"filePath":format!("{root}/{i}.mp4")}))
+                .collect();
+            rows.push(json!({"filePath":format!("{root}/甲.jpg"),"fileSize":3}));
+            let mut first = json!({"api":"album.set","sessionId":lookup["sessionId"],"deviceId":"PHONE","statusCode":200,
+                "result":{"code":0,"data":{"result":rows,"pageNo":1,"total":201}}});
+            assert!(router
+                .handle_data(13, first.to_string().as_bytes())
+                .is_empty());
+            first["api"] = json!("file.list.search");
+            assert!(router
+                .handle_data(42, first.to_string().as_bytes())
+                .is_empty());
+            first["api"] = json!("album.set");
+            let frames = router.handle_data(42, first.to_string().as_bytes());
+            assert_eq!(frames.len(), 1);
+            let next: Value = serde_json::from_slice(&frames[0])?;
+            assert_eq!(next["body"]["pageNo"], 2);
+            assert_ne!(next["sessionId"], lookup["sessionId"]);
+            assert!(router
+                .handle_data(42, first.to_string().as_bytes())
+                .is_empty());
+            json!({"api":"album.set","sessionId":next["sessionId"],"deviceId":"PHONE","statusCode":200,
+                "result":{"code":0,"data":{"pageNo":2,"total":201,
+                    "result":[{"filePath":format!("{root}/乙.png"),"fileSize":"4"}]}}})
+        } else {
+            assert_eq!(lookup["api"], "file.list.search");
+            assert_eq!(lookup["body"]["filePath"], json!([root]));
+            assert_eq!(lookup["body"]["folder"], false);
+            assert_eq!(lookup["body"]["transfer"], true);
+            json!({"api":"file.list.search","sessionId":lookup["sessionId"],"statusCode":200,
+                "result":{"result":listing.to_string()}})
+        };
+        let real = reply["sessionId"].take();
+        reply["sessionId"] = json!("unrelated");
         assert!(router
             .handle_data(42, reply.to_string().as_bytes())
             .is_empty());
-        reply["sessionId"] = lookup["sessionId"].clone();
+        reply["sessionId"] = real;
         if i == 2 {
             router.cancel_transfer(&id).await;
         }
@@ -781,9 +844,14 @@ async fn legacy_folders() -> Result<()> {
         assert_eq!(payload["files"].as_array().unwrap().len(), 2);
         let a = payload["files"][0]["fileId"].as_str().unwrap();
         let b = payload["files"][1]["fileId"].as_str().unwrap();
+        let (a_name, b_name) = if album {
+            ("甲.jpg", "乙.png")
+        } else {
+            ("报告.txt", "报告.txt")
+        };
         let ack = json!({"taskId":id,"file":[
-            {"fileId":b,"fileName":"报告.txt","size":4},
-            {"fileId":a,"fileName":"报告.txt","size":3}
+            {"fileId":b,"fileName":b_name,"size":4},
+            {"fileId":a,"fileName":a_name,"size":3}
         ]});
         ws.send(Message::Text(format!("ack:{seq}:downloadRequest?{ack}")))
             .await?;
@@ -820,12 +888,14 @@ async fn legacy_folders() -> Result<()> {
             assert_eq!(report()?["state"], "done");
             assert_eq!(report()?["bytes"], 7);
             assert_eq!(report()?["saved"], "项目 (1)");
+            let saved = download_dir().join("项目 (1)");
+            assert_eq!(fs::read_dir(&saved)?.count(), 2);
             assert_eq!(
-                fs::read(download_dir().join("项目 (1)/甲/报告.txt"))?,
+                fs::read(saved.join(if album { "甲.jpg" } else { "甲/报告.txt" }))?,
                 b"one"
             );
             assert_eq!(
-                fs::read(download_dir().join("项目 (1)/乙/报告.txt"))?,
+                fs::read(saved.join(if album { "乙.png" } else { "乙/报告.txt" }))?,
                 b"next"
             );
         } else {

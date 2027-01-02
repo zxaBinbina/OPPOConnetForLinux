@@ -279,6 +279,7 @@ impl Peers {
             if let Some(fields) = entry.as_object_mut() {
                 for key in [
                     "transfer_api",
+                    "album_download_api",
                     "thumbnail_api",
                     "video_preview_api",
                     "verified_download_api",
@@ -307,6 +308,7 @@ impl Peers {
             }
             entry["management_ready"] = json!(true);
             entry["transfer_api"] = json!(1);
+            entry["album_download_api"] = json!(1);
             entry["thumbnail_api"] = json!(1);
             entry["video_preview_api"] = json!(1);
             entry["default_path"] = json!(info.default_path);

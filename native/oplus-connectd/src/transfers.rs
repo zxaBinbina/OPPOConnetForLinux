@@ -73,7 +73,7 @@ impl Request {
                 && !p.components().any(|c| c == Component::ParentDir)
         };
         ensure!(valid_path(&self.path), "invalid path");
-        ensure!(!self.folder || self.op == "get", "invalid folder request");
+        ensure!(!self.folder || matches!(self.op.as_str(), "get" | "get_album"), "invalid folder request");
         ensure!(!self.verify_adb || self.op == "get", "not a download");
         ensure!(
             !self.verify_adb || shared_item(&self.path),
@@ -95,6 +95,10 @@ impl Request {
                 "invalid destination"
             ),
             "get" => ensure!(self.target.is_empty(), "unexpected destination"),
+            "get_album" => {
+                ensure!(self.folder, "album must be saved as a folder");
+                crate::oshare_transfer::legacy_folder::Album::validate(&self.path, &self.target)?;
+            }
             _ => bail!("unrecognized transfer operation"),
         }
         Ok(())

@@ -11,6 +11,7 @@ from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtNetwork import QLocalSocket
 
 from native_backend import (
+    ALBUM_DOWNLOAD, album_download_ready,
     NativePaths,
     independent_upload,
     verified_version,
@@ -130,6 +131,7 @@ class NativeController(QObject):
     hasPaired = value_property("hasPaired", bool, connectionChanged)
     running = value_property("running", bool, connectionChanged)
     fileReady = value_property("fileReady", bool, connectionChanged)
+    albumDownloadReady = value_property("albumDownloadReady", bool, connectionChanged)
     uploadReady = Property(bool, lambda self: self.fileReady or self.data["independentUpload"],
                            notify=connectionChanged)
     verifiedDownloadReady = value_property("verifiedDownloadReady", bool, connectionChanged)
@@ -247,7 +249,7 @@ class NativeController(QObject):
         account_session = self.account_store.load_session()
         account = self.account_store.public_state(account_session)
         self.data = dict(multiDevice=False, connecting=False, usbChoices=[], connectionHint="", onlineCount=0,
-                         transport="", devices=[], connected=False, hasPaired=False, running=False, fileReady=False,
+                         transport="", devices=[], connected=False, hasPaired=False, running=False, fileReady=False, albumDownloadReady=False,
                          managementReady=False, independentUpload=False, verifiedDownloadReady=False,
                          verifiedFolderReady=False, deviceName="手机",
                          peer="", computerName=socket.gethostname(), networkName=(interface.ssid or interface.name) if interface else "未连接网络",
@@ -320,6 +322,7 @@ class NativeController(QObject):
         self._phone_video = PhoneVideo(self)
         self._tracked = False
         self._ready_peers = set()
+        self._album_peers = set()
         self._upload_peers = set()
         self.transfer_queue = TransferQueue(self)
         self.data.update(self._device_list(False, ""))
@@ -418,6 +421,7 @@ class NativeController(QObject):
         self._phone_sync.sync({})
         self.transfer_queue.interrupt()
         self._ready_peers.clear()
+        self._album_peers.clear()
         self._upload_peers.clear()
         self._phone_video.sync({})
         self._incoming_files.reset()
@@ -430,7 +434,7 @@ class NativeController(QObject):
         self.update(self.screenChanged, expandActive=False, expandMode=0)
         self._clear_files()
         self.update(self.connectionChanged, **self._device_list(False, ""), running=False,
-                    connected=False, fileReady=False, managementReady=False, independentUpload=False,
+                    connected=False, fileReady=False, albumDownloadReady=False, managementReady=False, independentUpload=False,
                     verifiedDownloadReady=False, verifiedFolderReady=False,
                     qrUrl="", status=f"连接服务已停止（{code}）")
         self.oshare.abort()
@@ -539,6 +543,9 @@ class NativeController(QObject):
         self._tracked = file_ready and capability.get("transfer_api") == 1
         self.thumbnails.enabled = file_ready and capability.get("thumbnail_api") == 1
         self._ready_peers = {key for key, p in online.items() if p.get("file_ready") and p.get("transfer_api") == 1}
+        self._album_peers = {key for key, p in online.items() if multi and key != device_id and album_download_ready(p)}
+        if self._tracked and multi and album_download_ready(state):
+            self._album_peers.add(device_id)
         self._upload_peers = {key for key, p in online.items() if multi and key != device_id and independent_upload(p)}
         verified_downloads = {key for key, p in online.items() if verified_version(p)}
         version = verified_version(state) if multi and management_ready and device_id else 0
@@ -565,6 +572,7 @@ class NativeController(QObject):
         except OSError:
             pass
         self.update(self.connectionChanged, running=running, connected=connected, fileReady=file_ready,
+                    albumDownloadReady=bool(device_id and device_id in self._album_peers),
                     managementReady=management_ready, independentUpload=upload,
                     verifiedDownloadReady=bool(version), verifiedFolderReady=version == 2,
                     **self._device_list(connected, device_id, online), peer=state.get("peer", ""), qrUrl=qr,
@@ -658,11 +666,15 @@ class NativeController(QObject):
         if self.managementReady and not self.initial_listing_requested and self.oshare.state() == QLocalSocket.LocalSocketState.ConnectedState:
             self.initial_listing_requested = self.request_files(1)
 
-    def active_file_device(self, *, management=False, verified_download=False, verified_folder=False, upload=False):
+    def active_file_device(self, *, management=False, verified_download=False, verified_folder=False, upload=False, album=False):
         state = self.paths.read_json("oplus-connectd-state.json", {})
         device = str(state.get("device_id") or "")
         available = self.managementReady if management else self.fileReady
         allowed = state.get("file_ready") or management and state.get("management_ready") is True
+        if album:
+            available = self.multiDevice and self.albumDownloadReady and self.peer_album_ready(self._active_device)
+            allowed = (state.get("multi_device") is True and type(state.get("selection")) is int
+                       and album_download_ready(state))
         if upload and not self.fileReady:
             available = self.multiDevice and self.uploadReady and self._active_device in self._upload_peers
             allowed = (state.get("multi_device") is True and independent_upload(state)
@@ -812,6 +824,10 @@ class NativeController(QObject):
 
     def describe_files(self, items):
         for item in items:
+            if item.get("bucket"):
+                item["typeLabel"] = "相册"
+                item["sizeLabel"] = f"{item['photoCount']} 张" if item.get("photoCount", -1) >= 0 else ""
+                continue
             item["sizeLabel"] = "" if item["is_dir"] else self.format_size(item["size"])
             item["typeLabel"] = "文件夹" if item["is_dir"] else (PurePosixPath(item["name"]).suffix[1:].upper() or "文件")
 
@@ -1032,6 +1048,9 @@ class NativeController(QObject):
     def peer_file_ready(self, peer):
         return peer in self._ready_peers
 
+    def peer_album_ready(self, peer):
+        return peer in self._album_peers and self.peer_file_ready(peer)
+
     def peer_upload_ready(self, peer):
         return self.peer_file_ready(peer) or peer in self._upload_peers
 
@@ -1130,7 +1149,9 @@ class NativeController(QObject):
             if not self.uploadReady:
                 return
         if state != "done":
-            if state == "unverified":
+            if action == ALBUM_DOWNLOAD and state != "cancelled":
+                self.toast.emit("相册未保存，请检查传输连接或刷新相册后重试")
+            elif state == "unverified":
                 self.toast.emit("未能验证手机传输证书，请在传输记录中选择“验证并重试”")
             elif state != "cancelled":
                 self.toast.emit(f"{job['name']} 未确认完成，可在传输记录中重试")
@@ -1191,10 +1212,28 @@ class NativeController(QObject):
 
     @Slot("QVariantList")
     def downloadFiles(self, indices):
-        if not self.fileReady:
+        if not self.fileReady or not indices:
             return
-        self._download_items([self.files[i] for i in indices if type(i) is int and 0 <= i < len(self.files)
-                              and not self.files[i].get("bucket")])
+        items = [self.files[i] for i in indices if type(i) is int and 0 <= i < len(self.files)]
+        if any(item.get("bucket") for item in items):
+            if any(item.get("photoCount", -1) > 10000 for item in items):
+                self.toast.emit("相册超过一万项，请进入相册分批保存")
+                return
+            if (len(items) != len(indices) or self.fileCategory != 1 or self.albumName or self.searchWord
+                    or self.loading or self.fileBusy
+                    or any(not item.get("bucket") or not item.get("albumRoot")
+                           or item.get("albumRoot") != item.get("path") or item.get("is_dir") is not True for item in items)):
+                self.toast.emit("请选择有效相册，或进入相册选择图片")
+                return
+            try:
+                if self.transfer_queue.add(ALBUM_DOWNLOAD, [item["path"] for item in items],
+                                           buckets={item["path"]: item["bucket"] for item in items}):
+                    self.toast.emit("已加入下载队列，仅保存相册中的图片")
+            except (ValueError, OSError) as error:
+                self.toast.emit(str(error))
+            return
+        if items:
+            self._download_items(items)
 
     @Slot(int, int)
     def downloadVerified(self, index, revision):
